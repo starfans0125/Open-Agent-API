@@ -9,13 +9,15 @@ import { LIMITS } from '../core/limits.js';
 import { artifactMedia, type MediaKind } from '../core/media.js';
 import { Fault, id, relativeName, safePath } from '../core/util.js';
 import { restrictToOwner } from '../core/win-acl.js';
-import { ArtifactPublication, publishArtifacts } from './artifact-publication.js';
+import { artifactGuard, ArtifactPublication, publishArtifacts } from './artifact-publication.js';
+import type { FileWriter } from './file-writer.js';
 
 export type ArtifactStoreLike = {
   readonly root: string;
   readonly db: DatabaseSync;
   prepare(sql: string): StatementSync;
 };
+export type ArtifactWriteStore = ArtifactStoreLike & { readonly fileWriter: FileWriter };
 
 export type StoredArtifactRecord = {
   id: string;
@@ -111,8 +113,12 @@ type ArtifactSource = {
   bytes?: Buffer;
   expectedSha256?: string;
   maxBytes?: number;
+  signal?: AbortSignal;
 };
-export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSource) {
+export async function stageArtifact(store: ArtifactWriteStore, params: ArtifactSource) {
+  const guard = artifactGuard(params.signal);
+  const retainedBytes = params.bytes?.length ?? 0;
+  guard?.();
   relativeName(params.name);
   const limit = params.maxBytes ?? (params.runId ? getArtifactByteLimit(store) : LIMITS.fileBytes);
   const tooLargeFault = () =>
@@ -131,15 +137,18 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
   const fileId = id(params.runId ? 'artifact' : 'file');
   const filesRoot = path.join(store.root, 'files');
   const target = await safePath(filesRoot, fileId, true);
+  const unpin = trackStagingBlob(store.db, fileId);
   const out = await open(
     target,
     constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_EXCL,
     0o600,
-  );
+  ).catch((error: unknown) => {
+    unpin();
+    throw error;
+  });
   const hash = createHash('sha256');
   let total = 0;
   let succeeded = false;
-  const unpin = trackStagingBlob(store.db, fileId);
   let mark: BigIntStats | undefined;
   const sameFile = (s: BigIntStats) =>
     !!mark?.ino &&
@@ -173,6 +182,7 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
         if (stat.size > limit) throw tooLargeFault();
         const buf = Buffer.allocUnsafe(CHUNK_BYTES);
         while (true) {
+          guard?.();
           const { bytesRead } = await src.read(buf, 0, buf.length, total);
           if (bytesRead === 0) break;
           const pos = total;
@@ -187,6 +197,7 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
       }
     } else if (params.stream) {
       for await (const rawChunk of params.stream) {
+        guard?.();
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
         const pos = total;
         total += chunk.length;
@@ -196,10 +207,16 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
       }
     } else if (params.bytes) {
       total = params.bytes.length;
-      for (let offset = 0; offset < total; offset += CHUNK_BYTES) {
-        const slice = params.bytes.subarray(offset, offset + CHUNK_BYTES);
-        hash.update(slice);
-        await writeChunkAt(out, slice, offset);
+      if (total <= LIMITS.fileBytes) {
+        hash.update(params.bytes);
+        await out.writeFile(params.bytes);
+      } else {
+        for (let offset = 0; offset < total; offset += CHUNK_BYTES) {
+          guard?.();
+          const chunk = params.bytes.subarray(offset, offset + CHUNK_BYTES);
+          hash.update(chunk);
+          await writeChunkAt(out, chunk, offset);
+        }
       }
     } else {
       throw new Fault('invalid_file', 'Missing artifact source.', 400);
@@ -231,8 +248,8 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
       record,
       publication,
       commit() {
-        publishArtifacts(store, [publication]);
-        return record;
+        const pending = publishArtifacts(store, [publication], undefined, guard, retainedBytes);
+        return pending ? pending.then(() => record) : record;
       },
       discard: () => publication.discard(removeOwned),
     };
@@ -253,10 +270,10 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
   }
 }
 
-export async function storeArtifactStreamOrPath(store: ArtifactStoreLike, params: ArtifactSource) {
+export async function storeArtifactStreamOrPath(store: ArtifactWriteStore, params: ArtifactSource) {
   const staged = await stageArtifact(store, params);
   try {
-    return staged.commit();
+    return await staged.commit();
   } catch (error) {
     await staged.discard();
     throw error;
@@ -275,7 +292,7 @@ export function attachReceivedArtifact(
 
 /** Persist a worker-reported `ArtifactPayload` (either local file reference or inline Base64). */
 export async function persistWorkerArtifact(
-  store: ArtifactStoreLike & {
+  store: ArtifactWriteStore & {
     addFile(
       owner: string,
       name: string,
@@ -283,12 +300,15 @@ export async function persistWorkerArtifact(
       allowedNodes?: string[],
       runId?: string,
       subject?: string,
+      origin?: undefined,
+      signal?: AbortSignal,
     ): Promise<StoredArtifactRecord>;
   },
   owner: string,
   runId: string,
   artifact: ArtifactPayload,
   allowedNodes?: string[],
+  signal?: AbortSignal,
 ): Promise<StoredArtifactRecord> {
   const receipt = receipts.get(artifact);
   if (receipt) {
@@ -314,6 +334,7 @@ export async function persistWorkerArtifact(
       allowedNodes,
       sourcePath: artifact.localPath,
       expectedSha256: artifact.sha256,
+      signal,
     });
   }
   const bytes = Buffer.from(artifact.content, 'base64');
@@ -321,7 +342,16 @@ export async function persistWorkerArtifact(
     const digest = createHash('sha256').update(bytes).digest('hex');
     if (digest !== artifact.sha256)
       throw new Fault('artifact_integrity', 'Artifact digest does not match.', 502);
-    return store.addFile(owner, artifact.name, bytes, allowedNodes, runId);
+    return store.addFile(
+      owner,
+      artifact.name,
+      bytes,
+      allowedNodes,
+      runId,
+      undefined,
+      undefined,
+      signal,
+    );
   }
   return storeArtifactStreamOrPath(store, {
     owner,
@@ -330,6 +360,7 @@ export async function persistWorkerArtifact(
     allowedNodes,
     bytes,
     expectedSha256: artifact.sha256,
+    signal,
   });
 }
 

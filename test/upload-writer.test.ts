@@ -101,6 +101,33 @@ test('upload writer: disconnect immediately returns the slot, close rejects the 
   assert.deepEqual(values(), []);
 });
 
+test('artifact admission counts retained result bytes separately; one large local buffer can still make progress', async (t) => {
+  const { w, db, other, put, values } = await writer(t),
+    mib = 1024 ** 2;
+  const publish = async (owner: string, bytes: number, name: string) =>
+    w.publish(owner, bytes, undefined, () => {
+      put(name);
+      db.exec('COMMIT');
+    });
+  other.exec('BEGIN IMMEDIATE');
+  const first = publish('a', 24 * mib, 'a');
+  await assert.rejects(publish('a', 9 * mib, 'owner-overflow'), {
+    code: 'persistence_failed',
+    uncertain: true,
+  });
+  const second = publish('b', 24 * mib, 'b'),
+    third = publish('c', 16 * mib, 'c');
+  await assert.rejects(publish('d', 1, 'global-overflow'), { code: 'persistence_failed' });
+  other.exec('ROLLBACK');
+  await Promise.all([first, second, third]);
+  other.exec('BEGIN IMMEDIATE');
+  const large = publish('a', 80 * mib, 'large');
+  await assert.rejects(publish('b', 1, 'overflow'), { code: 'persistence_failed' });
+  other.exec('ROLLBACK');
+  await large;
+  assert.deepEqual(values(), ['a', 'b', 'c', 'large']);
+});
+
 test('upload writer: individual shorter deadlines and revoked non-head waiters expire under a live lock', async (t) => {
   const { w, db, other, put, values } = await writer(t);
   other.exec('BEGIN IMMEDIATE');

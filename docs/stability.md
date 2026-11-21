@@ -258,9 +258,21 @@ process memory or the duration of a file transfer. One timer probes the writer l
 queued file writes. Admitted owners take turns, FIFO within each owner; new arrivals cannot
 bypass the queue. A turn is one reservation or publication, not an entire upload. A disconnect
 notification releases that caller's wait budget without waiting for the next lock probe.
-Another caller waiting for the same inline image can still use its copy. Worker-result
-artifacts do not use this upload queue: their metadata publication still waits synchronously
-on a competing SQLite writer and can delay unrelated gateway requests.
+Another caller waiting for the same inline image can still use its copy.
+
+Completed worker artifacts share the lock probe and owner rotation, not the buffered upload
+slots or byte quota. Staged batches have eight waiting places per owner and 64 in total.
+Their separate 32/64 MiB wait budgets count retained result frames or local buffers, not file
+bytes already streamed to disk. One larger, otherwise valid local buffer can enter an empty
+output queue. Only acquisition waits (up to the connection timeout or five seconds, whichever
+is shorter). While a transferred result waits, heartbeats and other RPCs still run. Loss of
+the lease, cancellation or expiry before admission publishes no part of that batch. After
+acquisition the gateway commits the batch and issues its receipts without yielding. A lost
+commit acknowledgement is reconciled against the catalog; it does not redispatch the worker.
+The atomic batch is the set of staged transfers in that RPC, not every output of the run.
+Inline outputs already accepted from the worker are stored individually under the run's
+cancellation signal. The later tool-completion checkpoint uses a separate transaction and
+can still synchronously wait for a writer.
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
 It does not sweep unmarked files. In particular, an empty filesystem entry left before the first

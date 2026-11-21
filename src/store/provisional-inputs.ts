@@ -9,12 +9,8 @@ import { isWriteUnavailable } from './checkpoint.js';
 import { tryBeginWrite } from './write-lock.js';
 import { withSavepoint } from './savepoint.js';
 import { UploadRecountRequired } from './upload-usage.js';
-import {
-  checkUploadRoom,
-  UploadWriter,
-  UnconfirmedFileCommit,
-  type UploadPolicy,
-} from './upload-budget.js';
+import { checkUploadRoom, UnconfirmedFileCommit, type UploadPolicy } from './upload-budget.js';
+import { FileWriter } from './file-writer.js';
 
 type Input = {
   id: string;
@@ -54,13 +50,11 @@ export class ProvisionalInputs {
   private closed = false;
   private delay = 10;
   private warnedAt = -Infinity;
-  private writer: UploadWriter;
   constructor(
     private db: DatabaseSync,
     private root: string,
-  ) {
-    this.writer = new UploadWriter(db);
-  }
+    private writer = new FileWriter(db),
+  ) {}
   private q(sql: string) {
     let s = this.statements.get(sql);
     if (!s) {

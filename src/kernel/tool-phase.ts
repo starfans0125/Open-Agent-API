@@ -25,6 +25,7 @@ import {
 import { stepIdFor } from './run-state.js';
 import { runMemoryTool } from './memory-tools.js';
 import { persistWorkerArtifact } from '../store/large-artifacts.js';
+import { ReceivedResultFault } from '../fabric/artifact-transfer.js';
 import { callDelegate } from './delegate.js';
 import type { KernelRuntime } from './runtime.js';
 import type { ExecutionSlice } from './types.js';
@@ -416,7 +417,14 @@ export async function callTool(
       const refs = [];
       for (const artifact of answer.artifacts ?? []) {
         const allowed = bundle.agent.allowedNodes;
-        const file = await persistWorkerArtifact(rt.store, run.owner, run.id, artifact, allowed);
+        const file = await persistWorkerArtifact(
+          rt.store,
+          run.owner,
+          run.id,
+          artifact,
+          allowed,
+          signal,
+        );
         refs.push({
           id: file.id,
           name: file.name,
@@ -461,6 +469,8 @@ export async function callTool(
       if (
         attempt === 0 &&
         binding.capability.effect === 'read' &&
+        !received &&
+        !(fault instanceof ReceivedResultFault) &&
         !signal.aborted &&
         ['node_disconnected', 'work_timeout'].includes(fault.code)
       ) {

@@ -145,6 +145,7 @@ export async function runNativeAgent(
     run,
     bundle.agent.allowedNodes,
     native.artifacts,
+    signal,
   );
   checkAbort(signal);
   nativeStep.status = 'completed';

@@ -52,7 +52,7 @@ async function stagePair(s: Store, runId: string) {
 }
 for (const mode of ['committed', 'absent', 'unreadable', 'partial', 'mismatch'] as const)
   test(
-    'artifact publication: lost outer release across a verified batch (' + mode + ')',
+    'artifact publication: lost outer commit across a verified batch (' + mode + ')',
     async (t) => {
       const s = await setup();
       try {
@@ -78,7 +78,7 @@ for (const mode of ['committed', 'absent', 'unreadable', 'partial', 'mismatch'] 
           'CREATE TEMP TRIGGER count_artifact AFTER INSERT ON main.files BEGIN SELECT count_artifact_insert(); END',
         );
         t.mock.method(db, 'exec', (sql: string) => {
-          if (!ended && sql === 'RELEASE oaa_change') {
+          if (!ended && sql === 'COMMIT') {
             exec(mode === 'absent' ? 'ROLLBACK' : sql);
             ended = true;
             if (mode === 'partial')
@@ -185,7 +185,7 @@ test('artifact publication: buffered and path-based outputs use the same proof w
   let acks = 0;
   t.mock.method(s.db, 'exec', (sql: string) => {
     exec(sql);
-    if (sql === 'RELEASE oaa_change') {
+    if (sql === 'COMMIT') {
       acks++;
       throw lost();
     }

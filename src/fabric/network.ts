@@ -48,8 +48,8 @@ import {
   NODE_HANDSHAKE_MS,
   type NodeMessage,
 } from './node-messages.js';
-import type { ArtifactStoreLike } from '../store/large-artifacts.js';
-import { IncomingArtifacts } from './artifact-transfer.js';
+import type { ArtifactWriteStore } from '../store/large-artifacts.js';
+import { IncomingArtifacts, ReceivedResultFault } from './artifact-transfer.js';
 
 const advertisementSchema = z
   .object({
@@ -73,6 +73,8 @@ type Pending = {
   timer: NodeJS.Timeout;
   lease: NodeJS.Timeout;
   leaseId: string;
+  deadline: number;
+  finishing?: boolean;
   kind: 'install' | Work['kind'];
   cancellation?: Fault;
   transfers?: IncomingArtifacts;
@@ -95,47 +97,60 @@ export class RemoteExecutor implements Executor {
     private advert: NodeAdvertisement,
     readonly leaseMs: number,
     readonly changed: (advertisement: NodeAdvertisement) => void,
-    private readonly artifactStore?: ArtifactStoreLike,
+    private readonly artifactStore?: ArtifactWriteStore,
   ) {
-    socket.on('message', (bytes) => this.message(bytes.toString()));
+    socket.on('message', (bytes) => {
+      const raw = bytes.toString();
+      this.message(raw, Buffer.isBuffer(bytes) ? bytes.length : Buffer.byteLength(raw));
+    });
     socket.once('close', () => this.disconnect());
   }
   disconnect(): void {
     if (this.disconnected) return;
     this.disconnected = true;
     for (const [id, pending] of this.pending) {
-      this.cleanup(id);
-      pending.reject(
+      const fault =
         pending.cancellation ??
-          new Fault(
-            'node_disconnected',
-            'Worker disconnected or its trust was revoked; execution outcome may be unknown.',
-            503,
-          ),
-      );
+        new Fault(
+          'node_disconnected',
+          'Worker disconnected or its trust was revoked; execution outcome may be unknown.',
+          503,
+        );
+      this.rejectPending(id, pending, fault);
     }
     this.socket.terminate();
   }
   advertisement(): NodeAdvertisement {
     return this.advert;
   }
-  private cleanup(requestId: string): void {
+  private rejectPending(key: string, p: Pending, fault: Fault) {
+    if (this.pending.get(key) !== p) return;
+    const reason = p.finishing ? new ReceivedResultFault(fault) : fault;
+    this.cleanup(key, reason);
+    p.reject(reason);
+  }
+  private cleanup(requestId: string, reason?: Fault): void {
     const p = this.pending.get(requestId);
     if (!p) return;
+    this.pending.delete(requestId);
     clearTimeout(p.timer);
     clearInterval(p.lease);
     p.signal.removeEventListener('abort', p.abort);
     if (p.transfers) {
-      const done = p.transfers.discard();
+      const done = p.transfers.discard(reason);
       this.cleanups.add(done);
       void done.then(() => this.cleanups.delete(done));
     }
-    this.pending.delete(requestId);
   }
   private cancel(requestId: string, fault: Fault): void {
     const p = this.pending.get(requestId);
     if (!p || p.cancellation) return;
     p.cancellation = fault;
+    if (p.finishing) {
+      // A valid terminal frame already acknowledged the worker slot. Only local publication remains.
+      this.rejectPending(requestId, p, fault);
+      return;
+    }
     clearTimeout(p.timer);
     clearInterval(p.lease);
     // A sent cancellation is not evidence that the worker released its execution slot.
@@ -155,7 +170,7 @@ export class RemoteExecutor implements Executor {
     this.note(`closed: ${issue}`);
     this.socket.close(1008, 'Invalid protocol');
   }
-  private message(raw: string): void {
+  private message(raw: string, frameBytes: number): void {
     if (this.disconnected) return;
     // 每类上行消息都先过结构校验。
     let msg: NodeMessage;
@@ -184,14 +199,15 @@ export class RemoteExecutor implements Executor {
       const key = msg.id;
       const p = this.pending.get(key);
       // 迟到、重复、租约不符或不是发给本节点的请求：照旧忽略（至多提交一次）。
-      if (!p || msg.leaseId !== p.leaseId) return this.note(`ignored ${msg.type} for ${key}`);
+      if (!p || msg.leaseId !== p.leaseId || p.finishing)
+        return this.note(`ignored ${msg.type} for ${key}`);
       if (msg.type === 'artifact_chunk') {
         if (p.cancellation) return;
         if (!p.transfers) return this.refuse('Unexpected artifact transfer');
         void p.transfers
           .accept(msg)
           .then(() => {
-            if (this.pending.get(key) === p && !p.cancellation)
+            if (this.pending.get(key) === p && !p.cancellation && !p.finishing)
               send(this.socket, {
                 type: 'artifact_ack',
                 id: key,
@@ -201,7 +217,7 @@ export class RemoteExecutor implements Executor {
               });
           })
           .catch((error) => {
-            if (this.pending.get(key) === p) this.cancel(key, faultOf(error));
+            if (this.pending.get(key) === p && !p.finishing) this.cancel(key, faultOf(error));
           });
         return;
       }
@@ -212,7 +228,7 @@ export class RemoteExecutor implements Executor {
           .emit(event)
           .then((answer) => {
             const answered = event.type === 'approval' || event.type === 'client_tool';
-            if (answered && this.pending.get(key) === p && !p.cancellation)
+            if (answered && this.pending.get(key) === p && !p.cancellation && !p.finishing)
               send(this.socket, {
                 type: 'action',
                 id: key,
@@ -222,7 +238,7 @@ export class RemoteExecutor implements Executor {
               });
           })
           .catch((e) => {
-            if (this.pending.get(key) === p) this.cancel(key, faultOf(e));
+            if (this.pending.get(key) === p && !p.finishing) this.cancel(key, faultOf(e));
           });
         return;
       }
@@ -250,10 +266,12 @@ export class RemoteExecutor implements Executor {
         p.reject(new Fault('invalid_protocol', 'Worker returned a malformed result.', 502, true));
         return this.refuse((error as Error).message);
       }
-      try {
-        p.transfers?.finish(result);
-      } catch (error) {
+      const accept = () => {
         this.cleanup(key);
+        p.resolve(result);
+      };
+      if (!p.transfers) return accept();
+      const reject = (error: unknown) => {
         const fault =
           error instanceof Fault
             ? error
@@ -263,10 +281,41 @@ export class RemoteExecutor implements Executor {
                 500,
                 true,
               );
-        return p.reject(fault);
+        this.rejectPending(key, p, fault);
+      };
+      p.finishing = true;
+      try {
+        const wait = p.transfers.finish(result, {
+          frameBytes,
+          accepted: accept,
+          check: () => {
+            if (
+              this.disconnected ||
+              this.pending.get(key) !== p ||
+              this.socket.readyState !== WebSocket.OPEN ||
+              Date.now() - this.lastSeen > this.leaseMs
+            )
+              throw new Fault(
+                'node_disconnected',
+                'Worker lease was lost before artifact publication.',
+                503,
+                true,
+              );
+            if (performance.now() >= p.deadline)
+              throw new Fault(
+                'work_timeout',
+                'Worker result missed its publication deadline.',
+                504,
+                true,
+              );
+            if (p.signal.aborted)
+              throw new Fault('cancelled', 'Worker result publication was cancelled.', 409, true);
+          },
+        });
+        if (wait) void wait.catch(reject);
+      } catch (error) {
+        reject(error);
       }
-      this.cleanup(key);
-      p.resolve(result);
     } catch (error) {
       this.refuse(`rejected ${msg.type}: ${(error as Error).message}`);
     }
@@ -316,6 +365,7 @@ export class RemoteExecutor implements Executor {
         timer,
         lease,
         leaseId,
+        deadline: performance.now() + timeoutMs,
         kind,
         ...((kind === 'native' || kind === 'tool') && this.artifactStore
           ? {
@@ -450,12 +500,13 @@ export class NodeHub {
   private heartbeatTimer: NodeJS.Timeout;
   private policies = new Map<string, NodePolicy>();
   private peers = new Map<WebSocket, string>();
+  private retiring = new Set<Promise<void>>();
   private wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.nodeMessageBytes });
   constructor(
     readonly credentials: NodeCredential[],
     readonly leaseMs = 15_000,
     policies: NodePolicy[] = [],
-    private readonly artifactStore?: ArtifactStoreLike,
+    private readonly artifactStore?: ArtifactWriteStore,
   ) {
     if (new Set(credentials.map((c) => c.nodeId)).size !== credentials.length)
       throw new Fault(
@@ -521,13 +572,21 @@ export class NodeHub {
     const affected = node?.active ?? 0;
     if (policy.state === 'revoked') {
       // Remove scheduling authority and ignore future frames before asynchronous socket close.
-      this.nodes.delete(policy.nodeId);
-      if (node?.executor instanceof RemoteExecutor) node.executor.disconnect();
+      if (node?.executor instanceof RemoteExecutor) this.retireRemote(policy.nodeId, node.executor);
       for (const [socket, nodeId] of this.peers) if (nodeId === policy.nodeId) socket.terminate();
     }
     this.events.emit('change', policy.owner);
     this.pump();
     return { affected_jobs: affected, disconnected: policy.state === 'revoked' };
+  }
+  private retireRemote(nodeId: string, executor: RemoteExecutor) {
+    if (this.nodes.get(nodeId)?.executor !== executor) return;
+    this.nodes.delete(nodeId);
+    // A retired worker is no longer selectable, but cleanup still needs the live catalog.
+    const drained = executor.close();
+    this.retiring.add(drained);
+    const release = () => this.retiring.delete(drained);
+    void drained.then(release, release);
   }
   private admissionReasons(nodeId: string): PlacementReason[] {
     const state = this.policy(nodeId);
@@ -644,7 +703,7 @@ export class NodeHub {
             ],
           });
           ws.once('close', () => {
-            if (this.nodes.get(nodeId)?.executor === executor) this.nodes.delete(nodeId);
+            this.retireRemote(nodeId, executor);
             this.events.emit('change', credential.owner);
             this.pump();
           });
@@ -1078,10 +1137,11 @@ export class NodeHub {
         : Date.now() - start;
       job.resolve({ result, nodeId: node.credential.nodeId, executionMs });
     } catch (error) {
-      const fault =
-        executionDeadline?.aborted && !job.signal.aborted
-          ? new Fault('work_timeout', 'Execution exceeded its deadline.', 504)
-          : faultOf(error);
+      let fault = faultOf(error);
+      if (executionDeadline?.aborted && !job.signal.aborted) {
+        const timeout = new Fault('work_timeout', 'Execution exceeded its deadline.', 504);
+        fault = fault instanceof ReceivedResultFault ? new ReceivedResultFault(timeout) : timeout;
+      }
       if (fault.code === 'cancelled' && job.signal.aborted) health.cancelled++;
       else {
         node.failures++;
@@ -1111,6 +1171,7 @@ export class NodeHub {
     this.peers.clear();
     this.nodes.clear();
     this.wss.close();
+    await Promise.all(this.retiring);
   }
 }
 function dedupeReasons(

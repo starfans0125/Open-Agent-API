@@ -8,13 +8,19 @@ import {
   attachReceivedArtifact,
   getArtifactByteLimit,
   stageArtifact,
-  type ArtifactStoreLike,
+  type ArtifactWriteStore,
 } from '../store/large-artifacts.js';
-import { publishArtifacts } from '../store/artifact-publication.js';
+import { artifactGuard, publishArtifacts } from '../store/artifact-publication.js';
 import { ARTIFACT_CHUNK_BYTES, type ArtifactChunk } from './node-messages.js';
 
 type WireArtifact = ArtifactPayload & { transferIndex?: number };
 type Chunk = Omit<ArtifactChunk, 'type' | 'id' | 'leaseId'>;
+/** Local evidence that the terminal frame was accepted. Never infer this from a peer's error code. */
+export class ReceivedResultFault extends Fault {
+  constructor(fault: Fault) {
+    super(fault.code, fault.text ?? fault.message, fault.status, true);
+  }
+}
 const bad = () =>
   new Fault(
     'artifact_integrity',
@@ -119,9 +125,10 @@ export class IncomingArtifacts {
   private files = new Map<number, Incoming>();
   private busy = false;
   private closed = false;
+  private wait?: AbortController;
   private reserved = 0;
   constructor(
-    private store: ArtifactStoreLike,
+    private store: ArtifactWriteStore,
     private owner: string,
     private runId: string,
     private allowedNodes?: string[],
@@ -197,7 +204,19 @@ export class IncomingArtifacts {
       this.busy = false;
     }
   }
-  finish(result: unknown) {
+  finish(
+    result: unknown,
+    {
+      check,
+      accepted,
+      frameBytes = 0,
+    }: {
+      check?: () => void;
+      accepted?: () => void;
+      frameBytes?: number;
+    } = {},
+  ): void | Promise<void> {
+    if (this.closed || this.busy) throw bad();
     const artifacts = (result as { artifacts?: WireArtifact[] } | undefined)?.artifacts ?? [];
     const items: { payload: WireArtifact; staged: Staged }[] = [];
     let total = this.reserved;
@@ -208,8 +227,6 @@ export class IncomingArtifacts {
       }
       const staged = this.files.get(index)?.ready;
       if (
-        this.closed ||
-        this.busy ||
         !staged ||
         payload.transferIndex !== index ||
         payload.content !== '' ||
@@ -228,19 +245,29 @@ export class IncomingArtifacts {
         413,
         true,
       );
+    this.closed = true;
     if (items.length) {
-      publishArtifacts(
+      this.wait = new AbortController();
+      return publishArtifacts(
         this.store,
         items.map(({ staged }) => staged.publication),
+        () => {
+          for (const { payload, staged } of items)
+            attachReceivedArtifact(this.store, payload, staged.record);
+          this.files.clear();
+          this.wait = undefined;
+          accepted?.();
+        },
+        artifactGuard(this.wait.signal, check),
+        frameBytes,
       );
-      for (const { payload, staged } of items)
-        attachReceivedArtifact(this.store, payload, staged.record);
     }
-    this.closed = true;
-    this.files.clear();
+    accepted?.();
   }
-  async discard() {
+  async discard(reason?: Fault) {
     this.closed = true;
+    this.wait?.abort(reason);
+    this.wait = undefined;
     const remaining = [...this.files.values()];
     this.files.clear();
     for (const f of remaining) f.stream.destroy(new Error('Artifact transfer closed.'));

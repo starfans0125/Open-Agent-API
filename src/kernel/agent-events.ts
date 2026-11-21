@@ -124,10 +124,18 @@ export async function storeNativeArtifacts(
   run: Run,
   allowedNodes: Parameters<Store['addFile']>[3],
   artifacts: ArtifactPayload[] = [],
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const ids: string[] = [];
   for (const artifact of artifacts) {
-    const file = await persistWorkerArtifact(store, run.owner, run.id, artifact, allowedNodes);
+    const file = await persistWorkerArtifact(
+      store,
+      run.owner,
+      run.id,
+      artifact,
+      allowedNodes,
+      signal,
+    );
     ids.push(file.id);
   }
   return ids;

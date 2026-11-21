@@ -17,7 +17,7 @@ import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
 import { LIMITS } from '../core/limits.js';
 import { sourcesOf, transitionFault } from '../core/run-status.js';
 import { inputPreview, textPrefix } from './inspection.js';
-import { Fault, id, noAgent, sha, readBounded, relativeName } from '../core/util.js';
+import { Fault, noAgent, sha, readBounded } from '../core/util.js';
 import {
   finishOutput,
   isOutputEvent,
@@ -30,6 +30,7 @@ import { installRunOutcomes } from './run-outcomes.js';
 import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
+import { FileWriter } from './file-writer.js';
 import { terminalOptions, validateStepCompletion, type CheckpointOptions } from './checkpoint.js';
 import {
   stageWorkflowCompletion,
@@ -122,6 +123,7 @@ const summaryRow = (row: Row, created: number): SummaryRow => ({
 });
 export class Store {
   readonly db: DatabaseSync;
+  readonly fileWriter: FileWriter;
   readonly provisionalInputs: ProvisionalInputs;
   readonly events = new EventEmitter();
   /** Synchronous database-only sink; public notifications and network I/O follow commit. */
@@ -151,7 +153,8 @@ export class Store {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const file = path.join(root, 'state.sqlite');
     this.db = new DatabaseSync(file);
-    this.provisionalInputs = new ProvisionalInputs(this.db, root);
+    this.fileWriter = new FileWriter(this.db);
+    this.provisionalInputs = new ProvisionalInputs(this.db, root, this.fileWriter);
     chmodSync(file, 0o600);
     try {
       this.db.exec(
@@ -1365,26 +1368,13 @@ export class Store {
     runId?: string,
     subject?: string,
     origin?: 'inline' | UploadPolicy,
+    signal?: AbortSignal,
   ): Promise<FileRecord> {
-    const fileSubject = runId
-      ? String(
-          this.prepare('SELECT subject FROM runs WHERE id=?').get(runId)?.subject ?? LEGACY_SUBJECT,
-        )
-      : (subject ?? LEGACY_SUBJECT);
-    relativeName(name);
-    if (bytes.length > (runId ? getArtifactByteLimit(this) : LIMITS.fileBytes))
-      throw new Fault('file_too_large', 'File exceeds size limit.', 413);
-    const file: FileRecord = {
-      id: id(runId ? 'artifact' : 'file'),
-      owner,
-      name,
-      sha256: sha(bytes),
-      bytes: bytes.length,
-      createdAt: Date.now(),
-      allowedNodes,
-      runId,
-    };
-    await writeFileRecord(this, file, fileSubject, bytes, origin);
+    const file = await writeFileRecord(
+      this,
+      { owner, name, bytes, allowedNodes, runId, subject, signal },
+      origin,
+    );
     if (bytes.length <= LIMITS.fileBytes) {
       const payload: FilePayload = {
         id: file.id,
