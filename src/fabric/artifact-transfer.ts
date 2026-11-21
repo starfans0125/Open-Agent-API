@@ -10,7 +10,7 @@ import {
   stageArtifact,
   type ArtifactStoreLike,
 } from '../store/large-artifacts.js';
-import { withSavepoint } from '../store/savepoint.js';
+import { publishArtifacts } from '../store/artifact-publication.js';
 import { ARTIFACT_CHUNK_BYTES, type ArtifactChunk } from './node-messages.js';
 
 type WireArtifact = ArtifactPayload & { transferIndex?: number };
@@ -229,9 +229,10 @@ export class IncomingArtifacts {
         true,
       );
     if (items.length) {
-      withSavepoint(this.store.db, () => {
-        for (const { staged } of items) staged.commit();
-      });
+      publishArtifacts(
+        this.store,
+        items.map(({ staged }) => staged.publication),
+      );
       for (const { payload, staged } of items)
         attachReceivedArtifact(this.store, payload, staged.record);
     }

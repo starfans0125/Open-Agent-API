@@ -853,6 +853,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `data_placement_denied` | 403 | Input files are not allowed to be sent to this node |
 | `memory_too_large` | 413 | The memory entry exceeds 256 KB |
 | `artifact_integrity` | 502 | The native artifact digest does not match |
+| `artifact_commit_unconfirmed` | 409 | The artifact batch cannot be confirmed as committed or absent. No success receipt is issued and staging cleanup preserves its files. Inspect the run before retrying the producing operation. |
 | `artifacts_too_large` | 413 | The native artifact export exceeds the limit |
 | `unsafe_artifact` | 403 | The artifacts contain a symbolic link; automatic export was refused |
 

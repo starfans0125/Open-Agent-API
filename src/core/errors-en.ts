@@ -154,6 +154,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   data_placement_denied: ['Input files are not allowed to be sent to this node.'],
   memory_too_large: ['The memory entry exceeds 256 KB.'],
   artifact_integrity: ['The native artifact digest does not match.'],
+  artifact_commit_unconfirmed: ['The artifact metadata commit could not be confirmed. The files were retained.', 'Inspect the run and artifact records before repeating the producing operation.'],
   artifacts_too_large: ['The native artifact export exceeds the limit.'],
   unsafe_artifact: ['The artifacts contain a symbolic link; automatic export was refused.'],
   // tool

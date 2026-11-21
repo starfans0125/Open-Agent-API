@@ -877,6 +877,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `data_placement_denied` | 403 | 输入文件不允许发送到该节点 |
 | `memory_too_large` | 413 | 记忆条目超过 256 KB |
 | `artifact_integrity` | 502 | 原生产物摘要不匹配 |
+| `artifact_commit_unconfirmed` | 409 | 无法确认整批产物已提交或不存在。不出具成功凭据，暂存清理保留文件；先核对运行记录，不要直接重放产生文件的操作。 |
 | `artifacts_too_large` | 413 | 原生产物导出超过上限 |
 | `unsafe_artifact` | 403 | 产物中含符号链接，拒绝自动导出 |
 

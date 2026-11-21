@@ -212,6 +212,7 @@ const ROWS: Row[] = [
   ['data_placement_denied', 403, 'file', _, '输入文件不允许发送到该节点'],
   ['memory_too_large', 413, 'file', _, '记忆条目超过 256 KB'],
   ['artifact_integrity', 502, 'file', _, '原生产物摘要不匹配'],
+  ['artifact_commit_unconfirmed', 409, 'file', _, '产物元数据的提交结果不明，原文件已保留', '先核对运行和产物记录，不要重放产生文件的操作'],
   ['artifacts_too_large', 413, 'file', _, '原生产物导出超过上限'],
   ['unsafe_artifact', 403, 'file', _, '产物中含符号链接，拒绝自动导出'],
   // tool

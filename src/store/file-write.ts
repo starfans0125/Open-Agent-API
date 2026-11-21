@@ -7,6 +7,7 @@ import {
 } from './large-artifacts.js';
 import type { ProvisionalInputs } from './provisional-inputs.js';
 import type { UploadPolicy } from './upload-budget.js';
+import { ArtifactPublication, publishArtifacts } from './artifact-publication.js';
 
 export async function writeFileRecord(
   store: ArtifactStoreLike & { provisionalInputs: ProvisionalInputs },
@@ -31,7 +32,7 @@ export async function writeFileRecord(
       );
     else {
       await writePrivate(path.join(store.root, 'files'), file.id, bytes, true);
-      insert();
+      publishArtifacts(store, [new ArtifactPublication(store, file, subject, unpin)]);
     }
   } finally {
     unpin();

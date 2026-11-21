@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants, type ReadStream } from 'node:fs';
-import { open, unlink, type FileHandle } from 'node:fs/promises';
+import { constants, type BigIntStats, type ReadStream } from 'node:fs';
+import { lstat, open, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { Readable } from 'node:stream';
@@ -9,6 +9,7 @@ import { LIMITS } from '../core/limits.js';
 import { artifactMedia, type MediaKind } from '../core/media.js';
 import { Fault, id, relativeName, safePath } from '../core/util.js';
 import { restrictToOwner } from '../core/win-acl.js';
+import { ArtifactPublication, publishArtifacts } from './artifact-publication.js';
 
 export type ArtifactStoreLike = {
   readonly root: string;
@@ -139,6 +140,29 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
   let total = 0;
   let succeeded = false;
   const unpin = trackStagingBlob(store.db, fileId);
+  let mark: BigIntStats | undefined;
+  const sameFile = (s: BigIntStats) =>
+    !!mark?.ino &&
+    s.isFile() &&
+    s.dev === mark.dev &&
+    s.ino === mark.ino &&
+    s.birthtimeNs === mark.birthtimeNs &&
+    s.size === mark.size;
+  // Windows can finalize the modification time only after the last writer closes.
+  const settleWindowsStamp = async () => {
+    const closed = await lstat(target, { bigint: true }).catch(() => undefined);
+    mark = closed && sameFile(closed) ? closed : undefined;
+  };
+  const removeOwned = async (stillAbsent: () => boolean) => {
+    if (!mark?.ino) return;
+    const actual = await lstat(target, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== 'ENOENT') throw e;
+    });
+    if (actual && sameFile(actual) && actual.mtimeNs === mark.mtimeNs && stillAbsent())
+      await unlink(target).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+  };
   try {
     if (params.sourcePath) {
       const src = await open(params.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -184,8 +208,12 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
     if (params.expectedSha256 && digest !== params.expectedSha256)
       throw new Fault('artifact_integrity', 'Artifact digest does not match.', 502);
 
+    mark = await out.stat({ bigint: true });
     await out.close();
-    if (process.platform === 'win32') await restrictToOwner(target);
+    if (process.platform === 'win32') {
+      await settleWindowsStamp();
+      await restrictToOwner(target);
+    }
 
     const record: StoredArtifactRecord = {
       id: fileId,
@@ -197,29 +225,30 @@ export async function stageArtifact(store: ArtifactStoreLike, params: ArtifactSo
       allowedNodes: params.allowedNodes,
       runId: params.runId,
     };
+    const publication = new ArtifactPublication(store, record, fileSubject, unpin);
     succeeded = true;
     return {
       record,
+      publication,
       commit() {
-        store
-          .prepare('INSERT INTO files(id,owner,payload,subject) VALUES(?,?,?,?)')
-          .run(record.id, params.owner, JSON.stringify(record), fileSubject);
-        unpin();
+        publishArtifacts(store, [publication]);
         return record;
       },
-      async discard() {
-        try {
-          await unlink(target);
-        } finally {
-          unpin();
-        }
-      },
+      discard: () => publication.discard(removeOwned),
     };
   } finally {
     if (!succeeded) {
-      unpin();
+      mark ??= await out.stat({ bigint: true }).catch(() => undefined);
       await out.close().catch(() => {});
-      await unlink(target).catch(() => {});
+      if (process.platform === 'win32') await settleWindowsStamp();
+      try {
+        await removeOwned(
+          () =>
+            !store.db.isTransaction && !store.prepare('SELECT 1 FROM files WHERE id=?').get(fileId),
+        ).catch(() => {});
+      } finally {
+        unpin();
+      }
     }
   }
 }
