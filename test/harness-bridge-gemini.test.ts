@@ -35,7 +35,8 @@ function model(parallel = false, text = 'Editing.') {
   });
 }
 async function bridgeSetup(m: FixtureModel) {
-  const s = await setup(m);
+  // These cases exercise pairing across requests, not expiry. Keep the call live for the test.
+  const s = await setup(m, { approvalTimeoutMs: 300_000 });
   s.store.publish(
     'owner',
     makeBundle(agent({ id: 'agent/bridge', tools: [builtin('list_files')] })),
@@ -231,6 +232,8 @@ test('gemini bridge: unpaired or unknown results fall back to a new request; run
     const runId = first.headers['x-run-id'];
     const parts = partsOf(first.json());
     const callId = parts[1]!.functionCall!.id;
+    const original = s.store.getApproval(callId, 'owner');
+    assert.equal(original.status, 'pending');
     const unknownId = await gemini(s, {
       contents: [USER, { role: 'user', parts: [response('edit-file', 'x', 'call_nope')] }],
     });
@@ -246,7 +249,7 @@ test('gemini bridge: unpaired or unknown results fall back to a new request; run
       contents: [USER, { role: 'model', parts }, { role: 'user', parts: [response('other', 'x')] }],
     });
     assert.notEqual(wrongName.headers['x-run-id'], runId);
-    assert.equal(s.store.getApproval(callId, 'owner').status, 'pending');
+    assert.deepEqual(s.store.getApproval(callId, 'owner'), original);
   } finally {
     await s.cleanup();
   }
