@@ -1,9 +1,8 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { setTimeout as delay } from 'node:timers/promises';
-import { Fault, RetryLaterFault } from '../core/util.js';
+import { Fault } from '../core/util.js';
 import { bi } from '../core/locale.js';
-import { isWriteContended, isWriteUnavailable } from './checkpoint.js';
-import { tryBeginWrite } from './write-lock.js';
+import type { UploadGuard } from './upload-writer.js';
+export { UploadWaitBudget, UploadWriter } from './upload-writer.js';
 import { fileBytes, fileDigest as digest } from './upload-facts.js';
 import { fileScopeIndexSpec, fileScopeLayout, scopeOnlyIndexSpec } from './file-scope-index.js';
 import { uploadUsage, type UsageConnection } from './upload-usage.js';
@@ -11,13 +10,13 @@ import { uploadUsage, type UsageConnection } from './upload-usage.js';
 export type UploadPolicy = {
   kind: 'inline' | 'upload';
   limit?: number;
-  guard?: () => void;
+  guard?: UploadGuard;
   coldReads?: {
     retry(
       owner: string,
       subject: string,
       retainedBytes: number,
-      guard: (() => void) | undefined,
+      guard: UploadGuard | undefined,
       reserve: () => Promise<void>,
     ): Promise<void>;
   };
@@ -87,93 +86,4 @@ export function checkUploadRoom(
       `This caller may store at most ${limit} bytes of files.`,
       413,
     );
-}
-
-const busy = () =>
-  new RetryLaterFault(
-    'upload_busy',
-    'File storage could not admit this upload within its wait budget.',
-    503,
-    1,
-  );
-/** Capacity for buffered callers, not a limit on total process memory or on durable files. */
-export class UploadWaitBudget {
-  private waiting = new Set<{ owner: string; bytes: number }>();
-  take(owner: string, bytes: number) {
-    let all = bytes,
-      own = bytes,
-      n = 1;
-    for (const w of this.waiting) {
-      all += w.bytes;
-      if (w.owner === owner) {
-        own += w.bytes;
-        n++;
-      }
-    }
-    if (this.waiting.size >= 64 || n > 8 || all > 64 * 1024 ** 2 || own > 32 * 1024 ** 2)
-      throw busy();
-    const held = { owner, bytes };
-    this.waiting.add(held);
-    return () => this.waiting.delete(held);
-  }
-}
-// Only acquisition is retried, never a write or a quota reservation.
-export class UploadWriter {
-  private budget = new UploadWaitBudget();
-  private stopped = false;
-  private timeout?: StatementSync;
-  constructor(private db: DatabaseSync) {}
-  close() {
-    this.stopped = true;
-    this.timeout = undefined;
-  }
-  async run<T>(
-    owner: string,
-    bytes: number,
-    guard: (() => void) | undefined,
-    work: () => T,
-    confirm?: () => boolean,
-  ): Promise<T> {
-    if (this.stopped) throw new Fault('shutting_down', 'File storage is shutting down.', 503);
-    let release: (() => void) | undefined;
-    const timeout = Number(
-      (this.timeout ??= this.db.prepare('PRAGMA busy_timeout')).get()!.timeout,
-    );
-    const until = performance.now() + Math.min(5000, timeout);
-    let backoff = 10;
-    try {
-      for (;;) {
-        if (this.stopped) throw new Fault('shutting_down', 'File storage is shutting down.', 503);
-        if (this.db.isTransaction)
-          throw new Fault('persistence_failed', 'An upload cannot use another transaction.', 500);
-        guard?.();
-        if (release && performance.now() >= until) throw busy();
-        try {
-          tryBeginWrite(this.db, release ? Number(this.timeout!.get()!.timeout) : timeout);
-          break;
-        } catch (e) {
-          if (!isWriteContended(e) || this.db.isTransaction) throw e;
-          const left = until - performance.now();
-          if (left <= 0) throw busy();
-          release ??= this.budget.take(owner, bytes);
-          await delay(Math.min(backoff, left));
-          backoff = Math.min(100, backoff * 2);
-        }
-      }
-      try {
-        const result = work();
-        try {
-          this.db.exec('COMMIT');
-        } catch (error) {
-          if (this.db.isTransaction || !isWriteUnavailable(error) || !confirm?.()) throw error;
-        }
-        return result;
-      } catch (e) {
-        if (this.db.isTransaction) this.db.exec('ROLLBACK');
-        throw e;
-      }
-    } finally {
-      release?.();
-    }
-  }
 }

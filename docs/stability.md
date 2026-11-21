@@ -254,8 +254,13 @@ This applies to creating the run, not to every database write. File-byte reserva
 publication have their own cooperative writer wait (at most five seconds). Contended writers
 and followers of an identical in-flight image are separately bounded to eight waiters / 32 MiB
 per owner and 64 waiters / 64 MiB overall. These are buffered byte budgets, not a limit on total
-process memory or the duration of a file transfer.
-If a waiting request abandons an inline image, another waiting request can still use its copy.
+process memory or the duration of a file transfer. One timer probes the writer lock for all
+queued file writes. Admitted owners take turns, FIFO within each owner; new arrivals cannot
+bypass the queue. A turn is one reservation or publication, not an entire upload. A disconnect
+notification releases that caller's wait budget without waiting for the next lock probe.
+Another caller waiting for the same inline image can still use its copy. Worker-result
+artifacts do not use this upload queue: their metadata publication still waits synchronously
+on a competing SQLite writer and can delay unrelated gateway requests.
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
 It does not sweep unmarked files. In particular, an empty filesystem entry left before the first

@@ -30,11 +30,18 @@ export function beginRunWrite(
 
 /** Try the writer lock once; restore the connection policy before any application code runs. */
 export function tryBeginWrite(db: DatabaseSync, busyTimeout: number) {
-  if (!busyTimeout) return db.exec('BEGIN IMMEDIATE');
-  db.exec('PRAGMA busy_timeout=0');
+  const ambient = db.isTransaction;
   try {
-    db.exec('BEGIN IMMEDIATE');
-  } finally {
-    db.exec(`PRAGMA busy_timeout=${busyTimeout}`);
+    if (!busyTimeout) return db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('PRAGMA busy_timeout=0');
+      db.exec('BEGIN IMMEDIATE');
+    } finally {
+      db.exec(`PRAGMA busy_timeout=${busyTimeout}`);
+    }
+  } catch (error) {
+    // A lost BEGIN acknowledgement or failed policy restore can leave our lock live.
+    if (!ambient && db.isTransaction) db.exec('ROLLBACK');
+    throw error;
   }
 }
