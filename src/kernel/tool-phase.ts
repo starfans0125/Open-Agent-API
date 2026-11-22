@@ -15,7 +15,7 @@ import {
   parsePublishedGraph,
   projectGraphOutput,
 } from '../lang/graph.js';
-import { Fault, canonical, checkAbort, faultOf, sha } from '../core/util.js';
+import { Fault, canonical, checkAbort, faultOf, sha, StepCheckpointFailure } from '../core/util.js';
 import type { EventInput } from '../store/output.js';
 import {
   ApprovalSuspension,
@@ -25,6 +25,7 @@ import {
 import { stepIdFor } from './run-state.js';
 import { runMemoryTool } from './memory-tools.js';
 import { persistWorkerArtifact } from '../store/large-artifacts.js';
+import { UnconfirmedStepCommit } from '../store/step-commit.js';
 import { ReceivedResultFault } from '../fabric/artifact-transfer.js';
 import { callDelegate } from './delegate.js';
 import type { KernelRuntime } from './runtime.js';
@@ -363,15 +364,31 @@ export async function callTool(
     step.status = 'completed';
     step.result = { value };
     delete step.error;
-    rt.store.checkpointStep(
-      run,
-      step,
-      {
-        type: 'tool.completed',
-        data: { step_id: stepId, node_id: 'kernel', artifacts: [] },
-      },
-      [],
-    );
+    try {
+      await rt.store.checkpointStep(
+        run,
+        step,
+        {
+          type: 'tool.completed',
+          data: { step_id: stepId, node_id: 'kernel', artifacts: [] },
+        },
+        [],
+      );
+    } catch (error) {
+      if (error instanceof UnconfirmedStepCommit) throw error;
+      const fault = new StepCheckpointFailure(
+        'Could not persist the kernel tool result.',
+        step.effect !== 'read',
+      );
+      delete step.result;
+      step.status = fault.uncertain ? 'uncertain' : 'failed';
+      step.error = fault.code;
+      await rt.store.failToolStep(run, step, {
+        type: 'tool.failed',
+        data: { step_id: step.id, code: fault.code, uncertain: fault.uncertain },
+      });
+      throw fault;
+    }
     slice.progressed = true;
     return value;
   }
@@ -438,7 +455,7 @@ export async function callTool(
       delete step.error;
       if (refs.length) rt.cache.invalidate();
       try {
-        rt.store.checkpointStep(
+        await rt.store.checkpointStep(
           run,
           step,
           {
@@ -447,12 +464,9 @@ export async function callTool(
           },
           refs.map((ref) => ref.id),
         );
-      } catch {
-        throw new Fault(
-          'step_checkpoint_failed',
-          'Tool output could not be committed. Execution was stopped.',
-          500,
-        );
+      } catch (error) {
+        if (error instanceof UnconfirmedStepCommit) throw error;
+        throw new StepCheckpointFailure();
       }
       committed = true;
       if (key && !refs.length)
@@ -461,7 +475,7 @@ export async function callTool(
       return value;
     } catch (error) {
       const fault = faultOf(error);
-      if (committed) throw fault;
+      if (committed || error instanceof UnconfirmedStepCommit) throw fault;
       if (received) {
         if (['write', 'unknown'].includes(binding.capability.effect)) fault.uncertain = true;
         delete step.result;
@@ -480,7 +494,7 @@ export async function callTool(
       }
       step.status = fault.uncertain ? 'uncertain' : 'failed';
       step.error = fault.code;
-      rt.store.step(step, {
+      await rt.store.failToolStep(run, step, {
         type: 'tool.failed',
         data: { step_id: stepId, code: fault.code, uncertain: fault.uncertain },
       });

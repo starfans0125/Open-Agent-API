@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { executeGraph, parseGraph, type GraphStep } from '../src/lang/graph.js';
 import { compileOaaLang, formatOaaLang } from '../src/lang/lang.js';
-import { Fault, sleep } from '../src/core/util.js';
+import { Fault, sleep, StepCheckpointFailure } from '../src/core/util.js';
 import { ApprovalSuspension } from '../src/core/suspension.js';
 import type { Effect } from '../src/core/contracts.js';
 import { setup, FixtureModel, agent, principal } from './helpers.js';
@@ -73,6 +73,24 @@ test('retry：结果未知的副作用和等待审批都不会被重试或掩盖
       throw new ApprovalSuspension(['approval_1']);
     }),
     (e: unknown) => e instanceof ApprovalSuspension,
+  );
+  assert.equal(calls, 1);
+});
+
+test('a local checkpoint failure cannot be retried or hidden by fallback, even when the step deadline fires', async () => {
+  let calls = 0;
+  const graphPolicy = graph({
+    timeout_ms: 100,
+    retry: { attempts: 2 },
+    fallback: { value: 'wrong' },
+  });
+  await assert.rejects(
+    executeGraph(graphPolicy, 1, live(), async (_step, _args, signal) => {
+      calls++;
+      await sleep(5000, signal).catch(() => {});
+      throw new StepCheckpointFailure();
+    }),
+    { code: 'step_checkpoint_failed' },
   );
   assert.equal(calls, 1);
 });

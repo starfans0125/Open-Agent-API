@@ -15,7 +15,7 @@ import type {
 import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
 import { LIMITS } from '../core/limits.js';
-import { sourcesOf, transitionFault } from '../core/run-status.js';
+import { saveSummary, writeStatus } from './run-snapshot.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
 import {
@@ -31,13 +31,24 @@ import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
+import {
+  clearStepIssues,
+  combinedUsage,
+  commitStep,
+  hasUnconfirmedSteps,
+  interruptUnconfirmedSteps,
+  latestStepArtifacts,
+  UnconfirmedStepCommit,
+  withStepWriter,
+  writeStepRow,
+} from './step-commit.js';
 import { terminalOptions, validateStepCompletion, type CheckpointOptions } from './checkpoint.js';
 import {
   stageWorkflowCompletion,
   WORKFLOW_EVENT_READY,
   type WorkflowEventKey,
 } from './workflow-events.js';
-import { refreshWaiting, waitingOn } from './waiting.js';
+import { refreshWaiting } from './waiting.js';
 import {
   approvalRows,
   approvalRow,
@@ -211,7 +222,7 @@ export class Store {
             JSON.stringify(run.output),
           );
           this.prepare('UPDATE runs SET payload=? WHERE id=?').run(this.snapshot(run), run.id);
-          this.saveSummary(run);
+          saveSummary(this, run);
         }
       }
       installRunOutcomes(this.db);
@@ -286,31 +297,6 @@ export class Store {
   }
   private snapshot(run: Run): string {
     return JSON.stringify({ ...run, output: [] });
-  }
-  private saveSummary(run: Run): void {
-    const summary = {
-      id: run.id,
-      agent: run.agentId,
-      model: run.route.model,
-      route: run.route.id,
-      status: run.status,
-      created_at: run.createdAt,
-      updated_at: run.updatedAt,
-      usage: run.usage,
-      error: run.error,
-      input: inputPreview(run.input),
-      ...waitingOn(this, run.id, run.status),
-    };
-    this.prepare(
-      `INSERT INTO run_summaries(run_id,owner,agent_id,status,ordinal,total_tokens,usage_known,payload,subject)
-      SELECT id,owner,agent_id,status,rowid,?,?,?,subject FROM runs WHERE id=?
-      ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,total_tokens=excluded.total_tokens,usage_known=excluded.usage_known,payload=excluded.payload`,
-    ).run(
-      run.usage?.total_tokens ?? 0,
-      run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
-      JSON.stringify(summary),
-      run.id,
-    );
   }
   private remember(runId: string, projection: Projection): void {
     this.projections.delete(runId);
@@ -552,7 +538,7 @@ export class Store {
         }
       }
       insertNewRun(this, run, this.snapshot(run), idem, fingerprint);
-      this.saveSummary(run);
+      saveSummary(this, run);
       let parentEvent: RunEvent | undefined;
       if (parentStart)
         parentEvent = this.insertEvent(
@@ -984,6 +970,10 @@ export class Store {
     final: (view: Run) => EventInput,
     failure?: { step?: ExecutionStep },
   ): void {
+    if (hasUnconfirmedSteps(run))
+      return interruptUnconfirmedSteps(this, run, (steps, actualEvents) => {
+        this.record(run, actualEvents, true, terminalOptions(run, final, { steps }), true);
+      });
     this.record(run, events, true, terminalOptions(run, final, failure));
   }
   openApproval(run: Run, approval: Approval): void {
@@ -1012,9 +1002,12 @@ export class Store {
     step: ExecutionStep,
     event: EventInput,
     artifactIds: string[] = [],
-  ): void {
-    validateStepCompletion(this, run, step, artifactIds, event);
-    this.record(run, [event], true, { completion: { step, artifactIds } });
+    usageDelta?: Run['usage'],
+  ): void | Promise<void> {
+    return this.stepWrite(run, step, () => {
+      validateStepCompletion(this, run, step, artifactIds, event);
+      this.record(run, [event], true, { completion: { step, artifactIds, usageDelta } });
+    });
   }
   /**
    * 外部智能体一轮的收尾：步骤完成、产物 ID 与检查点（含输出收尾事件）在同一个事务里落盘。
@@ -1025,9 +1018,35 @@ export class Store {
     step: ExecutionStep,
     events: EventInput[],
     artifactIds: string[],
-  ): void {
-    validateStepCompletion(this, run, step, artifactIds);
-    this.record(run, events, true, { completion: { step, artifactIds } });
+  ): void | Promise<void> {
+    return this.stepWrite(run, step, () => {
+      validateStepCompletion(this, run, step, artifactIds);
+      this.record(run, events, true, { completion: { step, artifactIds } });
+    });
+  }
+  private stepWrite(run: Run, step: ExecutionStep, work: () => void, quarantineFailure = false) {
+    return withStepWriter(
+      this.fileWriter,
+      run,
+      step,
+      work,
+      () => {
+        this.projections.delete(run.id);
+        this.eventRing.delete(run.id);
+      },
+      quarantineFailure,
+    );
+  }
+  failToolStep(run: Run, step: ExecutionStep, event: EventInput) {
+    return this.stepWrite(
+      run,
+      step,
+      () => {
+        if (this.getStep(step.id)?.status === 'completed') throw new UnconfirmedStepCommit();
+        this.mutation(run.id, () => writeStepRow(this, step), event, [], true);
+      },
+      true,
+    );
   }
   recordOutput(run: Run, events: EventInput[]): void {
     if (
@@ -1042,16 +1061,19 @@ export class Store {
     specs: EventInput[],
     snapshot: boolean,
     options: CheckpointOptions = {},
+    writerOwned = false,
   ): void {
     const { final, completion, reassign, stageAdmission, actions, committed } = options;
+    if (hasUnconfirmedSteps(run) && !options.tryLock) throw new UnconfirmedStepCommit();
     const owner = this.ownerOf(run.id);
     if (owner !== run.owner) throw new Fault('run_not_found', 'Response not found.', 404);
     let messages = this.output(run.id).messages;
     for (const spec of specs) messages = projectOutput(messages, spec);
     const view = {
       ...run,
+      usage: combinedUsage(run.usage, completion?.usageDelta),
       artifactIds: completion
-        ? [...new Set([...run.artifactIds, ...completion.artifactIds])]
+        ? latestStepArtifacts(this, run, completion.step, completion.artifactIds)
         : run.artifactIds,
       output: messages.map((m) => ({ ...m })),
       updatedAt: Date.now(),
@@ -1061,9 +1083,9 @@ export class Store {
     let changed: Approval[] = [];
     let pending: WorkflowEventKey[] = [];
     let wakeWebhook: (() => void) | undefined;
-    if (options.tryLock)
+    if (!writerOwned && options.tryLock)
       tryBeginWrite(this.db, Number(this.prepare('PRAGMA busy_timeout').get()!.timeout));
-    else this.db.exec('BEGIN IMMEDIATE');
+    else if (!writerOwned && !completion) this.db.exec('BEGIN IMMEDIATE');
     try {
       const enteringTerminal =
         snapshot &&
@@ -1072,7 +1094,7 @@ export class Store {
         !this.prepare('SELECT 1 FROM runs WHERE id=? AND status=?').get(run.id, view.status);
       if (actions) changed = changeApprovalRows(this, run, actions);
       if (completion) this.step(completion.step);
-      if (options.failedStep) this.step(options.failedStep);
+      for (const failed of options.failedSteps ?? []) this.step(failed);
       if (reassign) {
         this.prepare('UPDATE runs SET agent_id=? WHERE id=? AND owner=?').run(
           run.agentId,
@@ -1082,9 +1104,12 @@ export class Store {
         this.prepare('UPDATE run_summaries SET agent_id=? WHERE run_id=?').run(run.agentId, run.id);
       }
       for (const spec of specs) events.push(this.insertEvent(run.id, spec, view.updatedAt));
+      let saved = '',
+        summary = '';
       if (snapshot) {
-        this.writeStatus(view);
-        this.saveSummary(view);
+        saved = this.snapshot(view);
+        writeStatus(this, view, saved);
+        summary = saveSummary(this, view);
       }
       if (final) {
         const event = final(view);
@@ -1113,9 +1138,18 @@ export class Store {
             wakeWebhook = this.stageWebhook(view, event) ?? wakeWebhook;
         }
       publishAdmission = stageAdmission?.();
-      this.db.exec('COMMIT');
+      if (completion)
+        commitStep(this, view, completion.step, saved, summary, events, completion.artifactIds);
+      else this.db.exec('COMMIT');
     } catch (e) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      if (this.db.isTransaction) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch (rollback) {
+          if (completion) throw new UnconfirmedStepCommit();
+          throw rollback;
+        }
+      }
       throw e;
     }
     publishAdmission?.();
@@ -1125,6 +1159,8 @@ export class Store {
     run.output = view.output;
     run.updatedAt = view.updatedAt;
     run.artifactIds = view.artifactIds;
+    if (completion?.usageDelta) run.usage = view.usage;
+    if (options.tryLock) clearStepIssues(run);
     this.notifyBatch([
       ...events.map((event) => ({ name: run.id, value: event })),
       // Delivered only after commit: summary/metrics read models never see provisional state.
@@ -1133,22 +1169,6 @@ export class Store {
       ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
     ]);
     wakeWebhook?.();
-  }
-  /**
-   * 落盘运行状态：转移表折进 UPDATE 的 WHERE（只有库里当前状态是合法来源时才写），不多一次往返；
-   * 没写进去时才读一次当前状态，抛 invalid_run_transition，外层事务随之回滚。
-   */
-  private writeStatus(view: Run): void {
-    const sources = sourcesOf(view.status, view.checkpoint.phase);
-    const res = this.prepare(
-      `UPDATE runs SET status=?,payload=? WHERE id=? AND owner=? AND status IN ('${sources.join("','")}')`,
-    ).run(view.status, this.snapshot(view), view.id, view.owner);
-    if (Number(res.changes) > 0) return;
-    const row = this.prepare('SELECT status FROM runs WHERE id=? AND owner=?').get(
-      view.id,
-      view.owner,
-    ) as Row | undefined;
-    if (row) throw transitionFault(String(row.status), view.status, view.checkpoint.phase);
   }
   private summaryChange(run: Run) {
     return { owner: run.owner, runId: run.id, agentId: run.agentId, status: run.status };
@@ -1216,6 +1236,7 @@ export class Store {
       time,
       JSON.stringify(spec.data),
     );
+    if (!res.changes) throw new Fault('persistence_failed', 'The run event was not recorded.', 500);
     return { id: Number(res.lastInsertRowid), runId, type: spec.type, time, data: spec.data };
   }
   emit(runId: string, type: RunEventType, data: Record<string, unknown>): RunEvent {
@@ -1265,6 +1286,7 @@ export class Store {
     write: () => void,
     event?: EventInput,
     notifications: { name: string; value: unknown }[] = [],
+    writerOwned = false,
   ): void {
     if (!event) {
       write();
@@ -1274,7 +1296,7 @@ export class Store {
     if (isOutputEvent(event.type))
       throw new Fault('invalid_output_event', 'Use the durable output writer.', 500);
     let recorded: RunEvent;
-    this.db.exec('BEGIN IMMEDIATE');
+    if (!writerOwned) this.db.exec('BEGIN IMMEDIATE');
     try {
       write();
       recorded = this.insertEvent(runId, event);
@@ -1288,17 +1310,7 @@ export class Store {
     this.notifyBatch([{ name: runId, value: recorded }, ...notifications]);
   }
   step(step: ExecutionStep, event?: EventInput): void {
-    this.mutation(
-      step.runId,
-      () => {
-        const changed = this.prepare(
-          'INSERT INTO steps VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE steps.run_id=excluded.run_id',
-        ).run(step.id, step.runId, JSON.stringify(step));
-        if (!changed.changes)
-          throw new Fault('step_scope_mismatch', 'Step identity belongs to another run.', 403);
-      },
-      event,
-    );
+    this.mutation(step.runId, () => writeStepRow(this, step), event);
   }
   batchSteps(items: { step: ExecutionStep; event?: EventInput }[]): void {
     if (!items.length) return;

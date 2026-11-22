@@ -271,8 +271,22 @@ acquisition the gateway commits the batch and issues its receipts without yieldi
 commit acknowledgement is reconciled against the catalog; it does not redispatch the worker.
 The atomic batch is the set of staged transfers in that RPC, not every output of the run.
 Inline outputs already accepted from the worker are stored individually under the run's
-cancellation signal. The later tool-completion checkpoint uses a separate transaction and
-can still synchronously wait for a writer.
+cancellation signal.
+
+The later tool, native or delegated step checkpoint is a separate transaction. It now
+shares the cooperative writer without taking an upload slot. A returned result stays in
+its existing execution slot until it can be recorded; cancellation stops further work,
+not evidence of work already done. Shutdown stops pending admissions and restart uses the
+last durable step. Child usage is added only with its own committed completion.
+
+The gateway verifies the step result, run snapshot, summary, new artifact references and
+exact event IDs before publishing completion. A lost COMMIT acknowledgement triggers a
+readback, not a second tool call or event. If the facts cannot be confirmed, recovery
+starts from the durable run, retains available results and prevents automatic replay of
+unresolved steps. A repairable uncertainty uses the normal reconciliation gate; a foreign
+step identity is never overwritten. Recording the start of a tool before dispatch still
+uses a separate synchronous writer.
+
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
 It does not sweep unmarked files. In particular, an empty filesystem entry left before the first

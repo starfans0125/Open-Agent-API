@@ -45,6 +45,8 @@ export class UploadWaitBudget {
 
 type Waiter = {
   owner: string;
+  checkpoint: boolean;
+  admitted?: boolean;
   until: number;
   unavailable: () => Fault;
   guard?: UploadGuard;
@@ -69,6 +71,7 @@ export class FileWriter {
   private staged = new UploadWaitBudget(artifactBusy, true);
   private owners = new Map<string, Set<Waiter>>();
   private stopped = false;
+  private checkpointsStopped = false;
   private timeout?: StatementSync;
   private timer?: NodeJS.Timeout;
   private wakeAt = Infinity;
@@ -80,6 +83,11 @@ export class FileWriter {
     this.stopped = true;
     for (const group of this.owners.values()) for (const w of group) this.refuse(w, stopping());
     this.timeout = undefined;
+  }
+  stopCheckpoints() {
+    this.checkpointsStopped = true;
+    for (const group of this.owners.values())
+      for (const w of group) if (w.checkpoint) this.refuse(w, stopping());
   }
 
   private policy() {
@@ -133,7 +141,7 @@ export class FileWriter {
   }
 
   private refuse(w: Waiter, error: unknown) {
-    if (this.remove(w)) w.reject(error);
+    if (!w.admitted && this.remove(w)) w.reject(error);
   }
 
   private blocked() {
@@ -157,6 +165,7 @@ export class FileWriter {
     // Release expired/revoked callers even when a different owner is at the head.
     for (const group of this.owners.values())
       for (const w of group) {
+        if (w.checkpoint) continue;
         try {
           w.guard?.();
           if (performance.now() >= w.until) throw w.unavailable();
@@ -180,6 +189,8 @@ export class FileWriter {
         this.backoff = 10;
         this.probeAt = 0;
         granted = true;
+        // A post-COMMIT observer may synchronously close the writer. Its own admission is no longer cancellable.
+        w.admitted = true;
         w.write();
       } catch (error) {
         w.reject(error);
@@ -232,7 +243,7 @@ export class FileWriter {
     bytes: number,
     guard: UploadGuard | undefined,
     finish: () => T,
-    budget: UploadWaitBudget,
+    budget: UploadWaitBudget | undefined,
     unavailable: () => Fault,
   ): T | Promise<T> {
     if (this.stopped) throw stopping();
@@ -240,17 +251,18 @@ export class FileWriter {
       throw new Fault('persistence_failed', 'An upload cannot use another transaction.', 500);
     guard?.();
     const timeout = this.policy(),
-      until = performance.now() + Math.min(5000, timeout);
+      until = budget ? performance.now() + Math.min(5000, timeout) : Infinity;
     if (!this.owners.size) {
       if (this.acquire(timeout)) return finish();
       this.backoff = 10;
       this.blocked();
     }
     if (performance.now() >= until) throw unavailable();
-    const release = budget.take(owner, bytes);
+    const release = budget?.take(owner, bytes) ?? (() => {});
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     const w: Waiter = {
       owner,
+      checkpoint: !budget,
       until,
       unavailable,
       guard,
@@ -274,7 +286,28 @@ export class FileWriter {
     } catch (error) {
       this.refuse(w, error);
     }
-    this.schedule();
+    if (!this.timer || until < this.wakeAt) this.schedule();
     return promise;
+  }
+
+  /** The result already owns its run/tool slot. Do not discard it for an upload budget
+   * or retry the effect. Wait only for BEGIN; shutdown rejects any remaining admissions. */
+  checkpoint(owner: string, finish: () => undefined): void | Promise<void> {
+    if (this.checkpointsStopped) throw stopping();
+    return this.locked(
+      owner,
+      0,
+      undefined,
+      () => {
+        try {
+          finish();
+        } catch (error) {
+          if (this.db.isTransaction) this.db.exec('ROLLBACK');
+          throw error;
+        }
+      },
+      undefined,
+      artifactBusy,
+    );
   }
 }

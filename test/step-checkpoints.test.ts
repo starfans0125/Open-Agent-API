@@ -198,6 +198,116 @@ test('reentrant completion observers cannot lose a previously committed artifact
   }
 });
 
+test('queued sibling completions charge only committed child usage and retain every artifact, independent of upload slots', async () => {
+  const s = await setup(),
+    other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+  try {
+    const run = runFixture();
+    s.store.createRun(run);
+    const files = await Promise.all(
+      ['a', 'b'].map((name) =>
+        s.store.addFile(run.owner, name, Buffer.from(name), undefined, run.id),
+      ),
+    );
+    const steps = Array.from({ length: 12 }, (_, i) => stepFixture(run, 's' + i));
+    for (const step of steps) s.store.step(step);
+    s.store.db.exec(
+      "CREATE TEMP TRIGGER refuse_one BEFORE INSERT ON events WHEN NEW.type='subagent.completed' AND json_extract(NEW.payload,'$.step_id')='s4' BEGIN SELECT RAISE(ABORT,'fixture one failed checkpoint'); END",
+    );
+    other.exec('BEGIN IMMEDIATE');
+    const uploads = Array.from({ length: 8 }, () =>
+      s.store.fileWriter.run(run.owner, 1, undefined, () => {}),
+    );
+    const write = (i: number) =>
+      s.store.checkpointStep(
+        run,
+        { ...steps[i]!, status: 'completed', result: { value: i } },
+        { type: 'subagent.completed', data: { step_id: steps[i]!.id } },
+        [files[i % 2]!.id],
+        { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+      );
+    const outcomes = Promise.allSettled(steps.map((_s, i) => write(i))),
+      duplicate = assert.rejects(async () => write(0), { code: 'invalid_step_checkpoint' });
+    assert.equal(run.usage, null);
+    assert.deepEqual(run.artifactIds, []);
+    assert.equal(s.store.history(run.id).length, 0);
+    other.exec('ROLLBACK');
+    const settled = await outcomes;
+    await duplicate;
+    await Promise.all(uploads);
+    assert.deepEqual(
+      settled.map((r) => r.status),
+      steps.map((_, i) => (i === 4 ? 'rejected' : 'fulfilled')),
+    );
+    const saved = s.store.run(run.id);
+    assert.deepEqual(saved.usage, { input_tokens: 11, output_tokens: 22, total_tokens: 33 });
+    assert.deepEqual(run.usage, saved.usage);
+    assert.deepEqual(
+      saved.artifactIds,
+      files.map((f) => f.id),
+    );
+    assert.equal(s.store.getStep('s4')!.status, 'running');
+    assert.equal(s.store.history(run.id).filter((e) => e.type === 'subagent.completed').length, 11);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+    other.close();
+    await s.cleanup();
+  }
+});
+
+test('a post-commit observer stopping admissions cannot reject its own committed waiter', async () => {
+  const s = await setup(),
+    other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+  try {
+    const run = runFixture();
+    s.store.createRun(run);
+    const step = stepFixture(run);
+    s.store.step(step);
+    s.store.events.once(run.id, () => s.store.fileWriter.stopCheckpoints());
+    other.exec('BEGIN IMMEDIATE');
+    const result = s.store.checkpointStep(
+      run,
+      { ...step, status: 'completed', result: { value: 'done' } },
+      { type: 'tool.completed', data: { step_id: step.id } },
+    );
+    assert.ok(result instanceof Promise);
+    other.exec('ROLLBACK');
+    await result;
+    assert.equal(s.store.getStep(step.id)!.status, 'completed');
+    assert.equal(s.store.history(run.id).length, 1);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+    other.close();
+    await s.cleanup();
+  }
+});
+
+test('a trigger silently altering a completion cannot publish success', async () => {
+  const s = await setup();
+  try {
+    const run = runFixture();
+    s.store.createRun(run);
+    const step = stepFixture(run);
+    s.store.step(step);
+    s.store.db.exec(
+      "CREATE TEMP TRIGGER alter_step AFTER INSERT ON events WHEN NEW.type='tool.completed' BEGIN UPDATE steps SET payload=json_set(payload,'$.result.value','rewritten') WHERE id=json_extract(NEW.payload,'$.step_id'); END",
+    );
+    assert.throws(
+      () =>
+        s.store.checkpointStep(
+          run,
+          { ...step, status: 'completed', result: { value: 'original' } },
+          { type: 'tool.completed', data: { step_id: step.id } },
+        ),
+      { code: 'step_checkpoint_failed' },
+    );
+    assert.equal(s.store.getStep(step.id)!.status, 'running');
+    assert.deepEqual(s.store.history(run.id), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('failed durable completion of a non-idempotent tool is uncertain and never retried', async () => {
   let calls = 0;
   const s = await setup(

@@ -8,8 +8,9 @@ import type {
   WorkEvent,
   ArtifactPayload,
 } from '../core/contracts.js';
-import { Fault, checkAbort, faultOf } from '../core/util.js';
+import { Fault, checkAbort, faultOf, StepCheckpointFailure } from '../core/util.js';
 import { RunTextSink } from './text-sink.js';
+import { UnconfirmedStepCommit } from '../store/step-commit.js';
 import { addUsage } from './run-state.js';
 import { storeNativeArtifacts } from './agent-events.js';
 import type { KernelRuntime } from './runtime.js';
@@ -151,7 +152,20 @@ export async function runNativeAgent(
   nativeStep.status = 'completed';
   if (run.checkpoint.orchestration || run.metadata['oaa.tools_disabled'] === 'true')
     nativeStep.result = { value: { text: native.text } };
-  rt.store.checkpointNativeStep(run, nativeStep, session.writer.finish('completed'), artifactIds);
+  try {
+    await rt.store.checkpointNativeStep(
+      run,
+      nativeStep,
+      session.writer.finish('completed'),
+      artifactIds,
+    );
+  } catch (error) {
+    if (error instanceof UnconfirmedStepCommit) throw error;
+    throw new StepCheckpointFailure(
+      'Could not persist the completed native step.',
+      nativeStep.effect !== 'read',
+    );
+  }
   session.writer.close();
   return native.text;
 }

@@ -22,12 +22,12 @@ import type {
 } from '../core/contracts.js';
 import { LEGACY_SUBJECT, sandboxable } from '../core/contracts.js';
 import { childTraceContext } from '../core/trace-context.js';
-import { Fault, checkAbort, faultOf } from '../core/util.js';
+import { Fault, checkAbort, faultOf, StepCheckpointFailure } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
 import { permits } from '../fabric/network.js';
 import type { Store } from '../store/store.js';
 import type { Invocation } from './invocation.js';
-import { addUsage, stepIdFor } from './run-state.js';
+import { stepIdFor } from './run-state.js';
 import { contractInstruction } from './output-contract.js';
 import type { DelegateAdmission } from './types.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
@@ -358,16 +358,16 @@ export async function callDelegate(
 
 /**
  * 用已完成的子运行完成委托步骤：用量与步骤在同一个检查点里提交，所以同一个子运行的用量
- * 只会累加一次（提交失败时撤回内存里的累加；已完成的步骤重放时直接返回结果，不再累加）。
+ * 只会累加一次：取得写锁后才计入本次增量，提交后才更新内存；已完成的步骤不再累加。
  */
-function finish(
+async function finish(
   store: Store,
   run: Run,
   delegate: DelegateBinding,
   step: ExecutionStep,
   child: Run,
   slice: DelegateSlice,
-): unknown {
+): Promise<unknown> {
   // 子运行的产物不并入父运行，只在委托结果里给出引用。
   const artifactRefs = child.artifactIds.map((fid) => {
     const f = store.file(fid, run.owner);
@@ -385,10 +385,8 @@ function finish(
   step.result = { value };
   step.childRunId = child.id;
   delete step.error;
-  const usage = run.usage ? { ...run.usage } : null;
-  addUsage(run, child.usage);
   try {
-    store.checkpointStep(
+    await store.checkpointStep(
       run,
       step,
       {
@@ -402,10 +400,11 @@ function finish(
         },
       },
       [],
+      child.usage,
     );
-  } catch (error) {
-    run.usage = usage;
-    throw error;
+  } catch (e) {
+    if (e instanceof StepCheckpointFailure) throw e;
+    throw new StepCheckpointFailure('Could not checkpoint the completed delegated run.');
   }
   slice.progressed = true;
   return value;

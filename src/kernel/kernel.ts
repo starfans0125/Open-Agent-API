@@ -219,6 +219,7 @@ export class Kernel {
   }
   async close(): Promise<void> {
     this.closing = true;
+    this.store.fileWriter.stopCheckpoints();
     for (const c of this.controllers.values()) c.abort();
     await Promise.allSettled(this.admission.tasks.values());
     for (const runId of this.admission.parked.keys()) {

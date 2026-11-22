@@ -1,4 +1,4 @@
-import type { ExecutionStep, Run } from '../core/contracts.js';
+import type { ExecutionStep, Run, Usage } from '../core/contracts.js';
 import { terminal } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import type { Approval } from './approval-rows.js';
@@ -6,12 +6,12 @@ import type { EventInput } from './output.js';
 
 export type CheckpointOptions = {
   final?: (view: Run) => EventInput;
-  completion?: { step: ExecutionStep; artifactIds: string[] };
+  completion?: { step: ExecutionStep; artifactIds: string[]; usageDelta?: Usage | null };
   reassign?: boolean;
   stageAdmission?: () => () => void;
   actions?: Approval[] | 'expire';
   committed?: () => void;
-  failedStep?: ExecutionStep;
+  failedSteps?: ExecutionStep[];
   tryLock?: boolean;
 };
 
@@ -49,7 +49,7 @@ export const isCheckpointUnavailable = (error: unknown) =>
 export function terminalOptions(
   run: Run,
   final: (view: Run) => EventInput,
-  failure?: { step?: ExecutionStep },
+  failure?: { step?: ExecutionStep; steps?: ExecutionStep[] },
 ): CheckpointOptions {
   if (!terminal(run.status))
     throw new Fault(
@@ -57,8 +57,12 @@ export function terminalOptions(
       'A terminal checkpoint requires a final run status.',
       500,
     );
-  const step = failure?.step;
-  if (step && (step.runId !== run.id || !['failed', 'uncertain'].includes(step.status)))
+  const failedSteps = failure?.steps ?? (failure?.step ? [failure.step] : []);
+  if (
+    failedSteps.some(
+      (step) => step.runId !== run.id || !['failed', 'uncertain'].includes(step.status),
+    )
+  )
     throw new Fault(
       'invalid_step_checkpoint',
       'Failure step must belong to the checkpointed run.',
@@ -67,7 +71,7 @@ export function terminalOptions(
   return {
     final,
     tryLock: true,
-    ...(failure ? { actions: 'expire' as const, failedStep: step } : {}),
+    ...(failure ? { actions: 'expire' as const, failedSteps } : {}),
   };
 }
 

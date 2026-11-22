@@ -15,6 +15,7 @@ import { Fault, checkAbort, faultOf, id } from '../core/util.js';
 import { isWriteUnavailable, isCheckpointUnavailable } from '../store/checkpoint.js';
 import { commitTerminal } from './terminal-checkpoint.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
+import { hasUnconfirmedSteps, UnconfirmedStepCommit } from '../store/step-commit.js';
 import { ApprovalSuspension, SchedulingSuspension } from '../core/suspension.js';
 import { ExecutionPool } from './execution-pool.js';
 import { classifyFailure, terminalEventType } from './run-state.js';
@@ -346,8 +347,9 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       }
     }
     rt.admission.clearParked(runId);
+    const stepIssue = hasUnconfirmedSteps(run);
     const fault =
-      eventError ??
+      (stepIssue ? new UnconfirmedStepCommit() : eventError) ??
       (suspended
         ? new Fault('shutting_down', 'The gateway shut down at a scheduling boundary.', 503)
         : isWriteUnavailable(error)
@@ -376,7 +378,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       hadEventError: Boolean(eventError),
     };
     delete run.checkpoint.suspension;
-    const finalEvents = writer.finish('incomplete');
+    const finalEvents = stepIssue ? [] : writer.finish('incomplete');
     releaseCommitted = await commitTerminal(
       rt,
       run,

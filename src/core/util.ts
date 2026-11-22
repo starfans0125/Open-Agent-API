@@ -24,6 +24,16 @@ export class Fault extends Error {
   }
 }
 
+/** Local persistence failed after the step produced its result. Graph policy must not rerun it. */
+export class StepCheckpointFailure extends Fault {
+  constructor(
+    message = 'Tool output could not be committed. Execution was stopped.',
+    uncertain = false,
+  ) {
+    super('step_checkpoint_failed', message, 500, uncertain);
+  }
+}
+
 /**
  * 新人最常碰到的几个错误：文案直接说出下一步。四种入口的错误体形状不变，只换 message。
  * 不透露调用方无权访问的智能体是否存在：受限密钥一律走 `scopeDenied`。

@@ -9,7 +9,7 @@ import type {
   ToolBinding,
   WorkflowDefinition,
 } from '../core/contracts.js';
-import { Fault, checkAbort, faultOf, sleep } from '../core/util.js';
+import { Fault, checkAbort, faultOf, sleep, StepCheckpointFailure } from '../core/util.js';
 import {
   ApprovalSuspension,
   SchedulingSuspension,
@@ -1066,6 +1066,7 @@ async function runSingleInvocation(
     err instanceof ApprovalSuspension ||
     err instanceof SchedulingSuspension ||
     signal.aborted ||
+    err instanceof StepCheckpointFailure ||
     faultOf(err).uncertain === true;
   const attempts = 1 + (step.retry?.attempts ?? 0);
   let failure: unknown;
@@ -1130,7 +1131,8 @@ async function invokeWithTimeout(
       !signal.aborted &&
       !(err instanceof ApprovalSuspension) &&
       !(err instanceof SchedulingSuspension) &&
-      !faultOf(err).uncertain
+      !faultOf(err).uncertain &&
+      !(err instanceof StepCheckpointFailure)
     )
       throw new Fault(
         'step_timeout',
