@@ -25,6 +25,8 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node --version && npm --version
       - run: npm ci --omit=optional --ignore-scripts
+      - name: Test the DeepSeek Harness bundle
+        run: npm --prefix integrations/deepseek-harness test
       - run: npm run verify
 
   # Windows：测试里大量用到 POSIX 专用写法（chmod 出来的带 shebang 的假可执行文件、/bin/sh、
@@ -46,6 +48,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm ci --omit=optional --ignore-scripts
+      - name: Test the DeepSeek Harness bundle
+        run: npm --prefix integrations/deepseek-harness test
       - run: npm run check
       - run: npm run format:check
       - run: npm run build
