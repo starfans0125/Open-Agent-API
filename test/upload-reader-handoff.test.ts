@@ -13,12 +13,35 @@ import { Store } from '../src/store/store.js';
 import { ColdUploadReads } from '../src/store/upload-cold-reads.js';
 import { checkUploadRoom } from '../src/store/upload-budget.js';
 import { databaseIdentity, readerProtocol } from '../src/store/upload-read-worker.js';
-import { observeReader } from './fixtures/upload-reader-probe.js';
+import { observeReader, PrefixWitness } from './fixtures/upload-reader-probe.js';
 import { setup, waitFor } from './helpers.js';
 import { readUsagePage, type UsagePrefix } from '../src/store/upload-usage-page.js';
 
 const n = 5400,
   scope = { owner: 'o', subject: 's' };
+test('reader handoff evidence belongs to one request and excludes late progress and release frames', () => {
+  const source = {},
+    other = {},
+    id = 'primary',
+    prefix = (n: number) => ({
+      rows: n,
+      bytes: n,
+      next: { from: 'charge-ties' as const, key: [null, 1, String(n)] as [null, number, string] },
+    });
+  const w = new PrefixWitness();
+  w.post(source, { id, owner: 'owner', subject: 'one' });
+  w.frame(source, { kind: 'progress', id, rows: 64, prefix: prefix(64) });
+  w.frame(other, { kind: 'progress', id, rows: 128, prefix: prefix(128) });
+  w.frame(source, { kind: 'progress', id: 'unrelated', rows: 128, prefix: prefix(128) });
+  w.post(source, { cancel: id });
+  w.frame(source, { kind: 'progress', id, rows: 192, prefix: prefix(192) });
+  w.retire(source);
+  w.frame(source, { kind: 'released', id, prefix: prefix(256) });
+  w.exit(other);
+  assert.deepEqual([w.checkpoint, w.released, w.exited], [64, 0, false]);
+  w.exit(source);
+  assert.equal(w.exited, true);
+});
 test('reader handoff: older gateways receive a terminal legacy reply, never an intermediate frame', async () => {
   const worker = new Worker(new URL('../src/store/upload-read-worker.js', import.meta.url), {
     workerData: { role: 'oaa.upload-usage' },
@@ -297,7 +320,7 @@ test(
     const r = JSON.parse(stdout);
     assert.equal(r.first.status, 200);
     assert.ok(r.observed_finish_ms >= 15000);
-    assert.ok(r.handed_off_rows > 0 && r.handed_off_rows < r.history_rows);
+    assert.ok(r.handed_off_rows > 0 && r.handed_off_rows < r.history_rows, JSON.stringify(r));
     assert.equal(r.first_local_after_rowid, String(r.handed_off_rows));
     const proven =
       r.acknowledged_release_rows || (r.exited_at_first_local ? r.checkpoint_at_first_local : 0);

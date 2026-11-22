@@ -70,6 +70,7 @@ try {
       firstLocalRowid: string | null = null,
       firstLocalIndex: string | null = null,
       checkpointAtFirstLocal = 0,
+      releasedAtFirstLocal = 0,
       exitedAtFirstLocal = 0,
       completedDuringNative = 0,
       rowsAtFirstLocal: number | null = null;
@@ -87,7 +88,8 @@ try {
                 ? 'file_owner_subject'
                 : 'file_upload_facts';
               checkpointAtFirstLocal = observe.checkpointRows();
-              exitedAtFirstLocal = observe.exited();
+              releasedAtFirstLocal = observe.releasedRows();
+              exitedAtFirstLocal = Number(observe.primaryExited());
             }
             localQueries++;
             rowsAtFirstLocal ??= observe.rows();
@@ -192,13 +194,13 @@ try {
       native_gate_entries: observe.entries(),
       progress_reports: observe.reports(),
       checkpoint_order: observe.checkpointOrder(),
-      acknowledged_release_rows: observe.releasedRows(),
+      acknowledged_release_rows: firstLocalIndex ? releasedAtFirstLocal : observe.releasedRows(),
       checkpoint_at_first_local: checkpointAtFirstLocal,
       exited_at_first_local: exitedAtFirstLocal,
       handed_off_rows:
         firstLocalRowid !== null &&
         firstLocalRowid ===
-          String(observe.releasedRows() || (exitedAtFirstLocal ? checkpointAtFirstLocal : 0))
+          String(releasedAtFirstLocal || (exitedAtFirstLocal ? checkpointAtFirstLocal : 0))
           ? Number(firstLocalRowid)
           : 0,
       first_local_after_rowid: firstLocalRowid,

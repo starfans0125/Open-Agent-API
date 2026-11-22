@@ -4,6 +4,8 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { isMainThread, workerData } from 'node:worker_threads';
 import type { WorkerOptions } from 'node:worker_threads';
+import type { ReadCommand, ReadMessage } from '../../src/store/upload-read-worker.js';
+import { transferablePrefix } from '../../src/store/upload-usage-page.js';
 
 export type ReaderScenario = 'progress' | 'blocked' | 'ceiling' | 'exit' | 'steady';
 type Probe = { origin: string; gate: string; state: SharedArrayBuffer; scenario: ReaderScenario };
@@ -11,6 +13,51 @@ const rows = 0,
   entered = 1,
   left = 2,
   sleepSlot = 3;
+
+/** Observe the first paced request. A late frame from a cancelled/retired read or an
+ * unrelated subscriber must not overwrite the evidence used for the first local page. */
+export class PrefixWitness {
+  private source?: object;
+  private id?: string;
+  private cancelled = false;
+  private retired = false;
+  exited = false;
+  reports = 0;
+  checkpoint = 0;
+  order: string | null = null;
+  released = 0;
+  post(source: object, command: ReadCommand) {
+    if ('cancel' in command) {
+      if (this.source === source && this.id === command.cancel) this.cancelled = true;
+    } else if (!this.source && command.owner === 'owner') {
+      this.source = source;
+      this.id = command.id;
+    }
+  }
+  retire(source: object) {
+    if (this.source === source && this.cancelled) this.retired = true;
+  }
+  exit(source: object) {
+    if (this.source === source) this.exited = true;
+  }
+  frame(source: object, m: ReadMessage) {
+    if (this.source !== source || !this.id || m.id !== this.id || this.retired || this.exited)
+      return;
+    if (m.kind === 'progress' && !this.cancelled) {
+      this.reports++;
+      if (transferablePrefix(m.prefix) && m.rows === m.prefix.rows && m.rows > this.checkpoint) {
+        this.checkpoint = m.rows;
+        this.order = m.prefix.next.from;
+      }
+    } else if (m.kind === 'released' && this.cancelled) {
+      this.released =
+        transferablePrefix(m.prefix) && m.prefix.rows >= this.checkpoint
+          ? m.prefix.rows
+          : this.checkpoint;
+      this.retired = true;
+    }
+  }
+}
 export function observeReader(gate: string, scenario: ReaderScenario, workerUrl?: string) {
   const shared = new SharedArrayBuffer(16),
     state = new Int32Array(shared);
@@ -20,12 +67,10 @@ export function observeReader(gate: string, scenario: ReaderScenario, workerUrl?
   const original = builtin.Worker;
   let opened = 0,
     exited = 0,
-    progressReports = 0,
-    checkpointRows = 0,
-    checkpointOrder: string | null = null,
-    releasedRows = 0,
     terminationAt: number | undefined;
+  const witness = new PrefixWitness();
   class Observed extends original {
+    private watched = false;
     constructor(file: string | URL, options?: WorkerOptions) {
       const watching = options?.workerData?.role === 'oaa.upload-usage' && file instanceof URL;
       super(
@@ -46,25 +91,26 @@ export function observeReader(gate: string, scenario: ReaderScenario, workerUrl?
           : options,
       );
       if (watching) {
+        this.watched = true;
         opened++;
         this.on('message', (m) => {
-          if (m.kind === 'progress') {
-            progressReports++;
-            if (m.prefix) {
-              checkpointRows = m.prefix.rows;
-              checkpointOrder = m.prefix.next.from;
-            }
-            if (scenario === 'exit' && progressReports === 1)
-              setImmediate(() => void this.terminate());
-          }
-          if (m.kind === 'released') releasedRows = m.prefix?.rows ?? 0;
+          const before = witness.reports;
+          witness.frame(this, m);
+          if (scenario === 'exit' && !before && witness.reports === 1)
+            setImmediate(() => void this.terminate());
         });
         this.once('exit', () => {
           exited++;
+          witness.exit(this);
         });
       }
     }
+    override postMessage(...args: Parameters<typeof original.prototype.postMessage>) {
+      super.postMessage(...args);
+      if (this.watched) witness.post(this, args[0]);
+    }
     override terminate() {
+      witness.retire(this);
       terminationAt ??= performance.now();
       return super.terminate();
     }
@@ -78,10 +124,11 @@ export function observeReader(gate: string, scenario: ReaderScenario, workerUrl?
     exited: () => exited,
     opened: () => opened,
     terminationAt: () => terminationAt,
-    reports: () => progressReports,
-    checkpointRows: () => checkpointRows,
-    checkpointOrder: () => checkpointOrder,
-    releasedRows: () => releasedRows,
+    reports: () => witness.reports,
+    checkpointRows: () => witness.checkpoint,
+    checkpointOrder: () => witness.order,
+    releasedRows: () => witness.released,
+    primaryExited: () => witness.exited,
     restore: () => {
       builtin.Worker = original;
       syncBuiltinESMExports();
@@ -115,8 +162,10 @@ if (!isMainThread && workerData?.probe && workerData?.role === 'oaa.upload-usage
         ) {
           // Pace actual visited rows on one monotonic timeline. A late OS wake-up
           // must not turn the slow-progress fixture into the absolute-deadline case.
-          const due = firstVisit + (n / 64) * (p.scenario === 'ceiling' ? 80 : 24);
-          const remaining = due - performance.now();
+          // The ceiling scenario must not catch up after a long deschedule and suddenly
+          // enlarge a native page beyond the cancellation window.
+          const remaining =
+            p.scenario === 'ceiling' ? 80 : firstVisit + (n / 64) * 24 - performance.now();
           if (remaining > 0) Atomics.wait(state, sleepSlot, 0, remaining);
         }
         if (p.scenario === 'blocked' && n === 2048) {
