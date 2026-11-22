@@ -9,6 +9,7 @@ import {
 } from '../core/contracts.js';
 import { Fault, StepCheckpointFailure } from '../core/util.js';
 import { isWriteUnavailable } from './checkpoint.js';
+import { checkpointProof, encodeCheckpointEvents } from './checkpoint-proof.js';
 import type { FileWriter } from './file-writer.js';
 import { tryBeginWrite } from './write-lock.js';
 import { finishOutput, type EventInput } from './output.js';
@@ -234,40 +235,10 @@ export function commitStep(
   events: RunEvent[],
   artifactIds: string[],
 ) {
-  const stepPayload = JSON.stringify(step);
-  const batch = JSON.stringify(events.map((e) => [e.id, e.type, e.time, JSON.stringify(e.data)]));
-  const facts = {
-    run: run.id,
-    owner: run.owner,
-    subject: run.subject ?? LEGACY_SUBJECT,
-    agent: run.agentId,
-    status: run.status,
-    step: step.id,
-    stepPayload,
-    snapshot,
-    summary,
-    events: batch,
-    artifacts: JSON.stringify(artifactIds),
-    tokens: run.usage?.total_tokens ?? 0,
-    known: run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
-  };
-  const matches = () =>
-    !!store
-      .prepare(
-        `SELECT 1 AS confirmed FROM runs r
-    JOIN steps s ON s.run_id=r.id AND s.id=$step
-    JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject AND m.agent_id=r.agent_id AND m.status=r.status
-      AND m.ordinal=r.rowid AND m.total_tokens=$tokens AND m.usage_known=$known
-    WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status=$status
-      AND r.payload=$snapshot AND s.payload=$stepPayload AND m.payload=$summary
-      AND NOT EXISTS(SELECT 1 FROM json_each($artifacts) a WHERE NOT EXISTS(
-        SELECT 1 FROM files f WHERE f.id=a.value AND f.owner=r.owner AND f.subject=r.subject
-        AND json_extract(f.payload,'$.runId')=r.id AND json_extract(f.payload,'$.id')=f.id AND json_extract(f.payload,'$.owner')=r.owner))
-      AND NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
-        SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=r.id
-        AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`,
-      )
-      .get(facts);
+  const matches = checkpointProof(store, run, snapshot, summary, encodeCheckpointEvents(events), {
+    step,
+    artifacts: artifactIds,
+  });
   if (!matches())
     throw new Fault(
       'step_checkpoint_failed',

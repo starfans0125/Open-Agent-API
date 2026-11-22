@@ -29,6 +29,7 @@ import {
 } from './bridge.js';
 import { Fault } from '../core/util.js';
 import { isTerminalEvent } from '../core/events.js';
+import { terminalNotice } from '../store/terminal-publication.js';
 import {
   chatFinish,
   claudeErrorType,
@@ -73,6 +74,11 @@ export function streamEvents(
   } = {},
 ): void {
   const release = options.release ?? streamSlots(store).acquire(req.principal);
+  const issue = store.terminalPublications.issue(runId);
+  if (issue) {
+    release();
+    throw issue;
+  }
   const needsInitial =
     mode === 'chat' ||
     mode === 'claude' ||
@@ -193,6 +199,28 @@ export function streamEvents(
   let roleSent = false;
   let seenTerminal = false;
   const { close, write } = stream;
+  // This is an observation error, not a durable run event. Never invent a cursor or a success frame.
+  const onUnconfirmed = (fault: Fault) => {
+    const error = { code: fault.code, message: fault.message, run_id: runId };
+    if (mode === 'gemini') {
+      writeGemini(
+        JSON.stringify({
+          error: { code: fault.status, status: geminiStatus(fault.status), message: fault.message },
+        }),
+      );
+      if (jsonArray) write(']');
+    } else if (isNdjson) write(JSON.stringify({ t: 'error', error }) + '\n');
+    else if (mode === 'chat') write('data: ' + JSON.stringify({ error }) + '\n\n');
+    else
+      write(
+        'event: error\ndata: ' +
+          JSON.stringify({ type: 'error', error: { ...error, type: 'api_error' } }) +
+          '\n\n',
+      );
+    close();
+  };
+  store.events.on(terminalNotice(runId), onUnconfirmed);
+  stream.onClose(() => store.events.off(terminalNotice(runId), onUnconfirmed));
 
   const writeUapFrame = (type: string, seq: number, payload: Record<string, unknown>) => {
     const json = JSON.stringify({ t: type, seq, ...payload });

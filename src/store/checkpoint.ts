@@ -11,6 +11,7 @@ export type CheckpointOptions = {
   stageAdmission?: () => () => void;
   actions?: Approval[] | 'expire';
   committed?: () => void;
+  published?: () => void;
   failedSteps?: ExecutionStep[];
   tryLock?: boolean;
 };

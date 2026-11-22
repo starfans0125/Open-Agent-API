@@ -200,6 +200,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
   // `starting_after` 时服务端也跳过不大于它的帧。
   app.get('/v1/responses/:id', async (req, reply) => {
     const run = ownedRun(req);
+    store.terminalPublications.requireConfirmed(run.id);
     const q = responseQuery.parse(req.query);
     if (q.stream !== 'true') return responseObject(run);
     streamEvents(req, reply, store, auth, run.id, 0, 'responses', false, run, {
@@ -213,6 +214,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     return {
       response: responseObject(run),
       status: run.status,
+      ...(store.terminalPublications.issue(run.id) ? { terminal_commit_confirmed: false } : {}),
       error: run.error,
       route: run.route,
       steps: store.steps(run.id),

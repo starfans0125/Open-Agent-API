@@ -220,9 +220,14 @@ export class Kernel {
   async close(): Promise<void> {
     this.closing = true;
     this.store.fileWriter.stopCheckpoints();
+    this.store.terminalPublications.stop();
     for (const c of this.controllers.values()) c.abort();
     await Promise.allSettled(this.admission.tasks.values());
     for (const runId of this.admission.parked.keys()) {
+      if (this.store.terminalPublications.issue(runId)) {
+        this.admission.clearParked(runId);
+        continue;
+      }
       const run = this.store.run(runId);
       if (run.status === 'requires_action' && !keepParkedOnRestart(this.store, run)) {
         try {

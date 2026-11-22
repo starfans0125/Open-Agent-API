@@ -1,6 +1,7 @@
 import { terminal, type Run } from '../core/contracts.js';
 import { sleep } from '../core/util.js';
 import { isWriteContended, isWriteUnavailable } from '../store/checkpoint.js';
+import { PendingTerminalCommit } from '../store/terminal-publication.js';
 import type { KernelRuntime } from './runtime.js';
 
 /** Retry local persistence, never the model, tool or scheduler that produced the outcome. */
@@ -16,6 +17,7 @@ export async function commitTerminal(
   let lockDelay = 20;
   for (;;) {
     try {
+      rt.store.terminalPublications.requireConfirmed(run.id);
       if (retry) {
         // A storage error may have been reported after the commit became durable.
         const saved = rt.store.run(run.id);
@@ -27,6 +29,15 @@ export async function commitTerminal(
       write(sawStorageOutage);
       return true;
     } catch (error) {
+      if (error instanceof PendingTerminalCommit) {
+        const state = await error.settlement;
+        if (state === 'committed') return true;
+        if (state === 'stopped' || rt.closing()) return false;
+        // Only an independently proved rollback permits another local terminal write.
+        sawStorageOutage = true;
+        retry = false;
+        continue;
+      }
       if (!unavailable(error)) throw error;
       sawStorageOutage ||= isWriteUnavailable(error);
       if (rt.closing()) return false;

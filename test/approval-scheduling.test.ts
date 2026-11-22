@@ -135,6 +135,71 @@ test('a parked cancellation expires all approvals only when its terminal checkpo
   }
 });
 
+test('unconfirmed parked cancellation publishes its original expiry and releases usage only after readback', async (t) => {
+  const s = await setup(basicModel(), { maxActiveRuns: 1, approvalTimeoutMs: 60_000 });
+  let writes = 0;
+  try {
+    const binding = installTool(s, 'guarded', true, async () => ({ value: ++writes }));
+    s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [binding] })));
+    const run = submit(s);
+    await parked(s, run.id);
+    await waitFor(() => s.kernel.stats().executing === 0);
+    const action = s.store.approvals(run.id)[0]!,
+      notices: string[] = [];
+    // SQLite preserves valid historical numeric spelling when patching only the status.
+    s.store
+      .prepare(
+        "UPDATE approvals SET payload=json_set(payload,'$.detail.fixture_number',json('1.00')) WHERE id=?",
+      )
+      .run(action.id);
+    s.store.events.on('approval:' + action.id, () => notices.push(s.store.run(run.id).status));
+    const exec = s.store.db.exec.bind(s.store.db),
+      prepare = s.store.prepare.bind(s.store);
+    let armed = false,
+      lost = false,
+      readable = false;
+    s.store.db.function('mark_cancel', () => {
+      armed = true;
+      return 1;
+    });
+    s.store.db.exec(
+      "CREATE TEMP TRIGGER mark_cancel AFTER INSERT ON main.events WHEN NEW.type='response.cancelled' BEGIN SELECT mark_cancel(); END",
+    );
+    const fault = () =>
+      Object.assign(new Error('fixture ack unavailable'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    t.mock.method(s.store.db, 'exec', (sql: string) => {
+      exec(sql);
+      if (armed && sql === 'COMMIT') {
+        armed = false;
+        lost = true;
+        throw fault();
+      }
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (lost && !readable && sql.startsWith('SELECT 1 AS terminal_confirmed')) throw fault();
+      return prepare(sql);
+    });
+    await assert.rejects(s.kernel.cancel(principal, run.id), {
+      code: 'effect_outcome_unknown',
+      runId: run.id,
+    });
+    assert.deepEqual(notices, []);
+    assert.equal(s.kernel.stats().parked, 1);
+    assert.equal(s.store.getApproval(action.id, run.owner).status, 'expired');
+    readable = true;
+    await waitFor(() => s.kernel.stats().parked === 0);
+    assert.deepEqual(notices, ['cancelled']);
+    assert.equal(writes, 0);
+    assert.equal((await s.kernel.wait(run.id)).status, 'cancelled');
+    assert.equal(s.store.history(run.id).filter((e) => e.type === 'response.cancelled').length, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 for (const restart of [false, true])
   test(`a committed approval survives a failed scheduling write (restart=${restart})`, async () => {
     const s = await setup(basicModel(), { maxActiveRuns: 1, approvalTimeoutMs: 10000 });

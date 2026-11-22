@@ -114,6 +114,11 @@ export function registerProtocolRoutes(app: FastifyInstance, deps: ProtocolRoute
       if (invocation.images?.length) await releaseImageInputs(store, invocation);
     }
     reply.header('X-Run-ID', run.id);
+    const uncertain = store.terminalPublications.issue(run.id);
+    if (uncertain) {
+      release?.();
+      throw uncertain;
+    }
     if (responseDialect === 'uap') reply.header('X-UAP-Version', '1.0');
     const toolsMode = clientToolsHeader(run);
     if (toolsMode) reply.header('X-OAA-Client-Tools', toolsMode);

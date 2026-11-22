@@ -243,6 +243,17 @@ output that never reached storage is not reported as successful. An unconfirmed 
 requires reconciliation. On shutdown, recovery uses the last committed state. A responding
 `/health` is not proof that new writes will succeed. These retries do not repair a corrupt database.
 
+If SQLite committed a run's terminal state but lost the acknowledgement, the gateway checks
+the exact run, summary, terminal event batch and affected steps/approvals before publishing
+the original event IDs and wakeups. A waiting POST or SSE connection need not wait for a
+second event. A proven rollback may retry the local checkpoint only, never the producer.
+For an unreadable or conflicting witness, waiters receive `409 effect_outcome_unknown` with
+the run ID; an already-open stream ends with an observation error, not a success frame or a
+new replay cursor. The authorized `GET /v1/runs/:id` diagnostic still exposes the stored
+facts with `terminal_commit_confirmed: false`. The live gateway rechecks without rewriting
+the outcome or settling unconfirmed usage. A missing event alone does not prove rollback:
+its [SQLite AUTOINCREMENT](https://www.sqlite.org/autoinc.html) allocation may already be durable.
+
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
 whichever is shorter. One FIFO admits at most eight waiting requests per owner and 64 in total;

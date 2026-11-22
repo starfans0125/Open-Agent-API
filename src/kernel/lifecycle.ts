@@ -3,6 +3,7 @@ import type { Principal, Run } from '../core/contracts.js';
 import { terminal, visibleSubject } from '../core/contracts.js';
 import { responseObject } from './response-object.js';
 import { Fault } from '../core/util.js';
+import { terminalNotice } from '../store/terminal-publication.js';
 import { isTerminalEvent } from '../core/events.js';
 import type { KernelRuntime } from './runtime.js';
 import { authorize, checkProviderKey } from './submission.js';
@@ -40,11 +41,17 @@ export function finishOrphan(rt: KernelRuntime, run: Run, unlinked = false): voi
       : 'The parent run is no longer active; this queued sub-agent run was not started.',
   };
   delete run.checkpoint.suspension;
-  rt.store.checkpointActions(run, 'expire', [], (view) => ({
-    type: 'response.cancelled',
-    data: { response: responseObject(view) },
-  }));
-  releaseRun(rt, run);
+  rt.store.checkpointActions(
+    run,
+    'expire',
+    [],
+    (view) => ({
+      type: 'response.cancelled',
+      data: { response: responseObject(view) },
+    }),
+    undefined,
+    () => releaseRun(rt, run),
+  );
 }
 export function releaseRun(rt: KernelRuntime, run: Run): void {
   if (run.status === 'completed') rememberProjectResult(rt.store, run);
@@ -89,6 +96,7 @@ export function forgetProviderKey(rt: KernelRuntime, runId: string, status: Run[
 export async function cancel(rt: KernelRuntime, principal: Principal, runId: string): Promise<Run> {
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'invoke');
+  rt.store.terminalPublications.requireConfirmed(runId);
   if (terminal(run.status)) return run;
   if (run.status === 'queued') {
     rt.admission.finishParked(run, 'cancelled');
@@ -125,6 +133,7 @@ export function resume(
 ): Run {
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'invoke');
+  rt.store.terminalPublications.requireConfirmed(runId);
   if (run.status !== 'interrupted')
     throw new Fault('not_resumable', 'Only interrupted responses can be resumed.', 409);
   if (providerKey !== undefined) {
@@ -231,11 +240,14 @@ export async function wait(
   return new Promise<Run>((resolve, reject) => {
     const cleanup = () => {
       rt.store.events.off(runId, onEvent);
+      rt.store.events.off(terminalNotice(runId), onUnconfirmed);
       rt.shutdown.signal.removeEventListener('abort', onClose);
       signal?.removeEventListener('abort', onAbort);
     };
     const check = () => {
       try {
+        const issue = rt.store.terminalPublications.issue(runId);
+        if (issue) return onUnconfirmed(issue);
         const run = rt.store.run(runId);
         if (terminal(run.status) || (includeActions && run.status === 'requires_action')) {
           cleanup();
@@ -254,6 +266,10 @@ export async function wait(
       cleanup();
       reject(new Fault('shutting_down', 'Gateway is shutting down.', 503));
     };
+    const onUnconfirmed = (fault: Fault) => {
+      cleanup();
+      reject(fault);
+    };
     const onAbort = () => {
       cleanup();
       reject(
@@ -267,6 +283,7 @@ export async function wait(
       );
     };
     rt.store.events.on(runId, onEvent);
+    rt.store.events.on(terminalNotice(runId), onUnconfirmed);
     rt.shutdown.signal.addEventListener('abort', onClose, { once: true });
     signal?.addEventListener('abort', onAbort, { once: true });
     if (rt.shutdown.signal.aborted) onClose();

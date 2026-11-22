@@ -5,6 +5,7 @@
 import type { Run } from '../core/contracts.js';
 import type { Store } from '../store/store.js';
 import { WebhookCaptureUnavailable } from '../store/checkpoint.js';
+import { PendingTerminalCommit } from '../store/terminal-publication.js';
 import type { NodeHub } from '../fabric/network.js';
 import { responseObject } from './response-object.js';
 import * as clientTools from './client-tools.js';
@@ -229,17 +230,30 @@ export class Admission {
         this.clearParked(run.id);
         this.queue = this.queue.filter((id) => id !== run.id);
       },
+      () => this.rt.releaseRun(run),
     );
-    this.rt.releaseRun(run);
   }
   scheduleParked(runId: string): boolean {
     if (this.rt.closing() || this.tasks.has(runId) || !this.parked.has(runId)) return true;
     if (this.retrying.get(runId)) return false;
     try {
+      const pending = this.rt.store.terminalPublications.issue(runId);
+      if (pending) throw pending;
       this.checkParked(runId);
       this.retrying.delete(runId);
       return true;
     } catch (error) {
+      if (error instanceof PendingTerminalCommit) {
+        this.retrying.set(runId, true);
+        void error.settlement.then((state) => {
+          this.retrying.delete(runId);
+          if (state === 'absent' && !this.rt.closing() && this.parked.has(runId)) {
+            this.scheduleParked(runId);
+            this.pump();
+          }
+        });
+        return false;
+      }
       if (
         !(
           error instanceof WebhookCaptureUnavailable ||

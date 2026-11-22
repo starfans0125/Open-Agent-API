@@ -1,0 +1,184 @@
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
+import { Fault } from '../core/util.js';
+import { UnconfirmedRunCommit } from './run-creation.js';
+import {
+  checkpointProof,
+  encodeCheckpointEvents,
+  decodeCheckpointEvents,
+} from './checkpoint-proof.js';
+import { alignSummaryScope } from './run-snapshot.js';
+import type { Approval } from './approval-rows.js';
+
+type Outcome = 'committed' | 'absent' | 'stopped';
+export const terminalNotice = (id: string) => 'terminal-unconfirmed:' + id;
+export class PendingTerminalCommit extends UnconfirmedRunCommit {
+  constructor(
+    id: string,
+    readonly settlement: Promise<Outcome>,
+  ) {
+    super(id);
+  }
+}
+type Receipt = {
+  issue: PendingTerminalCommit;
+  inspect: () => 'committed' | 'absent' | 'unknown';
+  publish: () => void;
+  resolve: (state: Outcome) => void;
+};
+type Storage = { db: DatabaseSync; prepare(sql: string): StatementSync };
+
+/** A COMMIT acknowledgement and in-process publication are distinct. Keep the original
+ * event IDs and wakeups until the catalog confirms them; a status column alone cannot. */
+export class TerminalPublications {
+  private pending = new Map<string, Receipt>();
+  private timer?: NodeJS.Timeout;
+  private delay = 20;
+  private stopped = false;
+  constructor(
+    private store: Storage,
+    private notify: (error: UnconfirmedRunCommit) => void,
+  ) {}
+  issue(id: string) {
+    return this.pending.get(id)?.issue;
+  }
+  requireConfirmed(id: string) {
+    const issue = this.issue(id);
+    if (issue) throw issue;
+  }
+  commit(
+    run: Run,
+    data: {
+      saved: string;
+      summary: string;
+      events: RunEvent[];
+      failedSteps?: ExecutionStep[];
+      approvals?: Map<string, string>;
+      changed: Approval[];
+    },
+    publish: (saved: Run, events: RunEvent[], approvals: Approval[]) => void,
+  ) {
+    const { db } = this.store;
+    const last = data.events.at(-1)?.type;
+    const expected =
+      run.status === 'interrupted' ? 'response.incomplete' : 'response.' + run.status;
+    const terminalEvent =
+      last === expected || (run.status === 'interrupted' && last === 'run.interrupted');
+    const eventRows = encodeCheckpointEvents(data.events);
+    const matches = checkpointProof(this.store, run, data.saved, data.summary, eventRows, {
+      steps: data.failedSteps ?? [],
+      approvals: data.approvals,
+    });
+    // A recovered orphan can still have its old listing scope. Never repair anything during readback.
+    if (!terminalEvent || (!matches() && !(alignSummaryScope(this.store, run) && matches())))
+      throw new Fault(
+        'persistence_failed',
+        'The terminal snapshot and its events do not agree; the checkpoint was not committed.',
+        500,
+      );
+    try {
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) throw error;
+      const first = data.events[0]!.id,
+        id = run.id,
+        owner = run.owner,
+        subject = run.subject ?? LEGACY_SUBJECT;
+      const inspect = (): 'committed' | 'absent' | 'unknown' => {
+        if (db.isTransaction) return 'unknown';
+        try {
+          if (matches()) return 'committed';
+          // Even a deleted committed AUTOINCREMENT event advances sqlite_sequence.
+          // Other writers may advance it too: that is inconclusive, never permission to retry.
+          if (
+            this.store
+              .prepare(
+                `SELECT 1 FROM runs WHERE id=$id AND owner=$owner AND subject=$subject
+            AND status IN ('queued','in_progress','requires_action')
+            AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='events' AND typeof(seq)='integer' AND seq>=0 AND seq<$first)
+            AND NOT EXISTS(SELECT 1 FROM events WHERE id>=$first)`,
+              )
+              .get({ id, owner, subject, first })
+          )
+            return 'absent';
+        } catch {
+          /* An unavailable proof is not proof of absence. */
+        }
+        return 'unknown';
+      };
+      const seen = inspect();
+      if (seen === 'committed') return;
+      if (seen === 'absent') throw error;
+      const { promise, resolve } = Promise.withResolvers<Outcome>(),
+        issue = new PendingTerminalCommit(id, promise);
+      // Do not later publish a reference that a producer or an in-process observer can still mutate.
+      const saved = data.saved,
+        output = JSON.stringify(run.output),
+        actions = JSON.stringify(data.changed);
+      this.pending.set(id, {
+        issue,
+        inspect,
+        publish: () => {
+          const view = JSON.parse(saved) as Run;
+          view.output = JSON.parse(output);
+          publish(view, decodeCheckpointEvents(id, eventRows), JSON.parse(actions));
+        },
+        resolve,
+      });
+      // Leave the failed COMMIT stack before calling even a reentrant listener.
+      queueMicrotask(() => {
+        if (this.issue(id) === issue) this.notify(issue);
+      });
+      if (this.stopped) resolve('stopped');
+      else this.schedule();
+      throw issue;
+    }
+    if (db.isTransaction)
+      throw new Fault('persistence_failed', 'The terminal transaction is still open.', 500);
+  }
+  private schedule() {
+    if (this.stopped || this.timer || !this.pending.size) return;
+    this.timer = setTimeout(() => this.poll(), this.delay).unref();
+  }
+  private poll() {
+    this.timer = undefined;
+    let progress = false;
+    const count = Math.min(this.pending.size, 16),
+      end = performance.now() + 4;
+    for (
+      let i = 0;
+      i < count && !this.stopped && this.pending.size && (i === 0 || performance.now() < end);
+      i++
+    ) {
+      const [id, r] = this.pending.entries().next().value!;
+      const seen = r.inspect();
+      this.pending.delete(id);
+      if (seen === 'unknown') {
+        this.pending.set(id, r);
+        continue;
+      }
+      progress = true;
+      try {
+        if (seen === 'committed') r.publish();
+      } catch {
+        process.emitWarning('A post-commit hook failed after terminal evidence was confirmed.', {
+          code: 'OAA_TERMINAL_HOOK_FAILED',
+        });
+      } finally {
+        r.resolve(seen);
+      }
+    }
+    this.delay = progress || !this.pending.size ? 20 : Math.min(1000, this.delay * 2);
+    this.schedule();
+  }
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    for (const r of this.pending.values()) r.resolve('stopped');
+  }
+  close() {
+    this.stop();
+    this.pending.clear();
+  }
+}

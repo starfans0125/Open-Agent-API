@@ -95,6 +95,7 @@ export function changeApprovalRows(
   db: Db,
   run: { id: string; owner: string },
   actions: 'expire' | Approval[],
+  evidence?: Map<string, string>,
 ): Approval[] {
   if (actions === 'expire')
     return db
@@ -103,11 +104,17 @@ export function changeApprovalRows(
     WHERE run_id=? AND owner=? AND json_extract(payload,'$.status')='pending' RETURNING payload`,
       )
       .all(run.id, run.owner)
-      .map((row) => JSON.parse(String(row.payload)));
+      .map((row) => {
+        const payload = String(row.payload),
+          action = JSON.parse(payload) as Approval;
+        evidence?.set(action.id, payload);
+        return action;
+      });
   for (const a of actions) {
     if (a.runId !== run.id || a.owner !== run.owner)
       throw new Fault('approval_not_found', 'Approval does not belong to this run.', 404);
     writeApprovalRow(db, a);
+    evidence?.set(a.id, JSON.stringify(a));
   }
   return actions;
 }

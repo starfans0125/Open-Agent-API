@@ -170,6 +170,51 @@ for (const mode of [
     else assert.ok(step.result);
   });
 
+test('loss of both the step and terminal acknowledgements preserves evidence and delivers one interrupted run', async (t) => {
+  const { s, submit, executions } = await fixture(t),
+    db = s.store.db,
+    exec = db.exec.bind(db),
+    prepare = s.store.prepare.bind(s.store);
+  let armed = '',
+    stepLost = false,
+    terminalLost = false;
+  db.function('mark_two', (type) => {
+    armed = String(type);
+    return 1;
+  });
+  db.exec(
+    "CREATE TEMP TRIGGER mark_two AFTER INSERT ON main.events WHEN NEW.type IN ('tool.completed','response.incomplete') BEGIN SELECT mark_two(NEW.type); END",
+  );
+  t.mock.method(db, 'exec', (sql: string) => {
+    exec(sql);
+    if (armed && sql === 'COMMIT') {
+      if (armed === 'tool.completed') stepLost = true;
+      else terminalLost = true;
+      armed = '';
+      throw io();
+    }
+  });
+  t.mock.method(s.store, 'prepare', (sql: string) => {
+    if (stepLost && sql.startsWith('SELECT 1 AS confirmed FROM runs r')) throw io();
+    return prepare(sql);
+  });
+  const run = submit(),
+    events: string[] = [];
+  s.store.events.on(run.id, (e: RunEvent) => events.push(e.type));
+  const saved = await s.kernel.wait(run.id, false, AbortSignal.timeout(20_000));
+  assert.ok(stepLost && terminalLost);
+  assert.equal(saved.status, 'interrupted');
+  assert.equal(executions(), 1);
+  const [step] = s.store.steps(run.id);
+  assert.equal(step?.status, 'uncertain');
+  assert.ok(step?.result);
+  assert.equal(saved.artifactIds.length, 1);
+  assert.equal(events.filter((e) => e === 'response.incomplete').length, 1);
+  assert.ok(!events.includes('tool.completed'));
+  assert.ok(!events.includes('tool.failed'));
+  assert.throws(() => s.kernel.resume(principal, run.id), { code: 'reconciliation_required' });
+});
+
 for (const mode of ['complete', 'cancel', 'shutdown'] as const)
   test(
     'completed tool waits cooperatively while the external writer is still held: ' + mode,

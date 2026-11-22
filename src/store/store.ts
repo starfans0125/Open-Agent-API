@@ -31,6 +31,8 @@ import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
+import { CommitNotifications } from './commit-notifications.js';
+import { terminalNotice, TerminalPublications } from './terminal-publication.js';
 import {
   clearStepIssues,
   combinedUsage,
@@ -135,6 +137,7 @@ const summaryRow = (row: Row, created: number): SummaryRow => ({
 export class Store {
   readonly db: DatabaseSync;
   readonly fileWriter: FileWriter;
+  readonly terminalPublications: TerminalPublications;
   readonly provisionalInputs: ProvisionalInputs;
   readonly events = new EventEmitter();
   /** Synchronous database-only sink; public notifications and network I/O follow commit. */
@@ -143,8 +146,7 @@ export class Store {
   private projections = new Map<string, Projection>();
   private runOwners = new Map<string, string>();
   private eventRing = new Map<string, { fromZero: boolean; events: RunEvent[] }>();
-  private notifications: { name: string; value: unknown }[] = [];
-  private notifying = false;
+  private notices = new CommitNotifications(this.events);
   private stmts = new Map<string, StatementSync>();
   private filePayloadCache = new Map<string, { sha256: string; payload: FilePayload }>();
   private bundleCache = new Map<string, AgentBundle>();
@@ -165,6 +167,11 @@ export class Store {
     const file = path.join(root, 'state.sqlite');
     this.db = new DatabaseSync(file);
     this.fileWriter = new FileWriter(this.db);
+    this.terminalPublications = new TerminalPublications(this, (issue) => {
+      this.projections.delete(issue.runId);
+      this.eventRing.delete(issue.runId);
+      this.notices.single(terminalNotice(issue.runId), issue);
+    });
     this.provisionalInputs = new ProvisionalInputs(this.db, root, this.fileWriter);
     chmodSync(file, 0o600);
     try {
@@ -364,37 +371,6 @@ export class Store {
     this.remember(runId, projection);
     return projection;
   }
-  private notify(name: string, value: unknown): void {
-    this.notifyBatch([{ name, value }]);
-  }
-  private notifyBatch(batch: { name: string; value: unknown }[]): void {
-    // Reentrant observers may write more events; never deliver them ahead of this committed batch.
-    this.notifications.push(...batch);
-    if (this.notifying) return;
-    this.notifying = true;
-    try {
-      while (this.notifications.length) {
-        const { name, value } = this.notifications.shift()!;
-        for (const listener of this.events.rawListeners(name)) {
-          const failed = () => {
-            this.events.off(name, listener as (...args: unknown[]) => void);
-            process.emitWarning('Detached a failing store observer after commit.', {
-              code: 'OAA_OBSERVER_FAILED',
-            });
-          };
-          try {
-            const result = listener.call(this.events, value);
-            if (result && typeof result.then === 'function')
-              void Promise.resolve(result).catch(failed);
-          } catch {
-            failed();
-          }
-        }
-      }
-    } finally {
-      this.notifying = false;
-    }
-  }
   private rememberBundle(owner: string, bundle: AgentBundle): void {
     const key = `${owner}:${bundle.digest}`;
     this.bundleCache.delete(key);
@@ -429,7 +405,7 @@ export class Store {
     }
     this.aliasDigestCache.set(`${owner}:${bundle.agent.id}`, bundle.digest);
     if (serialized.length <= 262_144) this.rememberBundle(owner, bundle);
-    this.notify('catalog', { agent: bundle.agent.id, digest: bundle.digest, owner });
+    this.notices.single('catalog', { agent: bundle.agent.id, digest: bundle.digest, owner });
   }
   bundle(owner: string, agentId: string, digest?: string): AgentBundle {
     const targetDigest = digest ?? this.aliasDigestCache.get(`${owner}:${agentId}`);
@@ -515,7 +491,7 @@ export class Store {
     };
   }
   authorizationChanged(owner: string): void {
-    this.notify('authorization', { owner });
+    this.notices.single('authorization', { owner });
   }
   createRun(
     run: Run,
@@ -557,7 +533,7 @@ export class Store {
       });
       this.appendHotEvents(run.id, event ? [event] : [], true);
       if (parentEvent) this.appendHotEvents(parentEvent.runId, [parentEvent]);
-      this.notifyBatch([
+      this.notices.publish([
         ...(parentEvent ? [{ name: parentEvent.runId, value: parentEvent }] : []),
         ...(event ? [{ name: run.id, value: event }] : []),
         { name: 'summary', value: this.summaryChange(run) },
@@ -961,8 +937,9 @@ export class Store {
     events: EventInput[],
     final?: (view: Run) => EventInput,
     committed?: () => void,
+    published?: () => void,
   ): void {
-    this.record(run, events, true, { actions, final, committed });
+    this.record(run, events, true, { actions, final, committed, published });
   }
   checkpointTerminal(
     run: Run,
@@ -970,6 +947,7 @@ export class Store {
     final: (view: Run) => EventInput,
     failure?: { step?: ExecutionStep },
   ): void {
+    this.terminalPublications.requireConfirmed(run.id);
     if (hasUnconfirmedSteps(run))
       return interruptUnconfirmedSteps(this, run, (steps, actualEvents) => {
         this.record(run, actualEvents, true, terminalOptions(run, final, { steps }), true);
@@ -1064,6 +1042,7 @@ export class Store {
     writerOwned = false,
   ): void {
     const { final, completion, reassign, stageAdmission, actions, committed } = options;
+    this.terminalPublications.requireConfirmed(run.id);
     if (hasUnconfirmedSteps(run) && !options.tryLock) throw new UnconfirmedStepCommit();
     const owner = this.ownerOf(run.id);
     if (owner !== run.owner) throw new Fault('run_not_found', 'Response not found.', 404);
@@ -1081,8 +1060,35 @@ export class Store {
     const events: RunEvent[] = [];
     let publishAdmission: (() => void) | undefined;
     let changed: Approval[] = [];
+    const approvals =
+      actions && final && terminal(view.status) ? new Map<string, string>() : undefined;
     let pending: WorkflowEventKey[] = [];
     let wakeWebhook: (() => void) | undefined;
+    const publish = (result: Run = view, batch = events, decisions = changed) => {
+      if (result !== view) {
+        Object.assign(run, result);
+        messages = result.output.map((m) => ({ ...m }));
+      }
+      publishAdmission?.();
+      committed?.();
+      this.remember(run.id, { messages, updatedAt: result.updatedAt });
+      this.appendHotEvents(run.id, batch);
+      run.output = result.output;
+      run.updatedAt = result.updatedAt;
+      run.artifactIds = result.artifactIds;
+      if (completion?.usageDelta) run.usage = result.usage;
+      if (options.tryLock) clearStepIssues(run);
+      this.notices.publish([
+        ...batch.map((event) => ({ name: run.id, value: event })),
+        // Delivered only after commit: summary/metrics read models never see provisional state.
+        ...(snapshot ? [{ name: 'summary', value: this.summaryChange(result) }] : []),
+        ...decisions.map((a) => ({ name: `approval:${a.id}`, value: a })),
+        ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
+      ]);
+      if (wakeWebhook && final && terminal(result.status)) this.notices.wake(wakeWebhook);
+      else wakeWebhook?.();
+      options.published?.();
+    };
     if (!writerOwned && options.tryLock)
       tryBeginWrite(this.db, Number(this.prepare('PRAGMA busy_timeout').get()!.timeout));
     else if (!writerOwned && !completion) this.db.exec('BEGIN IMMEDIATE');
@@ -1092,7 +1098,7 @@ export class Store {
         final &&
         terminal(view.status) &&
         !this.prepare('SELECT 1 FROM runs WHERE id=? AND status=?').get(run.id, view.status);
-      if (actions) changed = changeApprovalRows(this, run, actions);
+      if (actions) changed = changeApprovalRows(this, run, actions, approvals);
       if (completion) this.step(completion.step);
       for (const failed of options.failedSteps ?? []) this.step(failed);
       if (reassign) {
@@ -1140,6 +1146,12 @@ export class Store {
       publishAdmission = stageAdmission?.();
       if (completion)
         commitStep(this, view, completion.step, saved, summary, events, completion.artifactIds);
+      else if (final && terminal(view.status))
+        this.terminalPublications.commit(
+          view,
+          { saved, summary, events, failedSteps: options.failedSteps, approvals, changed },
+          publish,
+        );
       else this.db.exec('COMMIT');
     } catch (e) {
       if (this.db.isTransaction) {
@@ -1152,23 +1164,7 @@ export class Store {
       }
       throw e;
     }
-    publishAdmission?.();
-    committed?.();
-    this.remember(run.id, { messages, updatedAt: view.updatedAt });
-    this.appendHotEvents(run.id, events);
-    run.output = view.output;
-    run.updatedAt = view.updatedAt;
-    run.artifactIds = view.artifactIds;
-    if (completion?.usageDelta) run.usage = view.usage;
-    if (options.tryLock) clearStepIssues(run);
-    this.notifyBatch([
-      ...events.map((event) => ({ name: run.id, value: event })),
-      // Delivered only after commit: summary/metrics read models never see provisional state.
-      ...(snapshot ? [{ name: 'summary', value: this.summaryChange(view) }] : []),
-      ...changed.map((a) => ({ name: `approval:${a.id}`, value: a })),
-      ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
-    ]);
-    wakeWebhook?.();
+    publish();
   }
   private summaryChange(run: Run) {
     return { owner: run.owner, runId: run.id, agentId: run.agentId, status: run.status };
@@ -1240,11 +1236,12 @@ export class Store {
     return { id: Number(res.lastInsertRowid), runId, type: spec.type, time, data: spec.data };
   }
   emit(runId: string, type: RunEventType, data: Record<string, unknown>): RunEvent {
+    this.terminalPublications.requireConfirmed(runId);
     if (isOutputEvent(type))
       throw new Fault('invalid_output_event', 'Use the durable output writer.', 500);
     const event = this.insertEvent(runId, { type, data });
     this.appendHotEvents(runId, [event]);
-    this.notify(runId, event);
+    this.notices.single(runId, event);
     return event;
   }
   recentHistory(runId: string, after = 0, limit = 1000): RunEvent[] {
@@ -1288,9 +1285,10 @@ export class Store {
     notifications: { name: string; value: unknown }[] = [],
     writerOwned = false,
   ): void {
+    this.terminalPublications.requireConfirmed(runId);
     if (!event) {
       write();
-      this.notifyBatch(notifications);
+      this.notices.publish(notifications);
       return;
     }
     if (isOutputEvent(event.type))
@@ -1307,7 +1305,7 @@ export class Store {
     }
     this.appendHotEvents(runId, [recorded]);
     // Observers may dispatch work; neither the state nor its audit can be provisional.
-    this.notifyBatch([{ name: runId, value: recorded }, ...notifications]);
+    this.notices.publish([{ name: runId, value: recorded }, ...notifications]);
   }
   step(step: ExecutionStep, event?: EventInput): void {
     this.mutation(step.runId, () => writeStepRow(this, step), event);
@@ -1315,6 +1313,7 @@ export class Store {
   batchSteps(items: { step: ExecutionStep; event?: EventInput }[]): void {
     if (!items.length) return;
     const runId = items[0]!.step.runId;
+    this.terminalPublications.requireConfirmed(runId);
     const events: RunEvent[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1336,7 +1335,7 @@ export class Store {
     }
     if (events.length) {
       this.appendHotEvents(runId, events);
-      this.notifyBatch(events.map((e) => ({ name: runId, value: e })));
+      this.notices.publish(events.map((e) => ({ name: runId, value: e })));
     }
   }
   steps(runId: string): ExecutionStep[] {
@@ -1530,13 +1529,14 @@ export class Store {
     }
   }
   close(): void {
+    this.terminalPublications.close();
     this.provisionalInputs.close();
     delete this.stageWebhook;
     this.events.removeAllListeners();
     this.projections.clear();
     this.runOwners.clear();
     this.eventRing.clear();
-    this.notifications = [];
+    this.notices.clear();
     this.stmts.clear();
     this.filePayloadCache.clear();
     this.bundleCache.clear();

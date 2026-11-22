@@ -1,9 +1,21 @@
 import type { StatementSync } from 'node:sqlite';
-import type { Run } from '../core/contracts.js';
+import { LEGACY_SUBJECT, type Run } from '../core/contracts.js';
 import { sourcesOf, transitionFault } from '../core/run-status.js';
 import { inputPreview } from './inspection.js';
 import { waitingOn } from './waiting.js';
 type Db = { prepare(sql: string): StatementSync };
+
+/** Only a derived listing row for this exact run may be repaired, inside its source transaction. */
+export function alignSummaryScope(db: Db, run: Run) {
+  return !!db
+    .prepare(
+      `UPDATE run_summaries AS m SET (owner,agent_id,subject,ordinal)=
+    (SELECT r.owner,r.agent_id,r.subject,r.rowid FROM runs r WHERE r.id=m.run_id)
+    WHERE m.run_id=? AND EXISTS (SELECT 1 FROM runs r WHERE r.id=m.run_id AND r.owner=? AND r.subject=? AND r.agent_id=?
+      AND (m.owner IS NOT r.owner OR m.agent_id IS NOT r.agent_id OR m.subject IS NOT r.subject OR m.ordinal IS NOT r.rowid))`,
+    )
+    .run(run.id, run.owner, run.subject ?? LEGACY_SUBJECT, run.agentId).changes;
+}
 
 export function saveSummary(db: Db, run: Run): string {
   const summary = {

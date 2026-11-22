@@ -343,6 +343,17 @@ for (const mode of [
         const orphan = again.store.run(childId!);
         assert.equal(orphan.status, 'cancelled');
         assert.equal(orphan.error?.code, 'parent_interrupted');
+        if (mode === 'wrong-subject') {
+          const summary = again.store
+            .prepare('SELECT subject FROM run_summaries WHERE run_id=?')
+            .get(orphan.id);
+          assert.equal(summary?.subject, 'unrelated-test-caller');
+          assert.ok(
+            !again.store
+              .summaries(caller.owner, ['*'], 100, principalSubject(caller))
+              .some((r) => r.id === orphan.id),
+          );
+        }
         assert.equal(
           again.store.history(childId!).filter((e) => e.type === 'response.in_progress').length,
           0,
