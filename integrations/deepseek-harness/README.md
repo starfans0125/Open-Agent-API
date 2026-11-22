@@ -4,11 +4,11 @@ A community DSH bundle that registers tools to discover published agents, delega
 
 ## Install
 
-Use DeepSeek Harness `0.2.2-rc.5`. The package pins this version because DSH is still changing. Use the [prebuilt bundle and checksum](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/dsh-open-agent-api-v0.1.0#install-the-prebuilt-bundle), or pack the plugin from the Open Agent API source checkout:
+Use DeepSeek Harness `0.2.2-rc.5` or `0.2.3-alpha.2`. The bundle allows only these two verified DSH versions. The `0.2.3-alpha.2` host requires Node.js `24.22.3` or later in the 24.x series, or `26.13.1` or later. Use the [prebuilt bundle and checksum](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/dsh-open-agent-api-v0.1.1#install-the-prebuilt-bundle), or pack the plugin from the Open Agent API source checkout:
 
 ```sh
 npm pack ./integrations/deepseek-harness
-dsh plugin --profile web add "$(pwd)/dsh-open-agent-api-0.1.0.tgz"
+dsh plugin --profile web add "$(pwd)/dsh-open-agent-api-0.1.1.tgz"
 ```
 
 This bundle expects an existing DSH profile with the `tools` service and a gateway with the documented [bounded-inspection routes](../../docs/protocol.md#bounded-inspection-and-mcp-delivery).
@@ -36,10 +36,10 @@ Remove the bundle with `dsh plugin --profile web remove dsh-open-agent-api`.
 
 ## 中文
 
-这是 Open Agent API 社区插件，不是 DeepSeek 官方插件。在 DSH 中可以查看本机网关已发布的智能体、发起任务、等待状态并分页读取结果。默认不注册发起任务的工具；需要时由操作者在启动环境中明确设置 `OAA_DSH_ALLOW_INVOKE=1`。调用密钥只从私有文件读取，审批仍由网关操作者处理。安装命令见上方，首试建议用 `agent/sample` 离线示例。
+这是 Open Agent API 社区插件，不是 DeepSeek 官方插件。支持 DSH `0.2.2-rc.5` 和 `0.2.3-alpha.2`。在 DSH 中可以查看本机网关已发布的智能体、发起任务、等待状态并分页读取结果。默认不注册发起任务的工具；需要时由操作者在启动环境中明确设置 `OAA_DSH_ALLOW_INVOKE=1`。调用密钥只从私有文件读取，审批仍由网关操作者处理。安装命令见上方，首试建议用 `agent/sample` 离线示例。
 
 ## Tests
 
 `npm test` in this directory runs model-free gateway contract checks.
 
-The packaged bundle was also installed in an isolated DSH `0.2.2-rc.5` Web profile. The native tool executor exercised discovery, background invocation, repeated submission with the same idempotency key, waiting, and output retrieval against a local gateway. A separate offline task reached `requires_action`; the bundle exposes no tool to approve it. Neither check called an online model.
+The packaged bundle was also installed in isolated DSH Web profiles on `0.2.2-rc.5` and `0.2.3-alpha.2`. The native tool executor exercised discovery, background invocation, repeated submission with the same idempotency key, waiting, and output retrieval against a local gateway. A separate offline task reached `requires_action`; the bundle exposes no tool to approve it. No online models were called.
