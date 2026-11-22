@@ -81,12 +81,13 @@ export function registerEverythingAcpRoutes(
       .object({
         id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
         client_file: z.string().max(4096),
+        input_mode: z.enum(['workspace', 'verbatim']).optional(),
       })
       .strict()
       .parse(req.body);
     const authority = auth.revalidate(req.headers.authorization);
     auth.requireNodeAdmin(authority);
-    const adapter = await readEverythingAcpClient(body.client_file);
+    const adapter = await readEverythingAcpClient(body.client_file, body.input_mode);
     const current = auth.revalidate(req.headers.authorization);
     auth.requireNodeAdmin(current);
     if (current.owner !== req.principal.owner || current.keyId !== req.principal.keyId)

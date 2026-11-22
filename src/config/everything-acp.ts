@@ -1,10 +1,20 @@
 import path from 'node:path';
+import { bundledAcpHost, isManagedAcpLaunch } from './acp-runtime.js';
 import { z } from 'zod';
 import { workerSchema } from './config.js';
 import { executableExists, Fault } from '../core/util.js';
 import { readClientFile } from './local-client-files.js';
 import { lstat, opendir } from 'node:fs/promises';
 import { faultOf, sha } from '../core/util.js';
+
+export async function managedAcpDescriptor(manifestFile: string) {
+  if (!path.isAbsolute(manifestFile))
+    throw new Fault('invalid_request', 'Use an absolute recipe path.');
+  const { text } = await readClientFile(manifestFile);
+  if (text === null || Buffer.byteLength(text) > 1024 * 1024)
+    throw new Fault('invalid_request', 'The generated wrapper recipe is missing or too large.');
+  return { command: process.execPath, args: [bundledAcpHost, manifestFile, sha(text)], env: {} };
+}
 
 export async function discoverEverythingAcp(directory: string) {
   if (!path.isAbsolute(directory) || !(await lstat(directory).catch(() => null))?.isDirectory())
@@ -28,7 +38,12 @@ export async function discoverEverythingAcp(directory: string) {
       const file = path.join(current, entry.name);
       if (entry.isDirectory() && !['node_modules', 'runtime', '.git'].includes(entry.name))
         await scan(file, depth + 1);
-      else if (entry.isFile() && entry.name === 'client.json') {
+      else if (entry.isFile() && ['client.json', 'oaa-client.json'].includes(entry.name)) {
+        if (
+          entry.name === 'client.json' &&
+          (await lstat(path.join(current, 'oaa-client.json')).catch(() => null))?.isFile()
+        )
+          continue;
         const name =
           path
             .basename(current)
@@ -50,8 +65,8 @@ export async function discoverEverythingAcp(directory: string) {
   return { data: data.sort((a, b) => a.id.localeCompare(b.id)), truncated, executed: false };
 }
 
-/** Only the launch descriptor crosses projects; OAA does not copy or modify the wrapper. */
-export async function readEverythingAcpClient(file: string) {
+/** Import never launches a program. Managed descriptors also pin their local recipe bytes. */
+export async function readEverythingAcpClient(file: string, mode?: 'workspace' | 'verbatim') {
   if (!path.isAbsolute(file))
     throw new Fault('invalid_request', 'The EverythingACP client.json path must be absolute.');
   let raw: unknown;
@@ -88,12 +103,30 @@ export async function readEverythingAcpClient(file: string) {
       'invalid_request',
       'Import does not copy environment secrets. Configure required variables in the worker environment.',
     );
+  const managed = isManagedAcpLaunch(descriptor.args);
+  if (managed) {
+    const recipe = descriptor.args[1];
+    if (
+      descriptor.command !== process.execPath ||
+      descriptor.args.length !== 3 ||
+      !recipe ||
+      (await managedAcpDescriptor(recipe)).args[2] !== descriptor.args[2]
+    )
+      throw new Fault(
+        'backend_conflict',
+        'The generated recipe or runtime changed. Regenerate it before registration.',
+        409,
+      );
+  }
   return workerSchema.shape.adapters.parse({
     wrapper: {
       transport: 'acp',
       command: descriptor.command,
       args: descriptor.args,
       enabled: false,
+      ...((mode ?? (managed ? 'verbatim' : 'workspace')) === 'verbatim'
+        ? { promptMode: 'verbatim' }
+        : {}),
     },
   }).wrapper!;
 }

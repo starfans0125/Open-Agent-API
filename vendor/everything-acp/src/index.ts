@@ -1,0 +1,15 @@
+export { manifestSchema, parseManifest, readManifest } from './manifest.js';
+export type { Manifest, ManifestOf } from './manifest.js';
+export type { AdapterSession, SessionContext, Turn, Message, PeerCall, PeerResult, LinkTrace } from './types.js';
+export { AdapterError } from './types.js';
+export { createWrappingAgent, serve } from './server.js';
+export { scan, analyze, findCommand } from './discovery.js';
+export { wrap } from './generate.js';
+export { verify } from './verify.js';
+export { hostAgent } from './network/host.js';
+export { callRemote, discoverPeer, connectRemoteStdio, lookupTaskReceipt } from './network/client.js';
+export type { TaskReceipt, TaskReceiptStatus } from './network/receipts.js';
+export { importOpenApi } from './openapi.js';
+export type { OpenApiJob, OpenApiOptions } from './openapi.js';
+export { compileManifest, inspectKernel } from './kernel.js';
+export { GRAMMAR_VERSION, SYNTAX_LIMITS } from './syntax.js';

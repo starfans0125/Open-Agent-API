@@ -28,7 +28,8 @@ import {
 } from '../config/agent-presets.js';
 import { bi, pick, processLocale, type Locale } from '../core/locale.js';
 import { presetNotes } from '../config/agent-presets-en.js';
-import { Fault, executableExists } from '../core/util.js';
+import { Fault, executableExists, sha } from '../core/util.js';
+import { isManagedAcpLaunch } from '../config/acp-runtime.js';
 
 type AdapterConfig = WorkerConfig['adapters'][string];
 export type BackendTarget =
@@ -63,6 +64,11 @@ const fingerprint = (a: AdapterConfig) =>
       ? [a.transport, a.url]
       : [a.transport, a.command, a.args],
   );
+// Many wrappers share the same Node executable. Enabling one recipe does not enable a replacement.
+const enableIdentity = (a: AdapterConfig) =>
+  a.transport === 'acp' && (a.promptMode === 'verbatim' || isManagedAcpLaunch(a.args))
+    ? 'acp-recipe:' + sha(JSON.stringify([a.command, a.args, a.promptMode ?? 'workspace']))
+    : identity(a);
 
 /** Presentation preset (icon id) for an engine, if one is known. */
 export function presetForEngine(engine: string, worker?: WorkerConfig): string | undefined {
@@ -119,7 +125,7 @@ export function restoreLocalBackends(
         if (backend && backend.executable === row.executable) backend.enabled = enabled;
       } else if (engine.startsWith('adapter/')) {
         const adapter = target.adapters[engine.slice('adapter/'.length)];
-        if (adapter && identity(adapter) === row.executable) adapter.enabled = enabled;
+        if (adapter && enableIdentity(adapter) === row.executable) adapter.enabled = enabled;
       }
     }
   }
@@ -332,7 +338,7 @@ export async function setLocalBackend(
     adapter.enabled = enabled;
     if (executor instanceof WorkerRuntime && executor.config.adapters[target.name])
       executor.config.adapters[target.name]!.enabled = enabled;
-    persisted = identity(adapter);
+    persisted = enableIdentity(adapter);
   }
   db.prepare(
     'INSERT INTO local_backends VALUES(?,?,?,?) ON CONFLICT(owner,engine) DO UPDATE SET executable=excluded.executable,enabled=excluded.enabled',

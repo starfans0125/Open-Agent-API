@@ -1,0 +1,53 @@
+{
+  "name": "everything-acp",
+  "version": "0.3.1",
+  "description": "Turn non-ACP agents into independently runnable ACP agents.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "everything-acp": "dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "build": "node scripts/build.mjs",
+    "install-local": "npm run build && node scripts/install-local.mjs",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "demo:network": "npm run build && node scripts/demo-network.mjs",
+    "accept:real": "npm run build && node scripts/accept-real.mjs",
+    "accept:tiny-agent": "npm run build && node scripts/accept-tiny-agent.mjs",
+    "accept:http-job": "npm run build && node scripts/accept-http-job.mjs",
+    "accept:followup": "npm run build && node scripts/accept-followup.mjs",
+    "accept:kernel": "npm run build && node scripts/accept-kernel.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.7.0",
+    "commander": "15.1.0",
+    "ini": "5.0.0",
+    "smol-toml": "1.9.1",
+    "strip-ansi": "7.1.2",
+    "zod": "4.6.7"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.1.0",
+    "playwright": "1.56.1"
+  },
+  "devDependencies": {
+    "@types/ini": "4.1.1",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "node-pty@1.1.0": true
+  }
+}

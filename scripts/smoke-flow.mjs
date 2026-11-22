@@ -4,7 +4,7 @@
 // 等它完成并核对产物文件 → oaa status 核对网关在运行、示例智能体可运行，再用 oaa approvals / oaa approve 走一遍
 // 命令行审批 → 再跑一遍 quickstart 核对幂等 → stop，确认端口释放、没有残留进程。
 // 全部步骤都有界：每次 HTTP 请求 30 秒，每段轮询最多 60 秒，失败时先礼后兵地清掉网关再抛出。
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -206,6 +206,51 @@ export async function firstCallFlow({ run, step, sleep, freePort, expectVersion 
     const samples = (models.json?.data ?? []).filter((m) => m.id === SAMPLE);
     if (samples.length !== 1) throw new Error(`示例智能体应当只有一个，实际 ${samples.length} 个`);
     step('第二次 quickstart 幂等：复用网关与密钥，示例智能体仍只有一个');
+
+    // Exercise the shipped converter and its dependencies, not the source checkout or a global EverythingACP.
+    const repo = path.join(dir, 'git target'),
+      manifest = path.join(dir, 'git-recipe.json'),
+      wrapper = path.join(dir, 'wrapped git');
+    fs.mkdirSync(repo);
+    execFileSync('git', ['init', '--quiet', repo]);
+    fs.writeFileSync(
+      manifest,
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'packaged-git',
+        name: 'Packaged Git',
+        type: 'command',
+        command: 'git',
+        args: ['-C', repo, 'hash-object', '-w', '--stdin'],
+        history: 'none',
+      }),
+    );
+    const wrapped = JSON.parse(run(['wrap', 'git', '--manifest', manifest, '--out', wrapper]));
+    if (wrapped.runtime !== 'bundled' || wrapped.published !== false)
+      throw Error('The installed CLI did not produce a bundled ACP launch descriptor.');
+    run(['connect', 'packaged-git', '--client-file', wrapped.client_file, '--dir', dir]);
+    const scoped = path.join(dir, 'keys', 'packaged-git.key'),
+      text = 'packaged non-ACP Git $&\n';
+    const received = await api('POST', '/v1/responses', {
+      body: { model: 'agent/packaged-git', input: text },
+      headers: fs.existsSync(scoped)
+        ? { authorization: 'Bearer ' + fs.readFileSync(scoped, 'utf8').trim() }
+        : {},
+    });
+    const blob = received.json?.output?.[0]?.content?.[0]?.text?.trim();
+    const expected = execFileSync('git', ['-C', repo, 'hash-object', '--stdin'], {
+      input: text,
+      encoding: 'utf8',
+    }).trim();
+    if (
+      received.json?.status !== 'completed' ||
+      blob !== expected ||
+      execFileSync('git', ['-C', repo, 'cat-file', 'blob', expected], { encoding: 'utf8' }) !== text
+    )
+      throw Error('The packaged ACP round trip did not produce the expected Git object.');
+    step(
+      'Bundled EverythingACP: exact Git blob written and read back without a model or a separate converter install',
+    );
 
     const health = await api('GET', '/healthz');
     if (health.json?.version !== expectVersion)

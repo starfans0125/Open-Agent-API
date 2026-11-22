@@ -27,15 +27,19 @@ export async function executeNative(
   projectRoot?: string,
 ) {
   const cwd = projectRoot ?? root;
-  const nativeInput = img.nativeInputText(
-    projectRoot
-      ? `Publisher-bound project directory: ${JSON.stringify(projectRoot)}. This is the process working directory; task attachments and downloadable outputs remain separate.\n\n${work.input}`
-      : work.input,
-    work.context,
-    projectRoot ? root : undefined,
-  );
   const name = agent.engine.startsWith('adapter/') ? agent.engine.slice(8) : undefined;
-  const transport = name ? config.adapters[name]?.transport : undefined;
+  const adapter = name ? config.adapters[name] : undefined;
+  const transport = adapter?.transport;
+  const nativeInput =
+    adapter?.transport === 'acp' && adapter.promptMode === 'verbatim'
+      ? work.input
+      : img.nativeInputText(
+          projectRoot
+            ? `Publisher-bound project directory: ${JSON.stringify(projectRoot)}. This is the process working directory; task attachments and downloadable outputs remain separate.\n\n${work.input}`
+            : work.input,
+          work.context,
+          projectRoot ? root : undefined,
+        );
   if (work.toolsDisabled) {
     if (transport === 'acp')
       return runAcp(

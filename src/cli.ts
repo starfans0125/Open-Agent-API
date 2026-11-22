@@ -45,6 +45,7 @@ import {
 import { Fault, faultOf, sleep, writePrivate, readBounded } from './core/util.js';
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
+  if (argv[0] === 'wrap') return (await import('./client/acp-wrap.js')).runAcpWrap(argv.slice(1));
   const { values, positionals } = parseCliArgs({
     args: argv,
     allowPositionals: true,
@@ -101,6 +102,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       action: { type: 'string' },
       scenarios: { type: 'string' },
       executable: { type: 'string' },
+      'client-file': { type: 'string' },
+      'input-mode': { type: 'string' },
       all: { type: 'boolean' },
       watch: { type: 'boolean' },
       json: { type: 'boolean' },
@@ -172,7 +175,19 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     print(await stopDetachedGateway(config.dataDir, url, undefined, undefined, graceful));
     return;
   }
-  if (await runModelCommand(positionals, values, fileURLToPath(import.meta.url))) return;
+  if (values['client-file'] !== undefined && command !== 'connect')
+    throw new Fault('arguments', '--client-file is only valid with connect.');
+  if (
+    values['input-mode'] !== undefined &&
+    (values['client-file'] === undefined ||
+      !['workspace', 'verbatim'].includes(values['input-mode']))
+  )
+    throw new Fault('arguments', '--input-mode workspace|verbatim requires connect --client-file.');
+  if (
+    values['client-file'] === undefined &&
+    (await runModelCommand(positionals, values, fileURLToPath(import.meta.url)))
+  )
+    return;
   if (command === 'connect') {
     const dir = path.resolve(values.dir ?? '.oaa');
     const config = await loadConfig(path.join(dir, 'config.json'));
@@ -189,8 +204,24 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const admin = config.keys.find((k) => k.scopes.includes('admin') && k.tokenFile)?.tokenFile;
     if (!admin) throw new Fault('token_required', 'No admin key with a tokenFile is configured.');
     const cliPath = fileURLToPath(import.meta.url);
-    await connectAgent(await GatewayClient.fromOptions(url, admin), {
-      name: positionals[1]!,
+    const client = await GatewayClient.fromOptions(url, admin);
+    let name = positionals[1] ?? '';
+    if (values['client-file'] !== undefined) {
+      const id = name.replace(/^adapter\//, '');
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) || !values['client-file'])
+        throw new Fault(
+          'arguments',
+          'Use connect NAME --client-file PATH with a local ACP descriptor.',
+        );
+      await client.request('POST', '/v1/local/everything-acp/import', {
+        id,
+        client_file: path.resolve(values['client-file']),
+        input_mode: values['input-mode'] ?? 'verbatim',
+      });
+      name = 'adapter/' + id;
+    }
+    await connectAgent(client, {
+      name,
       keysDir: path.join(dir, 'keys'),
       prefix: commandPrefix(cliPath) + (values.dir ? ` --dir '${dir}'` : ''),
     });

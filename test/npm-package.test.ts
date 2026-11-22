@@ -30,7 +30,14 @@ test('package.json: private stays on, bin points at the compiled CLI, prepack re
 });
 
 test('package.json: runtime files the gateway and quickstart read are packed', () => {
-  for (const needed of ['dist/src', 'web', 'examples/sample-agent.mjs', 'licenses', 'LICENSE'])
+  for (const needed of [
+    'dist/src',
+    'dist/everything-acp',
+    'web',
+    'examples/sample-agent.mjs',
+    'licenses',
+    'LICENSE',
+  ])
     assert.ok(pkg.files.includes(needed), `files lacks ${needed}`);
   assert.ok(pkg.files.includes('!dist/src/**/*.map'));
   assert.ok(pkg.dependencies.lucide, 'console icons are read from node_modules/lucide at run time');
@@ -92,6 +99,11 @@ test('npm pack --dry-run lists what the tarball carries', (t) => {
   for (const must of [
     'dist/src/cli.js',
     'dist/src/gateway/server.js',
+    'dist/everything-acp/cli.js',
+    'dist/everything-acp/oaa-stdio.mjs',
+    'dist/everything-acp/kernel-build.json',
+    'dist/everything-acp/runtime-lock.json',
+    'dist/everything-acp/LICENSE',
     'web/index.html',
     'examples/sample-agent.mjs',
     'examples/research.oaa',

@@ -85,7 +85,7 @@ Node.js 同理：
 
 下面的源码路线需要 Node.js 24.18 及以上的 24 或 26 版本线（`package.json` 的 `engines` 为 `>=24.18.0 <27`），适合 Linux；桌面下载和 Docker 路线见[其他安装方式](#其他安装方式)。不需要 Redis，也不需要任何模型密钥。
 
-### 最短路径：一条命令
+### 从源码启动
 
 ```sh
 git clone https://github.com/jiangxingfan1-coder/Open-Agent-API.git
@@ -103,7 +103,7 @@ npm run oaa -- quickstart
 
 ### 其他安装方式
 
-各平台的要求和卸载步骤见[安装指南](docs/zh-CN/install.md)。[v0.0.64 发布页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.64)有 macOS 和 Windows 安装包，没有 Linux 压缩包、Linux 安装脚本或 npm `.tgz` 包。
+从[最新产品发布页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/latest)选择对应平台的文件，按[安装指南](docs/zh-CN/install.md)安装。旧版本提供的文件不同，例如 v0.0.64 有 macOS 和 Windows 安装包，没有 Linux 压缩包或 npm tarball。
 
 - **macOS 和 Windows**：从[发布页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases)下载 macOS `arm64`/`x64` DMG 或 Windows `x64` ZIP，安装包自带 Node.js，目前未做苹果公证或商业代码签名。
 - **Linux**：先[从源码启动](docs/zh-CN/install.md#源码)或[用 Docker Compose 构建](docs/zh-CN/install.md#docker)。只有发布页确实列出 Linux 文件时，才使用 [Linux 安装包](docs/zh-CN/install.md#linux)。

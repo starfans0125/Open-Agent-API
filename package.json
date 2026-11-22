@@ -1,6 +1,6 @@
 {
   "name": "open-agent-api",
-  "version": "0.0.70",
+  "version": "0.0.71",
   "private": true,
   "type": "module",
   "description": "A capability-aware agent runtime with a portable API and distributed workers",
@@ -21,6 +21,7 @@
   },
   "files": [
     "dist/src",
+    "dist/everything-acp",
     "!dist/src/**/*.map",
     "web",
     "examples/sample-agent.mjs",
@@ -40,7 +41,7 @@
     "desktop:smoke": "node desktop/cross-platform/smoke.mjs",
     "desktop:smoke:matrix": "node desktop/cross-platform/smoke-matrix.mjs",
     "desktop:package": "node desktop/cross-platform/build.mjs",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-everything-acp.mjs",
     "prepack": "node scripts/prepack.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.{ts,mjs}\" \"bench/**/*.ts\" \"examples/**/*.ts\" \"scripts/*.mjs\" \"tools/**/*.{mjs,js,css}\" \"web/*.js\" \"web/{lib,views,dialogs,shared}/*.js\" \"web/*.css\" \"web/{styles,shared}/*.css\" \"web/portal/*.js\" \"web/portal/*.css\" \"web/portal/styles/*.css\"",
@@ -73,13 +74,18 @@
     "package:release:linux": "node scripts/package-all.mjs linux --release"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.7.0",
     "@anthropic-ai/sandbox-runtime": "0.0.82",
     "@fastify/multipart": "10.1.8",
     "@modelcontextprotocol/sdk": "1.32.2",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
+    "commander": "15.1.0",
     "fastify": "5.12.8",
+    "ini": "5.0.0",
     "lucide": "1.71.0",
+    "smol-toml": "1.9.1",
+    "strip-ansi": "7.1.2",
     "ws": "8.22.2",
     "yaml": "^2.8.1",
     "zod": "^4.6.7"

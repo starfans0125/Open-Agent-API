@@ -4,6 +4,11 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.71 (2026-11-23)
+
+- Bundle the EverythingACP 0.3.1 conversion core. Generate ACP wrappers for non-ACP commands and mapped APIs with `oaa wrap`, then use the existing gateway and worker to control them. Managed descriptors pin the recipe, preserve machine input, and require explicit registration and enablement.
+- Streamed output, tool dispatch and model-turn checkpoints now wait for SQLite without blocking the gateway. Lost commit acknowledgements are checked against durable records before execution advances; local write retries do not call the producer again.
+- Added community Codex and Kiro configurations, an AG2 external-approval example, and a plain-text documentation index. The console and desktop retain their existing interface.
 - Added a separately installable DeepSeek Harness tool bundle for discovering published agents, delegating tasks, and reading run results. Delegation is off by default; approvals stay with the gateway operator.
 
 ## 0.0.70 (2026-11-18)

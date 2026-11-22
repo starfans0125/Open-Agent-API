@@ -8,6 +8,7 @@
  */
 import type { WorkerConfig } from '../config/config.js';
 import { isNativeEngine, type NativeEngine } from '../config/agent-presets.js';
+import { isManagedAcpLaunch } from '../config/acp-runtime.js';
 
 export type ConversionProfile = {
   /** How OAA reaches the agent. */
@@ -199,13 +200,16 @@ export function conversionProfile(
     : undefined;
   if (!adapter) return UNKNOWN;
   if (adapter.transport === 'acp') {
-    if (!evidence) return ACP;
+    const base = isManagedAcpLaunch(adapter.args)
+      ? { ...ACP, client_tools: 'managed' as const }
+      : ACP;
+    if (!evidence) return base;
     return complete({
-      ...ACP,
+      ...base,
       resume: evidence.load_session || evidence.resume_session ? 'native' : 'none',
       image_input: evidence.image
         ? 'native'
-        : adapter.imageFiles === false
+        : adapter.imageFiles === false || adapter.promptMode === 'verbatim'
           ? 'none'
           : 'workspace-file',
     });

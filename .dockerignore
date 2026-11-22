@@ -39,6 +39,7 @@ SECURITY.md
 Dockerfile
 docker-compose*.yml
 
-# of scripts/ only the entrypoint is copied
+# Only the runtime entrypoint and the conversion-core build step are needed.
 scripts/*
 !scripts/docker-entrypoint.mjs
+!scripts/build-everything-acp.mjs

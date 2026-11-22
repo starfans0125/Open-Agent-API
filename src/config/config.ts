@@ -264,6 +264,8 @@ export const workerSchema = z
               command: z.string().min(1),
               args: z.array(z.string()).max(64).default([]),
               enabled: z.boolean().default(false),
+              /** Machine protocols can treat an appended workspace hint as part of the user's data. */
+              promptMode: z.enum(['workspace', 'verbatim']).optional(),
               /** Presentation/preset id (icon and catalog metadata only; grants nothing). */
               preset: z
                 .string()

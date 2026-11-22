@@ -15,6 +15,8 @@ const GROUPS: Group[] = [
     lines: [
       'oaa quickstart [--dir .oaa] [--port 8787]',
       'oaa connect codex|claude|agy|ACP_PRESET [--dir .oaa]',
+      'oaa connect NAME --client-file PATH/TO/client.json [--dir .oaa]',
+      'oaa wrap TARGET --out NEW_DIRECTORY [--manifest ADAPTER.json]',
       'oaa connect MODEL_PRESET [--model M] [--key-env NAME | --key-file FILE] [--base-url URL] [--agent agent/assistant] [--name NAME] [--definition FILE.oaa] [--test]',
       'oaa connect    (lists external agents and model presets)',
       'oaa models [--dir .oaa] [--check] [--json]',

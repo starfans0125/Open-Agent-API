@@ -63,6 +63,11 @@ These are the `dependencies` (runtime dependencies) of `package.json`. They are 
 
 | Package | Version | License | Copyright holder |
 | --- | --- | --- | --- |
+| `@agentclientprotocol/sdk` | 2.7.0 | Apache-2.0 | Zed Industries |
+| `commander` | 15.1.0 | MIT | TJ Holowaychuk and contributors |
+| `ini` | 5.0.0 | ISC | GitHub Inc. |
+| `smol-toml` | 1.9.1 | BSD-3-Clause | Cynthia Rey |
+| `strip-ansi` | 7.1.2 | MIT | Sindre Sorhus |
 | `@anthropic-ai/sandbox-runtime` | 0.0.82 | Apache-2.0 | Anthropic |
 | `@fastify/multipart` | 10.1.8 | MIT | The Fastify team |
 | `@modelcontextprotocol/sdk` | 1.32.2 | MIT | Anthropic, PBC |

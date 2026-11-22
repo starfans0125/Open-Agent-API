@@ -656,7 +656,13 @@ export async function runAcp(
         );
     }
     checkAbort(signal);
-    const imageBlocks = await acpImageBlocks(capabilities, adapter.imageFiles, assetRoot, images);
+    // A verbatim text protocol has no workspace-path hints. Only negotiated image blocks can reach it.
+    const imageBlocks = await acpImageBlocks(
+      capabilities,
+      adapter.promptMode === 'verbatim' ? false : adapter.imageFiles,
+      assetRoot,
+      images,
+    );
     phase = 'prompting';
     const promptRequest = peer.call('session/prompt', {
       sessionId,

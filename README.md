@@ -103,7 +103,7 @@ The default port is 8787; if it is taken, `quickstart` reports `port_in_use` and
 
 ### Other ways to install
 
-See [the installation guide](docs/install.md) for platform requirements and uninstall steps. [The v0.0.64 release](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.64) has macOS and Windows installers but no Linux archive, Linux install script, or npm tarball.
+Choose an asset from the [latest product release](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/latest) and follow [the installation guide](docs/install.md). Older releases have different assets: v0.0.64, for example, had macOS and Windows installers but no Linux archive or npm tarball.
 
 - **macOS and Windows**: download the macOS `arm64`/`x64` DMG or Windows `x64` ZIP from [Releases](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases). The bundles include Node.js and are not Apple-notarized or commercially signed.
 - **Linux**: [start from source](#start-from-source) or [build with Docker Compose](docs/install.md#docker). Use the [Linux package instructions](docs/install.md#linux) only for a release that actually lists Linux assets.

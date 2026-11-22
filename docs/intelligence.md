@@ -82,7 +82,16 @@ Instead of guessing model capability from marketing names, the gateway includes 
 
 ## Importing EverythingACP Wrappers
 
-If you wrap local CLIs with [EverythingACP](https://agentclientprotocol.com), you can scan an output directory from **Execution machines** in the console or import a `client.json` descriptor via the local management API:
+Open Agent API includes [EverythingACP 0.3.1](https://github.com/jiangxingfan1-coder/Open-Agent-API/tree/main/vendor/everything-acp). It turns a non-ACP program or service into an ACP stdio agent; it does not replace its model, install the original software, or start a network listener. For example, with Git installed and a local gateway running:
+
+```sh
+oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper
+oaa connect git-hash --client-file ./git-wrapper/oaa-client.json
+```
+
+Use `agent/git-hash` through the normal Responses API. The operator can instead discover the output folder under **Execution machines**: import alone leaves the wrapper disabled. The bundled descriptor pins the generated recipe and passes the task text without appending workspace instructions. Changing that recipe requires a new wrapper; the executable and its own dependencies remain under the operator's control. Permissions, cancellation and output use the existing ACP worker. Cancelling an already dispatched program does not prove that its earlier effects were rolled back.
+
+Use `oaa wrap TARGET --manifest adapter.json --out NEW_DIRECTORY` for a declared command, JSONL stream or session/job recipe. An OpenAPI JSON file can be mapped with `--operation`, `--prompt-field` and `--reply-path`. Generation sends no task and never installs dependencies; discovery of a command may run its help probe, so use trusted local programs. Ambiguous mappings stay drafts. The generated `client.json` and package also work independently after installing their dependencies. Browser, PTY and desktop mappings use this standalone route and require their own platform prerequisites. The `client_file` in the CLI result identifies which descriptor to use.
 
 | Local Management Endpoint | Purpose |
 | --- | --- |

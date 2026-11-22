@@ -82,7 +82,16 @@
 
 ## 导入 EverythingACP 本地适配器
 
-如果你使用 [EverythingACP](https://agentclientprotocol.com) 将其他 CLI 工具包装成了 ACP 客户端，可在控制台 **「执行机器」** 页直接选择输出目录自动发现包装器，或通过接口导入 `client.json`：
+Open Agent API 已内置 [EverythingACP 0.3.1](https://github.com/jiangxingfan1-coder/Open-Agent-API/tree/main/vendor/everything-acp)。它把原本不支持 ACP 的程序或服务包装为 ACP stdio 智能体，不替换原软件的模型，不安装原软件，也不自动开放网络端口。以下示例只需要本机 Git 和正在运行的网关：
+
+```sh
+oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper
+oaa connect git-hash --client-file ./git-wrapper/oaa-client.json
+```
+
+按现有 Responses 接口调用 `agent/git-hash` 即可。也可以在原有的「执行机器」页选择生成目录；只导入不会启用或发布。内置描述文件校验生成配方的摘要，传给程序的任务文本不追加工作区说明。修改配方后需要重新生成；原程序和它的依赖仍由操作者管理。权限请求、取消和输出沿用现有 ACP 工作节点。取消已派发的程序，不等于回滚它可能已产生的副作用。
+
+命令、JSONL 流或有会话、轮询的服务可用 `oaa wrap TARGET --manifest adapter.json --out 新目录`；OpenAPI JSON 可通过 `--operation`、`--prompt-field`、`--reply-path` 映射。生成时不提交任务、不自动安装依赖；自动识别命令可能读取其帮助输出，只对受信任的本机程序使用。无法确定的映射保留为草稿。生成的 `client.json` 和独立包在安装自身依赖后也可单独运行；浏览器、PTY、桌面类型走独立包，并需满足对应平台条件。使用 CLI 结果的 `client_file` 即可选中正确的描述文件。
 
 | 本机管理接口 | 用途 |
 | --- | --- |

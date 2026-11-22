@@ -22,6 +22,9 @@ COPY src ./src
 COPY test ./test
 COPY examples ./examples
 COPY bench ./bench
+COPY vendor/everything-acp ./vendor/everything-acp
+COPY LICENSE ./LICENSE
+COPY scripts/build-everything-acp.mjs ./scripts/build-everything-acp.mjs
 RUN npm run build
 
 # ---- deps: production dependencies only ----
@@ -53,6 +56,7 @@ COPY package.json LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
 COPY licenses ./licenses
 COPY --from=deps /src/node_modules ./node_modules
 COPY --from=build /src/dist/src ./dist/src
+COPY --from=build /src/dist/everything-acp ./dist/everything-acp
 COPY web ./web
 COPY examples/sample-agent.mjs examples/sample-agent.json examples/research.agent.json ./examples/
 COPY examples/*.oaa ./examples/

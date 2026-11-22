@@ -10,6 +10,7 @@ import { JsonSchemas } from '../core/schemas.js';
 import { McpConnections, mcpConfigured, descriptorDigest, findMcpTool } from './mcp-connections.js';
 import type { WorkerConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
+import { isManagedAcpLaunch } from '../config/acp-runtime.js';
 import {
   agentSchema,
   bindingSchema,
@@ -138,7 +139,8 @@ export class WorkerRuntime implements Executor {
       adapterReady(name, a),
     );
     const acpAdapters = adapters
-      .filter(([, a]) => a.transport === 'acp')
+      // An arbitrary wrapped program cannot promise tool-free planning or accept injected MCP servers.
+      .filter(([, a]) => a.transport === 'acp' && !isManagedAcpLaunch(a.args))
       .map(([n]) => `adapter/${n}`);
     return {
       nodeId: this.config.nodeId,

@@ -126,6 +126,8 @@ jobs:
           wait_http
           wait_key
           test "$(docker exec oaa-smoke id -u)" != "0"
+          docker exec oaa-smoke oaa wrap node --type command --args '["--version"]' --out /tmp/oaa-wrap-smoke
+          docker exec oaa-smoke test -f /tmp/oaa-wrap-smoke/oaa-client.json
           key="$(docker exec oaa-smoke cat /data/.oaa/keys/quickstart.key)"
           admin="$(docker exec oaa-smoke cat /data/.oaa/admin.token)"
           # Output goes through files, not pipes: grep -q closing a pipe early would fail under pipefail.
