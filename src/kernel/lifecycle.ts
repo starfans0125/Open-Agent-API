@@ -96,6 +96,8 @@ export function forgetProviderKey(rt: KernelRuntime, runId: string, status: Run[
 export async function cancel(rt: KernelRuntime, principal: Principal, runId: string): Promise<Run> {
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'invoke');
+  if (rt.store.terminalPublications.issue(runId)?.boundary === 'model')
+    rt.controllers.get(runId)?.abort();
   rt.store.terminalPublications.requireConfirmed(runId);
   if (terminal(run.status)) return run;
   if (run.status === 'queued') {

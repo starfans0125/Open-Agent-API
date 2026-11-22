@@ -5,7 +5,6 @@ import { EventEmitter } from 'node:events';
 import type {
   AgentBundle,
   ExecutionStep,
-  ModelMark,
   Run,
   RunEvent,
   RunStatus,
@@ -15,7 +14,7 @@ import type {
 import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
 import { LIMITS } from '../core/limits.js';
-import { saveSummary, writeStatus } from './run-snapshot.js';
+import { modelTimelineHead, saveSummary, writeStatus } from './run-snapshot.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
 import {
@@ -31,6 +30,7 @@ import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
+import { ModelTurns, type ModelCommit } from './model-turns.js';
 import {
   batchStepRows,
   checkFailedStep,
@@ -146,6 +146,7 @@ const summaryRow = (row: Row, created: number): SummaryRow => ({
 export class Store {
   readonly db: DatabaseSync;
   readonly fileWriter: FileWriter;
+  readonly modelTurns: ModelTurns;
   readonly terminalPublications: TerminalPublications;
   readonly provisionalInputs: ProvisionalInputs;
   readonly events = new EventEmitter();
@@ -176,6 +177,9 @@ export class Store {
     const file = path.join(root, 'state.sqlite');
     this.db = new DatabaseSync(file);
     this.fileWriter = new FileWriter(this.db);
+    this.modelTurns = new ModelTurns(this, (next, events, model) =>
+      this.record(next, events, true, {}, true, model),
+    );
     this.terminalPublications = new TerminalPublications(this, (issue) => {
       this.projections.delete(issue.runId);
       this.eventRing.delete(issue.runId);
@@ -671,19 +675,7 @@ export class Store {
    */
   timelineSource(runId: string, owner: string) {
     const identity = this.runIdentity(runId, owner);
-    const head = this.prepare(
-      `SELECT json_extract(payload,'$.createdAt','$.digest','$.checkpoint.marks') AS head FROM runs WHERE id=?`,
-    ).get(runId)!;
-    const [createdAt, digest, marks] = JSON.parse(head.head as string) as [
-      number,
-      string,
-      ModelMark[] | null,
-    ];
-    const engine = String(
-      this.prepare(
-        "SELECT json_extract(payload,'$.agent.engine') AS engine FROM bundles WHERE digest=? AND owner=?",
-      ).get(digest, owner)?.engine ?? 'kernel',
-    );
+    const modelHead = modelTimelineHead(this, runId, owner);
     const events = this.prepare(
       `SELECT id,type,time,CASE
         WHEN type LIKE 'response.%' OR type='run.interrupted' THEN '{}'
@@ -735,9 +727,7 @@ export class Store {
       id: runId,
       status: identity.status,
       agentId: identity.agentId,
-      createdAt: Number(createdAt),
-      engine,
-      marks: Array.isArray(marks) ? marks : [],
+      ...modelHead,
       events,
       steps,
       graphs,
@@ -1050,10 +1040,12 @@ export class Store {
     snapshot: boolean,
     options: CheckpointOptions = {},
     writerOwned = false,
+    model?: ModelCommit,
   ): void {
     const { final, completion, reassign, stageAdmission, actions, committed } = options;
     this.terminalPublications.requireConfirmed(run.id);
-    if (hasUnconfirmedSteps(run) && !options.tryLock) throw new UnconfirmedStepCommit();
+    if (hasUnconfirmedSteps(model?.live ?? run) && !options.tryLock)
+      throw new UnconfirmedStepCommit();
     const owner = this.ownerOf(run.id);
     if (owner !== run.owner) throw new Fault('run_not_found', 'Response not found.', 404);
     let messages = this.output(run.id).messages;
@@ -1068,6 +1060,8 @@ export class Store {
       updatedAt: Date.now(),
     };
     const events: RunEvent[] = [];
+    let saved = '',
+      summary = '';
     let publishAdmission: (() => void) | undefined;
     let changed: Approval[] = [];
     const approvals =
@@ -1087,6 +1081,8 @@ export class Store {
       run.updatedAt = result.updatedAt;
       run.artifactIds = result.artifactIds;
       if (completion?.usageDelta) run.usage = result.usage;
+      if (model) this.modelTurns.apply(model.live, result);
+      if (snapshot) this.modelTurns.remember(model?.live ?? run, result, saved, summary);
       if (options.tryLock) clearStepIssues(run);
       this.notices.publish([
         ...batch.map((event) => ({ name: run.id, value: event })),
@@ -1120,8 +1116,6 @@ export class Store {
         this.prepare('UPDATE run_summaries SET agent_id=? WHERE run_id=?').run(run.agentId, run.id);
       }
       for (const spec of specs) events.push(this.insertEvent(run.id, spec, view.updatedAt));
-      let saved = '',
-        summary = '';
       if (snapshot) {
         saved = this.snapshot(view);
         writeStatus(this, view, saved);
@@ -1156,6 +1150,7 @@ export class Store {
       publishAdmission = stageAdmission?.();
       if (completion)
         commitStep(this, view, completion.step, saved, summary, events, completion.artifactIds);
+      else if (model) model.commit(view, saved, summary, events, publish);
       else if (final && terminal(view.status))
         this.terminalPublications.commit(
           view,
@@ -1531,6 +1526,7 @@ export class Store {
     }
   }
   close(): void {
+    this.modelTurns.stop();
     this.terminalPublications.close();
     this.provisionalInputs.close();
     delete this.stageWebhook;

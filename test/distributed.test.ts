@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import { WebSocket } from 'ws';
 import { workerSchema } from '../src/config/config.js';
 import { capabilitySchema, type ToolBinding } from '../src/core/contracts.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
-import { connectWorker } from '../src/fabric/network.js';
+import { connectWorker, RemoteExecutor } from '../src/fabric/network.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { FixtureModel, setup, agent, principal, waitFor } from './helpers.js';
 import { sleep } from '../src/core/util.js';
@@ -32,13 +32,14 @@ const binding = (): ToolBinding => ({
   capability: remoteCapability(),
   handler: { kind: 'node', reference: 'lookup' },
 });
-test('an unresponsive worker loses its lease and cannot keep a task pending forever', async () => {
+async function lostLease(t: TestContext, expireAtHandoff: boolean) {
   process.env.OAA_NODE_TEST = nodeToken;
+  const leaseMs = expireAtHandoff ? 15_000 : 150;
   const s = await setup(
     new FixtureModel(() => ({
       calls: [{ id: 'lookup', name: 'private_lookup', arguments: { path: 'x' } }],
     })),
-    { leaseMs: 150, nodeKeys: [{ nodeId: 'remote', owner: 'owner', tokenEnv: 'OAA_NODE_TEST' }] },
+    { leaseMs, nodeKeys: [{ nodeId: 'remote', owner: 'owner', tokenEnv: 'OAA_NODE_TEST' }] },
   );
   let peer: WebSocket | undefined;
   try {
@@ -79,6 +80,29 @@ test('an unresponsive worker loses its lease and cannot keep a task pending fore
       peer!.once('error', reject);
     });
     await waitFor(() => s.hub.nodes.has('remote'));
+    let stillSelectable: boolean | undefined;
+    if (expireAtHandoff) {
+      const execute = s.hub.execute.bind(s.hub);
+      t.mock.method(s.hub, 'execute', (...args: Parameters<typeof execute>) => {
+        const original = args[4]?.onStart;
+        if (args[0].kind !== 'tool' || !original) return execute(...args);
+        args[4] = {
+          ...args[4],
+          onStart: async (id, fence) => {
+            await original(id, fence);
+            fence.verifyAtHandoff(() => {
+              const worker = s.hub.nodes.get(id)?.executor;
+              assert.ok(worker instanceof RemoteExecutor);
+              worker.lastSeen = Date.now() - leaseMs - 1;
+            });
+          },
+        };
+        return execute(...args).catch((error) => {
+          stillSelectable ??= s.hub.nodes.has('remote');
+          throw error;
+        });
+      });
+    }
     s.store.publish('owner', makeBundle(agent({ tools: [binding()] })));
     const response = await s.request('POST', '/v1/responses', {
       model: 'agent/test',
@@ -86,13 +110,18 @@ test('an unresponsive worker loses its lease and cannot keep a task pending fore
       background: true,
     });
     await waitFor(() => s.store.run(response.json().id).status === 'failed', 3000);
+    if (expireAtHandoff) assert.equal(stillSelectable, false);
     assert.equal(s.hub.nodes.has('remote'), false);
     assert.equal(s.store.run(response.json().id).error?.code, 'capability_unavailable');
   } finally {
     peer?.terminate();
     await s.cleanup();
   }
-});
+}
+test('an unresponsive worker loses its lease and cannot keep a task pending forever', (t) =>
+  lostLease(t, false));
+test('expiry at the final handoff removes the old worker before a read can retry', (t) =>
+  lostLease(t, true));
 test('read-result cache reuses same-session results but does not cross session boundaries', async () => {
   let executions = 0;
   const capability = capabilitySchema.parse({

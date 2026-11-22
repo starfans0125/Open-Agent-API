@@ -4,6 +4,7 @@ import { isWriteContended, isWriteUnavailable } from './checkpoint.js';
 import { tryBeginWrite } from './write-lock.js';
 
 export type UploadGuard = (() => void) & { onDisconnect?: (notify: () => void) => () => void };
+type WaitOptions = { until?: number; onWait?: () => void };
 const stopping = () => new Fault('shutting_down', 'File storage is shutting down.', 503);
 const busy = () =>
   new RetryLaterFault(
@@ -251,19 +252,25 @@ export class FileWriter {
     finish: () => T,
     budget: UploadWaitBudget | undefined,
     unavailable: () => Fault,
+    options?: WaitOptions,
   ): T | Promise<T> {
     if (this.stopped) throw stopping();
     if (this.db.isTransaction)
       throw new Fault('persistence_failed', 'An upload cannot use another transaction.', 500);
     guard?.();
     const timeout = this.policy(),
-      until = budget || guard ? performance.now() + Math.min(5000, timeout) : Infinity;
+      until = Math.min(
+        options?.until ?? Infinity,
+        budget || guard ? performance.now() + Math.min(5000, timeout) : Infinity,
+      );
     if (!this.owners.size) {
       if (this.acquire(timeout)) return finish();
       this.backoff = 10;
       this.blocked();
     }
     if (performance.now() >= until) throw unavailable();
+    // Capture queued intent before exposing a waiter. A failed capture must leave no runnable job.
+    options?.onWait?.();
     const release = budget?.take(owner, bytes) ?? (() => {});
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     const w: Waiter = {
@@ -298,18 +305,24 @@ export class FileWriter {
 
   /** The result already owns its run/tool slot. Do not discard it for an upload budget
    * or retry the effect. Wait only for BEGIN; shutdown rejects any remaining admissions. */
-  checkpoint(owner: string, finish: () => undefined): void | Promise<void> {
-    return this.kernelWrite(owner, undefined, finish);
+  checkpoint(owner: string, finish: () => undefined, options?: WaitOptions): void | Promise<void> {
+    return this.kernelWrite(owner, undefined, finish, options);
   }
 
   /** Before dispatch there is no effect to preserve. Cancellation or expiry abandons only acquisition. */
-  prepare(owner: string, guard: UploadGuard, finish: () => undefined): void | Promise<void> {
-    return this.kernelWrite(owner, guard, finish);
+  prepare(
+    owner: string,
+    guard: UploadGuard,
+    finish: () => undefined,
+    options?: WaitOptions,
+  ): void | Promise<void> {
+    return this.kernelWrite(owner, guard, finish, options);
   }
   private kernelWrite(
     owner: string,
     guard: UploadGuard | undefined,
     finish: () => undefined,
+    options?: WaitOptions,
   ): void | Promise<void> {
     if (this.checkpointsStopped) throw stopping();
     return this.locked(
@@ -326,6 +339,7 @@ export class FileWriter {
       },
       undefined,
       preparationBusy,
+      options,
     );
   }
 }

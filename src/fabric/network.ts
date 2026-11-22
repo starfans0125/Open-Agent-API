@@ -488,8 +488,18 @@ type Job = {
   reject: (e: unknown) => void;
   onStart?: (nodeId: string, fence: DispatchFence) => void | Promise<void>;
   requireStartReceipt?: boolean;
+  onDispatched?: (at: number) => undefined;
+  checkRequest?: (work: Work) => undefined;
   abort: () => void;
 };
+function requireSynchronousProof(result: unknown) {
+  if (result === undefined) return;
+  void Promise.resolve(result).catch(() => {});
+  throw new Fault('invalid_step_checkpoint', 'The final dispatch check must be synchronous.', 409);
+}
+function timingObserverFailed() {
+  process.emitWarning('A dispatch timing observer failed.', { code: 'OAA_DISPATCH_OBSERVER' });
+}
 export class NodeHub {
   readonly nodes = new Map<string, NodeState>();
   readonly events = new EventEmitter();
@@ -533,7 +543,7 @@ export class NodeHub {
             node.executor instanceof RemoteExecutor &&
             Date.now() - node.executor.lastSeen > this.leaseMs
           )
-            node.executor.socket.terminate();
+            this.retireRemote(node.credential.nodeId, node.executor);
       },
       Math.max(50, this.leaseMs / 3),
     );
@@ -941,7 +951,10 @@ export class NodeHub {
     bundle: AgentBundle,
     signal: AbortSignal,
     emit: Emit,
-    options: Pick<Job, 'preferred' | 'onStart' | 'requireStartReceipt'> = {},
+    options: Pick<
+      Job,
+      'preferred' | 'onStart' | 'requireStartReceipt' | 'onDispatched' | 'checkRequest'
+    > = {},
   ): Promise<{ result: WorkResult; nodeId: string; executionMs: number }> {
     checkAbort(signal);
     if (this.closing) throw new Fault('shutting_down', 'Gateway is shutting down.', 503);
@@ -1111,11 +1124,12 @@ export class NodeHub {
           503,
         );
       if (
-        this.nodes.get(id) !== node ||
-        (node.executor instanceof RemoteExecutor &&
-          (node.executor.socket.readyState !== WebSocket.OPEN ||
-            Date.now() - node.executor.lastSeen > this.leaseMs))
+        node.executor instanceof RemoteExecutor &&
+        (node.executor.socket.readyState !== WebSocket.OPEN ||
+          Date.now() - node.executor.lastSeen > this.leaseMs)
       )
+        this.retireRemote(id, node.executor);
+      if (this.nodes.get(id) !== node)
         throw new Fault(
           'node_disconnected',
           'The selected worker is no longer connected under its lease.',
@@ -1147,20 +1161,10 @@ export class NodeHub {
         );
       if (job.requireStartReceipt && !proofs.length)
         throw new Fault('invalid_step_checkpoint', 'No confirmed start receipt was supplied.', 409);
-      for (const proof of [...proofs]) {
-        const result: unknown = proof();
-        if (result !== undefined) {
-          void Promise.resolve(result).catch(() => {});
-          throw new Fault(
-            'invalid_step_checkpoint',
-            'The final dispatch check must be synchronous.',
-            409,
-          );
-        }
-      }
+      for (const proof of [...proofs]) requireSynchronousProof(proof());
+      if (job.checkRequest) requireSynchronousProof(job.checkRequest(job.work));
       check();
       handoffOpen = false;
-      started = true;
       executionStart = Date.now();
       // A clearable timer: AbortSignal.timeout would keep every finished job alive until its
       // (default 30-minute) deadline fired.
@@ -1171,11 +1175,28 @@ export class NodeHub {
       );
       executionDeadline = timer.signal;
       const signal = AbortSignal.any([job.signal, executionDeadline]);
-      const result = await (
-        node.executor instanceof RemoteExecutor
-          ? node.executor.execute(job.work, signal, job.emit, job.bundle.agent.allowedNodes)
-          : node.executor.execute(job.work, signal, job.emit)
-      ).finally(timer.clear);
+      let result: WorkResult;
+      try {
+        let execution: Promise<WorkResult>;
+        try {
+          started = true;
+          execution =
+            node.executor instanceof RemoteExecutor
+              ? node.executor.execute(job.work, signal, job.emit, job.bundle.agent.allowedNodes)
+              : node.executor.execute(job.work, signal, job.emit);
+        } finally {
+          // A refused preflight is not a model dispatch. Never call an observer between the last guard and send.
+          try {
+            const observed: unknown = job.onDispatched?.(executionStart);
+            if (observed !== undefined) void Promise.resolve(observed).catch(timingObserverFailed);
+          } catch {
+            timingObserverFailed();
+          }
+        }
+        result = await execution;
+      } finally {
+        timer.clear();
+      }
       node.successes++;
       const executionMs = Date.now() - executionStart;
       health.successes++;

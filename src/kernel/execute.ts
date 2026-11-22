@@ -23,6 +23,7 @@ import { classifyFailure, terminalEventType } from './run-state.js';
 import { isFallbackExempt } from '../core/errors.js';
 import { agentFallbackChain, routeInspector, toTopologyHint } from './fallback.js';
 import { RunTextSink } from './text-sink.js';
+import { ModelPersistenceFailure } from '../store/model-turns.js';
 import { validateMediaOutput } from './media-output.js';
 import { boundApprovalDetail, recordProgress } from './agent-events.js';
 import type { KernelRuntime } from './runtime.js';
@@ -209,6 +210,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
     }
   };
   try {
+    if (!external) rt.store.modelTurns.track(run);
     run.status = 'in_progress';
     run.error = null;
     rt.store.checkpoint(run, [], (view) => ({
@@ -430,6 +432,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
     );
     writer.close();
   } finally {
+    rt.store.modelTurns.release(run);
     clearTimeout(timer);
     controller.abort();
     rt.controllers.delete(runId);
@@ -448,7 +451,13 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
  */
 export function fallBackToNextAgent(rt: KernelRuntime, run: Run, fault: Fault): boolean {
   const chain = agentFallbackChain(run.metadata);
-  if (!chain.length || fault.uncertain || run.checkpoint.byok) return false;
+  if (
+    !chain.length ||
+    fault.uncertain ||
+    run.checkpoint.byok ||
+    fault instanceof ModelPersistenceFailure
+  )
+    return false;
   if (isFallbackExempt(fault.code)) return false;
   if (run.output.length || run.checkpoint.turn !== 0) return false;
   // 外部智能体的步骤一旦进入 running，就可能已经动过手；工具步骤同理。

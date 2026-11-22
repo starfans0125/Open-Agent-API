@@ -32,7 +32,7 @@ export async function commitTerminal(
     } catch (error) {
       if (error instanceof PendingTerminalCommit) {
         const state = await error.settlement;
-        if (state === 'committed') return true;
+        if (state === 'committed' && error.boundary === 'terminal') return true;
         if (state === 'stopped' || rt.closing()) return false;
         // Only an independently proved rollback permits another local terminal write.
         sawStorageOutage = true;

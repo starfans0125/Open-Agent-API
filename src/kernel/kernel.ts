@@ -220,6 +220,7 @@ export class Kernel {
   async close(): Promise<void> {
     this.closing = true;
     this.store.fileWriter.stopCheckpoints();
+    this.store.modelTurns.stop();
     this.store.terminalPublications.stop();
     for (const c of this.controllers.values()) c.abort();
     await Promise.allSettled(this.admission.tasks.values());

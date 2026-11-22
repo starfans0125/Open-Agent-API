@@ -311,6 +311,18 @@ If the receipt is superseded, the refused attempt may not overwrite newer step r
 or artifact references. If the durable caller, agent or turn itself changed, this process
 does not finalize that other generation; observers get an unconfirmed outcome for inspection.
 
+Kernel model turns use the same writer queue. Before sending, the gateway records the
+attempt and verifies that the durable run and the request handed to the worker still
+match. Cancellation while waiting prevents that send. Once a valid answer is ready
+to checkpoint, the gateway saves the conversation, reported usage, pending tools and
+output-completion events together. It does not call the model again to retry a local
+write. If a COMMIT acknowledgement is lost, it checks the original snapshot, summary and
+event IDs. While the outcome is unknown, the response API reports `effect_outcome_unknown`
+with the run ID rather than suggesting a retry; `GET /v1/runs/:id` reports
+`model_checkpoint_confirmed: false`. Authorized cancellation still stops subsequent work.
+This protects the gateway's own handoff and checkpoint, not external provider billing or
+exactly-once delivery across a crash. Incremental text writes precede this checkpoint.
+
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
 It does not sweep unmarked files. In particular, an empty filesystem entry left before the first

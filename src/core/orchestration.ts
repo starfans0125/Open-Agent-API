@@ -8,6 +8,8 @@ export const ORCHESTRATION_PROFILES = {
 } as const;
 export type OrchestrationMode = keyof typeof ORCHESTRATION_PROFILES;
 export type ModelMark = {
+  /** Opaque identity for a prepared attempt; absent in checkpoints from earlier gateways. */
+  receipt?: string;
   turn: number;
   attempt: number;
   route: string;

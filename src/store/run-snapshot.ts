@@ -1,9 +1,33 @@
 import type { StatementSync } from 'node:sqlite';
-import { LEGACY_SUBJECT, type Run } from '../core/contracts.js';
+import { LEGACY_SUBJECT, type Run, type ModelMark } from '../core/contracts.js';
 import { sourcesOf, transitionFault } from '../core/run-status.js';
 import { inputPreview } from './inspection.js';
 import { waitingOn } from './waiting.js';
 type Db = { prepare(sql: string): StatementSync };
+export function modelTimelineHead(db: Db, runId: string, owner: string) {
+  const row = db
+    .prepare(
+      "SELECT json_extract(payload,'$.createdAt','$.digest','$.checkpoint.marks') AS head FROM runs WHERE id=? AND owner=?",
+    )
+    .get(runId, owner)!;
+  const [createdAt, digest, marks] = JSON.parse(String(row.head)) as [
+    number,
+    string,
+    ModelMark[] | null,
+  ];
+  const engine = String(
+    db
+      .prepare(
+        "SELECT json_extract(payload,'$.agent.engine') AS engine FROM bundles WHERE digest=? AND owner=?",
+      )
+      .get(digest, owner)?.engine ?? 'kernel',
+  );
+  return {
+    createdAt: Number(createdAt),
+    engine,
+    marks: Array.isArray(marks) ? marks.map(({ receipt: _, ...timing }) => timing) : [],
+  };
+}
 
 /** Only a derived listing row for this exact run may be repaired, inside its source transaction. */
 export function alignSummaryScope(db: Db, run: Run) {

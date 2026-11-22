@@ -211,10 +211,15 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
   app.get('/v1/runs/:id', async (req) => {
     const run = ownedRun(req);
     const trace = runTraceOf(store, run.id);
+    const issue = store.terminalPublications.issue(run.id);
     return {
       response: responseObject(run),
       status: run.status,
-      ...(store.terminalPublications.issue(run.id) ? { terminal_commit_confirmed: false } : {}),
+      ...(issue?.boundary === 'model'
+        ? { model_checkpoint_confirmed: false }
+        : issue
+          ? { terminal_commit_confirmed: false }
+          : {}),
       error: run.error,
       route: run.route,
       steps: store.steps(run.id),

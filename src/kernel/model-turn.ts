@@ -8,10 +8,14 @@ import type {
   WorkContext,
   WorkEvent,
   ModelMark,
+  Work,
 } from '../core/contracts.js';
+import { bindModelRequest } from './model-request.js';
 import type { NodeHub } from '../fabric/network.js';
 import { asRoutingStrategy } from './routing.js';
-import { Fault, RunErrorFault, checkAbort, faultOf } from '../core/util.js';
+import { Fault, RunErrorFault, checkAbort, faultOf, id } from '../core/util.js';
+import type { ModelPermit } from '../store/model-turns.js';
+import type { EventInput } from '../store/output.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import { addUsage } from './run-state.js';
 import { outputTokenCap } from './invocation.js';
@@ -111,6 +115,8 @@ export async function runModelTurn(
   const triedRoutes = new Set<string>([run.route.id]);
   const outputCap = outputTokenCap(run.metadata, agent.limits.maxOutputTokens);
   let mark: ModelMark | undefined;
+  let permit: ModelPermit;
+  let routeEvent: EventInput | undefined;
   let requestInstructions: string | undefined;
   let work: Awaited<ReturnType<NodeHub['execute']>>;
   for (let routeAttempt = 0; ; routeAttempt++) {
@@ -140,28 +146,38 @@ export async function runModelTurn(
         'Required execution capabilities are no longer available. Inspect node placement before resuming.',
         503,
       );
-    run.checkpoint.offeredTools =
+    const offeredTools =
       run.metadata['oaa.tool_boundary'] === 'client' ||
       run.metadata['oaa.tools_disabled'] === 'true'
         ? []
         : availability.toolNames;
     // Model-turn boundaries ride in checkpoints that are written anyway (no extra events).
     mark = {
+      receipt: id('attempt'),
       turn: run.checkpoint.turn + 1,
       attempt: routeAttempt,
       route: run.route.id,
       start: Date.now(),
     };
-    const marks = (run.checkpoint.marks ??= []);
-    marks.push(mark);
-    if (marks.length > LIMITS.modelTurnMarks) marks.splice(0, marks.length - LIMITS.modelTurnMarks);
-    rt.store.save(run);
+    const events = routeEvent ? [routeEvent] : [];
     if (availability.status === 'degraded' && routeAttempt === 0)
-      rt.store.emit(run.id, 'tools.unavailable', {
-        tools: availability.tools
-          .filter((t) => !t.available)
-          .map((t) => ({ name: t.name, reasons: t.reasons })),
+      events.push({
+        type: 'tools.unavailable',
+        data: {
+          tools: availability.tools
+            .filter((t) => !t.available)
+            .map((t) => ({ name: t.name, reasons: t.reasons })),
+        },
       });
+    permit = await rt.store.modelTurns.prepare(
+      run,
+      mark,
+      offeredTools,
+      LIMITS.modelTurnMarks,
+      events,
+      signal,
+    );
+    mark = run.checkpoint.marks!.at(-1)!;
     requestInstructions =
       run.checkpoint.modelInstructions ?? instructions(bundle, context, availability.toolNames);
     const messages = [
@@ -171,7 +187,8 @@ export async function runModelTurn(
       },
       ...run.checkpoint.messages,
     ];
-    if (Buffer.byteLength(JSON.stringify(messages)) > LIMITS.contextBytes)
+    const encodedMessages = JSON.stringify(messages);
+    if (Buffer.byteLength(encodedMessages) > LIMITS.contextBytes)
       throw new Fault(
         'context_limit',
         'Context exceeds 2 MB (2,000,000 bytes). Start a new session with selected artifacts.',
@@ -192,7 +209,7 @@ export async function runModelTurn(
     const offeredForTurn =
       forceFirstCallerTurn && rawChoice.mode === 'required' && bridgeForTurn?.tools.length
         ? []
-        : run.checkpoint.offeredTools;
+        : offeredTools;
     const bound = clientTools.withClientBindings(agent, offeredForTurn, bridgeForTurn);
     let effectiveToolChoice: ToolChoicePolicy | undefined;
     if (forceFirstCallerTurn) {
@@ -234,33 +251,32 @@ export async function runModelTurn(
       session.writer.hold(!canNativeStreamStructured(providerKind, pureContract!, hasActiveTools));
     }
     const modelStarted = Date.now();
-    session.pending(true);
     rt.router.beginProbe(run.owner, run.digest, run.route.id);
     try {
       const current = mark;
-      work = await rt.hub.execute(
-        {
-          kind: 'model',
-          ...bound,
-          ...(run.metadata['oaa.tool_boundary'] === 'client' ||
-          run.metadata['oaa.tools_disabled'] === 'true'
-            ? { toolBoundary: 'client' as const }
-            : {}),
-          ...(outputCap < agent.limits.maxOutputTokens ? { maxOutputTokens: outputCap } : {}),
-          ...(controls ? { controls } : {}),
-          messages,
-          context,
-          ...(callerKey !== undefined ? { credential: { apiKey: callerKey } } : {}),
+      const request: Extract<Work, { kind: 'model' }> = {
+        kind: 'model',
+        ...bound,
+        ...(run.metadata['oaa.tool_boundary'] === 'client' ||
+        run.metadata['oaa.tools_disabled'] === 'true'
+          ? { toolBoundary: 'client' as const }
+          : {}),
+        ...(outputCap < agent.limits.maxOutputTokens ? { maxOutputTokens: outputCap } : {}),
+        ...(controls ? { controls } : {}),
+        messages,
+        context,
+        ...(callerKey !== undefined ? { credential: { apiKey: callerKey } } : {}),
+      };
+      work = await rt.hub.execute(request, bundle, signal, session.emit, {
+        requireStartReceipt: true,
+        checkRequest: bindModelRequest(request, encodedMessages),
+        onStart: (_node, fence) => fence.verifyAtHandoff(permit.verify),
+        onDispatched: (at) => {
+          permit.dispatched();
+          current.dispatched = at;
+          session.pending(true);
         },
-        bundle,
-        signal,
-        session.emit,
-        {
-          onStart: () => {
-            current.dispatched = Date.now();
-          },
-        },
-      );
+      });
       mark.end = Date.now();
       mark.status = 'completed';
       rt.router.record(run, work.executionMs);
@@ -322,14 +338,17 @@ export async function runModelTurn(
       run.metadata['oaa.failover_from'] = prevRoute.id;
       run.metadata['oaa.failover_count'] = String(routeAttempt + 1);
       session.pending(false);
-      rt.store.emit(run.id, 'route.failover', {
-        from_route: prevRoute.id,
-        from_model: prevRoute.model,
-        to_route: nextRoute.id,
-        to_model: nextRoute.model,
-        reason: errCode,
-        attempt: routeAttempt + 1,
-      });
+      routeEvent = {
+        type: 'route.failover',
+        data: {
+          from_route: prevRoute.id,
+          from_model: prevRoute.model,
+          to_route: nextRoute.id,
+          to_model: nextRoute.model,
+          reason: errCode,
+          attempt: routeAttempt + 1,
+        },
+      };
     }
   }
   const answer = work.result as ModelResult;
@@ -346,36 +365,50 @@ export async function runModelTurn(
   } else session.writer.flush();
   const failure = session.failure();
   if (failure) throw failure;
-  if (answer.usage) {
-    addUsage(run, answer.usage);
-  } else run.metadata['oaa.usage_complete'] = 'false';
-  session.pending(false);
-  run.checkpoint.turn++;
-  if (answer.finish === 'length')
-    // 只作运行错误码（run-state 把它记为 incomplete）；各入口按截断照常 200。
-    throw new RunErrorFault('max_output_tokens', 'Model output was truncated.');
+  const account = (view: Run) => {
+    if (answer.usage) addUsage(view, answer.usage);
+    else view.metadata['oaa.usage_complete'] = 'false';
+    view.checkpoint.turn++;
+  };
   if (
+    answer.finish === 'length' ||
     new Set(answer.calls.map((c) => c.id)).size !== answer.calls.length ||
     answer.calls.some((c) => !c.id || !c.name)
-  )
+  ) {
+    // The rejected answer still consumed this turn and its reported tokens.
+    account(run);
+    session.pending(false);
+    if (answer.finish === 'length')
+      throw new RunErrorFault('max_output_tokens', 'Model output was truncated.');
     throw new Fault(
       'invalid_tool_calls',
       'Model returned duplicate or invalid tool call IDs.',
       502,
     );
-  run.checkpoint.messages.push({
-    role: 'assistant',
-    content: answer.text,
-    tool_calls: answer.calls,
-    providerItems: providerState ? undefined : answer.providerItems,
-    ...(providerState ? { providerState } : {}),
+  }
+  await rt.store.modelTurns.finish(run, permit, session.writer.finish('completed'), (next) => {
+    account(next);
+    next.checkpoint.messages.push({
+      role: 'assistant',
+      content: answer.text,
+      tool_calls: answer.calls,
+      providerItems: providerState ? undefined : answer.providerItems,
+      ...(providerState ? { providerState } : {}),
+    });
+    if (providerState) next.checkpoint.modelInstructions ??= requestInstructions;
+    next.checkpoint.pending = answer.calls;
+    next.checkpoint.phase = answer.calls.length ? 'tools' : 'done';
+    const completed = next.checkpoint.marks!.at(-1)!;
+    Object.assign(completed, {
+      dispatched: mark?.dispatched,
+      end: mark?.end,
+      status: 'completed',
+      calls: answer.calls.length,
+    });
   });
-  if (providerState) run.checkpoint.modelInstructions ??= requestInstructions;
-  run.checkpoint.pending = answer.calls;
-  run.checkpoint.phase = answer.calls.length ? 'tools' : 'done';
-  if (mark) mark.calls = answer.calls.length;
-  rt.store.checkpoint(run, session.writer.finish('completed'));
+  session.pending(false);
   session.writer.close();
+  checkAbort(signal);
   slice.progressed = true;
   if (run.checkpoint.phase !== 'done') slice.boundary();
 }

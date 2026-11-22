@@ -16,6 +16,7 @@ export class PendingTerminalCommit extends UnconfirmedRunCommit {
   constructor(
     id: string,
     readonly settlement: Promise<Outcome>,
+    readonly boundary: 'terminal' | 'model' | 'detached' = 'terminal',
   ) {
     super(id);
   }
@@ -44,10 +45,10 @@ export class TerminalPublications {
     return this.pending.get(id)?.issue ?? this.detached.get(id);
   }
   /** A live execution no longer owns this database generation. Inspection is still available. */
-  detachedRun(id: string) {
+  detachedRun(id: string, boundary: 'model' | 'detached' = 'detached') {
     const held = this.issue(id);
     if (held) return held;
-    const fault = new PendingTerminalCommit(id, Promise.resolve('stopped'));
+    const fault = new PendingTerminalCommit(id, Promise.resolve('stopped'), boundary);
     this.detached.set(id, fault);
     queueMicrotask(() => {
       if (this.issue(id) === fault) this.notify(fault);
@@ -57,6 +58,27 @@ export class TerminalPublications {
   requireConfirmed(id: string) {
     const issue = this.issue(id);
     if (issue) throw issue;
+  }
+  hold(
+    id: string,
+    boundary: 'terminal' | 'model',
+    inspect: Receipt['inspect'],
+    publish: () => void,
+  ): PendingTerminalCommit {
+    this.requireConfirmed(id);
+    const { promise, resolve } = Promise.withResolvers<Outcome>(),
+      issue = new PendingTerminalCommit(id, promise, boundary);
+    if (this.stopped) {
+      this.detached.set(id, issue);
+      resolve('stopped');
+    } else {
+      this.pending.set(id, { issue, inspect, publish, resolve });
+      this.schedule();
+    }
+    queueMicrotask(() => {
+      if (this.issue(id) === issue) this.notify(issue);
+    });
+    return issue;
   }
   commit(
     run: Run,
@@ -121,29 +143,15 @@ export class TerminalPublications {
       const seen = inspect();
       if (seen === 'committed') return;
       if (seen === 'absent') throw error;
-      const { promise, resolve } = Promise.withResolvers<Outcome>(),
-        issue = new PendingTerminalCommit(id, promise);
       // Do not later publish a reference that a producer or an in-process observer can still mutate.
       const saved = data.saved,
         output = JSON.stringify(run.output),
         actions = JSON.stringify(data.changed);
-      this.pending.set(id, {
-        issue,
-        inspect,
-        publish: () => {
-          const view = JSON.parse(saved) as Run;
-          view.output = JSON.parse(output);
-          publish(view, decodeCheckpointEvents(id, eventRows), JSON.parse(actions));
-        },
-        resolve,
+      throw this.hold(id, 'terminal', inspect, () => {
+        const view = JSON.parse(saved) as Run;
+        view.output = JSON.parse(output);
+        publish(view, decodeCheckpointEvents(id, eventRows), JSON.parse(actions));
       });
-      // Leave the failed COMMIT stack before calling even a reentrant listener.
-      queueMicrotask(() => {
-        if (this.issue(id) === issue) this.notify(issue);
-      });
-      if (this.stopped) resolve('stopped');
-      else this.schedule();
-      throw issue;
     }
     if (db.isTransaction)
       throw new Fault('persistence_failed', 'The terminal transaction is still open.', 500);
@@ -187,7 +195,11 @@ export class TerminalPublications {
     this.stopped = true;
     clearTimeout(this.timer);
     this.timer = undefined;
-    for (const r of this.pending.values()) r.resolve('stopped');
+    for (const [id, r] of this.pending) {
+      this.detached.set(id, r.issue);
+      r.resolve('stopped');
+    }
+    this.pending.clear();
   }
   close() {
     this.stop();

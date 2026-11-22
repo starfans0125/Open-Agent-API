@@ -2,6 +2,7 @@ import type { StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
 
 type Evidence =
+  | 'model'
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
 const common = ` FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
@@ -27,6 +28,7 @@ const terminalProof =
       SELECT 1 FROM steps s WHERE s.id=json_extract(j.value,'$[0]') AND s.run_id=r.id AND s.payload=json_extract(j.value,'$[1]')))
     AND NOT EXISTS(SELECT 1 FROM json_each($approvals) j WHERE NOT EXISTS(
       SELECT 1 FROM approvals a WHERE a.id=json_extract(j.value,'$[0]') AND a.run_id=r.id AND a.owner=r.owner AND a.payload=json_extract(j.value,'$[1]')))`;
+const modelProof = 'SELECT 1 AS model_confirmed' + common;
 
 /** Freeze the intended values; later verification is one read snapshot, never a write. */
 export const encodeCheckpointEvents = (events: RunEvent[]) =>
@@ -49,7 +51,7 @@ export function checkpointProof(
   events: string,
   evidence: Evidence,
 ) {
-  const sql = 'step' in evidence ? stepProof : terminalProof;
+  const sql = evidence === 'model' ? modelProof : 'step' in evidence ? stepProof : terminalProof;
   const facts: Record<string, string | number> = {
     run: run.id,
     owner: run.owner,
@@ -62,6 +64,17 @@ export function checkpointProof(
     known: run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
     events,
   };
+  if (evidence === 'model')
+    return (first?: number) =>
+      first === undefined
+        ? !!store.prepare(sql).get(facts)
+        : !!store
+            .prepare(
+              sql +
+                ` AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='events' AND typeof(seq)='integer' AND seq>=0 AND seq<$first)
+      AND NOT EXISTS(SELECT 1 FROM events WHERE id>=$first)`,
+            )
+            .get({ ...facts, first });
   if ('step' in evidence) {
     facts.step = evidence.step.id;
     facts.stepPayload = JSON.stringify(evidence.step);
