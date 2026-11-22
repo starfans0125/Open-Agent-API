@@ -1,13 +1,6 @@
 /** 工具阶段：执行模型要求的工具调用（含图、工作流、委托与内置记忆工具），结果写回对话。 */
 import { runSandboxed } from '../core/contracts.js';
-import type {
-  AgentBundle,
-  ExecutionStep,
-  Run,
-  ToolBinding,
-  ToolCall,
-  ToolResult,
-} from '../core/contracts.js';
+import type { AgentBundle, Run, ToolBinding, ToolCall, ToolResult } from '../core/contracts.js';
 import {
   executeGraph,
   graphToolEffects,
@@ -16,7 +9,7 @@ import {
   projectGraphOutput,
 } from '../lang/graph.js';
 import { Fault, canonical, checkAbort, faultOf, sha, StepCheckpointFailure } from '../core/util.js';
-import type { EventInput } from '../store/output.js';
+import { prepareToolWindow } from './tool-preparation.js';
 import {
   ApprovalSuspension,
   SchedulingSuspension,
@@ -26,6 +19,7 @@ import { stepIdFor } from './run-state.js';
 import { runMemoryTool } from './memory-tools.js';
 import { persistWorkerArtifact } from '../store/large-artifacts.js';
 import { UnconfirmedStepCommit } from '../store/step-commit.js';
+import { DispatchStateConflict, UnprovedDispatch } from '../store/step-preparation.js';
 import { ReceivedResultFault } from '../fabric/artifact-transfer.js';
 import { callDelegate } from './delegate.js';
 import type { KernelRuntime } from './runtime.js';
@@ -57,37 +51,9 @@ export async function runToolPhase(
   const outcomes: PromiseSettledResult<{ call: ToolCall; value: unknown }>[] = [];
   let cursor = 0;
   let queuedUpTo = 0;
+  let windowReady: void | Promise<void>;
   let halted = false;
   let yielding = false;
-  // 与原先的分块对齐，把一个窗口里可直接执行的调用的「已排队」记录合并成一次提交。
-  const queueWindow = (from: number) => {
-    const batch = calls.slice(from, from + limit);
-    if (batch.length < 2) return;
-    const batchItems: { step: ExecutionStep; event?: EventInput }[] = [];
-    for (const call of batch) {
-      const binding = bundle.agent.tools.find((t) => t.name === call.name);
-      if (!binding || binding.capability.requiresApproval || call.name === 'execute_graph')
-        continue;
-      const stepId = stepIdFor(run.id, run.checkpoint.turn, call.id);
-      if (rt.store.getStep(stepId)) continue;
-      batchItems.push({
-        step: {
-          id: stepId,
-          runId: run.id,
-          callId: call.id,
-          name: call.name,
-          effect: binding.capability.effect,
-          status: 'pending',
-          arguments: call.arguments,
-        },
-        event: {
-          type: 'tool.queued',
-          data: { step_id: stepId, tool: call.name, effect: binding.capability.effect },
-        },
-      });
-    }
-    if (batchItems.length > 1) rt.store.batchSteps(batchItems);
-  };
   const drive = async () => {
     for (;;) {
       if (halted || signal.aborted) return;
@@ -103,7 +69,12 @@ export async function runToolPhase(
       try {
         if (index >= queuedUpTo) {
           queuedUpTo = index + limit;
-          queueWindow(index);
+          windowReady = prepareToolWindow(rt, run, bundle, calls, index, limit, signal);
+        }
+        if (windowReady) {
+          await windowReady;
+          checkAbort(signal);
+          if (halted) return;
         }
         outcomes[index] = {
           status: 'fulfilled',
@@ -267,6 +238,16 @@ export async function callTool(
     throw new Fault('invalid_tool_arguments', rt.ajv.errorsText());
   const stepId = stepIdFor(run.id, run.checkpoint.turn, call.id);
   let step = rt.store.getStep(stepId);
+  if (
+    step &&
+    (step.runId !== run.id ||
+      step.id !== stepId ||
+      step.callId !== call.id ||
+      step.name !== call.name ||
+      step.effect !== binding.capability.effect ||
+      canonical(step.arguments) !== canonical(call.arguments))
+  )
+    throw new DispatchStateConflict();
   if (step?.status === 'completed') return step.result?.value;
   if (step?.status === 'uncertain')
     throw new Fault(
@@ -285,8 +266,18 @@ export async function callTool(
     status: 'pending',
     arguments: call.arguments,
   };
+  step.arguments = call.arguments;
+  if (!existingPending) {
+    step.status = 'pending';
+    delete step.result;
+    delete step.error;
+    delete step.nodeId;
+    delete step.startedAt;
+  }
   if (binding.capability.requiresApproval) {
-    rt.store.step(step);
+    const preparing = rt.store.prepareSteps(run, [{ step }], signal);
+    if (preparing) await preparing;
+    checkAbort(signal);
     const decision =
       bundle.agent.access?.approval === 'auto'
         ? autoApprove(
@@ -336,15 +327,30 @@ export async function callTool(
     step.status = 'completed';
     step.result = cached;
     delete step.error;
-    rt.store.step(step, { type: 'tool.cached', data: { step_id: stepId } });
+    const preparing = rt.store.prepareSteps(
+      run,
+      [{ step, event: { type: 'tool.cached', data: { step_id: stepId } } }],
+      signal,
+    );
+    if (preparing) await preparing;
     slice.progressed = true;
     return step.result.value;
   }
   if (!existingPending) {
-    rt.store.step(step, {
-      type: 'tool.queued',
-      data: { step_id: stepId, tool: call.name, effect: step.effect },
-    });
+    const preparing = rt.store.prepareSteps(
+      run,
+      [
+        {
+          step,
+          event: {
+            type: 'tool.queued',
+            data: { step_id: stepId, tool: call.name, effect: step.effect },
+          },
+        },
+      ],
+      signal,
+    );
+    if (preparing) await preparing;
   }
   if (
     binding.handler.kind === 'builtin' &&
@@ -356,10 +362,47 @@ export async function callTool(
     step.status = 'running';
     step.nodeId = 'kernel';
     delete step.error;
-    rt.store.step(step, {
-      type: 'tool.started',
-      data: { step_id: stepId, node_id: 'kernel', attempt: 0 },
-    });
+    let handoff: () => void = () => checkAbort(signal);
+    try {
+      const preparing = rt.store.prepareSteps(
+        run,
+        [
+          {
+            step,
+            event: {
+              type: 'tool.started',
+              data: { step_id: stepId, node_id: 'kernel', attempt: 0 },
+            },
+          },
+        ],
+        signal,
+        {
+          check: () => checkAbort(signal),
+          nodeId: 'kernel',
+          verifyAtHandoff: (proof) => {
+            handoff = proof;
+          },
+        },
+      );
+      if (preparing) await preparing;
+      handoff();
+    } catch (error) {
+      if (error instanceof DispatchStateConflict || error instanceof UnconfirmedStepCommit)
+        throw error;
+      const fault = faultOf(error);
+      step.status = 'failed';
+      step.error = fault.code;
+      await rt.store.failToolStep(
+        run,
+        step,
+        {
+          type: 'tool.failed',
+          data: { step_id: step.id, code: fault.code, uncertain: false, dispatched: false },
+        },
+        error instanceof UnprovedDispatch ? error : undefined,
+      );
+      throw fault;
+    }
     const value = await runMemoryTool(rt.store, run, binding.handler.name, call.arguments);
     step.status = 'completed';
     step.result = { value };
@@ -414,16 +457,27 @@ export async function callTool(
           rt.store.emit(run.id, 'tool.progress', e.data);
         },
         {
-          onStart: (node) => {
+          requireStartReceipt: true,
+          onStart: (node, fence) => {
             if (binding.capability.effect !== 'read') finishWrite = rt.cache.beginWrite();
             else cacheGeneration = rt.cache.beginRead();
             step!.status = 'running';
             step!.nodeId = node;
             delete step!.error;
-            rt.store.step(step!, {
-              type: 'tool.started',
-              data: { step_id: stepId, node_id: node, attempt },
-            });
+            return rt.store.prepareSteps(
+              run,
+              [
+                {
+                  step: step!,
+                  event: {
+                    type: 'tool.started',
+                    data: { step_id: stepId, node_id: node, attempt },
+                  },
+                },
+              ],
+              signal,
+              fence,
+            );
           },
         },
       );
@@ -475,7 +529,12 @@ export async function callTool(
       return value;
     } catch (error) {
       const fault = faultOf(error);
-      if (committed || error instanceof UnconfirmedStepCommit) throw fault;
+      if (
+        committed ||
+        error instanceof UnconfirmedStepCommit ||
+        error instanceof DispatchStateConflict
+      )
+        throw fault;
       if (received) {
         if (['write', 'unknown'].includes(binding.capability.effect)) fault.uncertain = true;
         delete step.result;
@@ -488,16 +547,29 @@ export async function callTool(
         !signal.aborted &&
         ['node_disconnected', 'work_timeout'].includes(fault.code)
       ) {
+        const retryFrom = step.status === 'running' ? JSON.stringify(step) : undefined;
         step.status = 'pending';
-        rt.store.step(step);
+        delete step.nodeId;
+        const preparing = rt.store.prepareSteps(run, [{ step }], signal, undefined, retryFrom);
+        if (preparing) await preparing;
         continue;
       }
       step.status = fault.uncertain ? 'uncertain' : 'failed';
       step.error = fault.code;
-      await rt.store.failToolStep(run, step, {
-        type: 'tool.failed',
-        data: { step_id: stepId, code: fault.code, uncertain: fault.uncertain },
-      });
+      await rt.store.failToolStep(
+        run,
+        step,
+        {
+          type: 'tool.failed',
+          data: {
+            step_id: stepId,
+            code: fault.code,
+            uncertain: fault.uncertain,
+            ...(error instanceof UnprovedDispatch ? { dispatched: false } : {}),
+          },
+        },
+        error instanceof UnprovedDispatch ? error : undefined,
+      );
       throw fault;
     } finally {
       finishWrite?.();

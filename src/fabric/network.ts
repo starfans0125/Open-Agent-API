@@ -49,6 +49,7 @@ import {
   type NodeMessage,
 } from './node-messages.js';
 import type { ArtifactWriteStore } from '../store/large-artifacts.js';
+import type { DispatchFence } from '../store/step-preparation.js';
 import { IncomingArtifacts, ReceivedResultFault } from './artifact-transfer.js';
 
 const advertisementSchema = z
@@ -485,7 +486,8 @@ type Job = {
   preferred?: string;
   resolve: (v: { result: WorkResult; nodeId: string; executionMs: number }) => void;
   reject: (e: unknown) => void;
-  onStart?: (nodeId: string) => void;
+  onStart?: (nodeId: string, fence: DispatchFence) => void | Promise<void>;
+  requireStartReceipt?: boolean;
   abort: () => void;
 };
 export class NodeHub {
@@ -939,7 +941,7 @@ export class NodeHub {
     bundle: AgentBundle,
     signal: AbortSignal,
     emit: Emit,
-    options: { preferred?: string; onStart?: (nodeId: string) => void } = {},
+    options: Pick<Job, 'preferred' | 'onStart' | 'requireStartReceipt'> = {},
   ): Promise<{ result: WorkResult; nodeId: string; executionMs: number }> {
     checkAbort(signal);
     if (this.closing) throw new Fault('shutting_down', 'Gateway is shutting down.', 503);
@@ -1086,29 +1088,78 @@ export class NodeHub {
   private async dispatch(job: Job, node: NodeState): Promise<void> {
     const start = Date.now();
     let started = false;
+    let installing = false;
+    let handoffOpen = true;
     const health = this.targetHealth(node, workTarget(job.work));
     let executionStart = Date.now();
     let executionDeadline: AbortSignal | undefined;
-    try {
-      if (this.policy(node.credential.nodeId) !== 'active')
+    const check = () => {
+      if (!handoffOpen)
         throw new Fault(
-          this.policy(node.credential.nodeId) === 'draining'
-            ? 'node_draining'
-            : 'node_disconnected',
-          'Node stopped accepting work before preparation.',
-          503,
+          'invalid_step_checkpoint',
+          'This dispatch is no longer awaiting preparation.',
+          409,
         );
-      await node.executor.install(job.bundle, job.signal);
       checkAbort(job.signal);
-      if (this.policy(node.credential.nodeId) !== 'active')
+      if (this.closing) throw new Fault('shutting_down', 'Gateway is shutting down.', 503);
+      const id = node.credential.nodeId,
+        state = this.policy(id);
+      if (state !== 'active')
         throw new Fault(
-          this.policy(node.credential.nodeId) === 'draining'
-            ? 'node_draining'
-            : 'node_disconnected',
+          state === 'draining' ? 'node_draining' : 'node_disconnected',
           'Node stopped accepting work before execution.',
           503,
         );
-      job.onStart?.(node.credential.nodeId);
+      if (
+        this.nodes.get(id) !== node ||
+        (node.executor instanceof RemoteExecutor &&
+          (node.executor.socket.readyState !== WebSocket.OPEN ||
+            Date.now() - node.executor.lastSeen > this.leaseMs))
+      )
+        throw new Fault(
+          'node_disconnected',
+          'The selected worker is no longer connected under its lease.',
+          503,
+        );
+    };
+    try {
+      check();
+      installing = true;
+      await node.executor.install(job.bundle, job.signal);
+      installing = false;
+      check();
+      const proofs: (() => undefined)[] = [];
+      const registered = job.onStart?.(node.credential.nodeId, {
+        nodeId: node.credential.nodeId,
+        check,
+        verifyAtHandoff: (proof) => {
+          if (handoffOpen) proofs.push(proof);
+        },
+      });
+      if (registered) await registered;
+      // A wait or a reentrant start observer may have cancelled, replaced or drained this node.
+      check();
+      if (!this.eligible(job, node))
+        throw new Fault(
+          'capability_unavailable',
+          'The selected worker no longer satisfies this dispatch.',
+          503,
+        );
+      if (job.requireStartReceipt && !proofs.length)
+        throw new Fault('invalid_step_checkpoint', 'No confirmed start receipt was supplied.', 409);
+      for (const proof of [...proofs]) {
+        const result: unknown = proof();
+        if (result !== undefined) {
+          void Promise.resolve(result).catch(() => {});
+          throw new Fault(
+            'invalid_step_checkpoint',
+            'The final dispatch check must be synchronous.',
+            409,
+          );
+        }
+      }
+      check();
+      handoffOpen = false;
       started = true;
       executionStart = Date.now();
       // A clearable timer: AbortSignal.timeout would keep every finished job alive until its
@@ -1137,17 +1188,18 @@ export class NodeHub {
         : Date.now() - start;
       job.resolve({ result, nodeId: node.credential.nodeId, executionMs });
     } catch (error) {
+      handoffOpen = false;
       let fault = faultOf(error);
       if (executionDeadline?.aborted && !job.signal.aborted) {
         const timeout = new Fault('work_timeout', 'Execution exceeded its deadline.', 504);
         fault = fault instanceof ReceivedResultFault ? new ReceivedResultFault(timeout) : timeout;
       }
       if (fault.code === 'cancelled' && job.signal.aborted) health.cancelled++;
-      else {
+      else if (started || installing) {
         node.failures++;
         health.failures++;
       }
-      if (fault.code === 'upstream_rate_limited') {
+      if ((started || installing) && fault.code === 'upstream_rate_limited') {
         health.cooldownUntil = Date.now() + 5000;
       }
       if (

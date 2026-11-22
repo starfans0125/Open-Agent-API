@@ -9,7 +9,14 @@ import type {
   ToolBinding,
   WorkflowDefinition,
 } from '../core/contracts.js';
-import { Fault, checkAbort, faultOf, sleep, StepCheckpointFailure } from '../core/util.js';
+import {
+  ElapsedRunDeadline,
+  Fault,
+  checkAbort,
+  faultOf,
+  sleep,
+  StepCheckpointFailure,
+} from '../core/util.js';
 import {
   ApprovalSuspension,
   SchedulingSuspension,
@@ -1053,6 +1060,15 @@ export function resolveReferences(value: unknown, results: Map<string, unknown>)
   return Object.fromEntries(Object.entries(o).map(([k, v]) => [k, resolveReferences(v, results)]));
 }
 
+// A whole-run interruption or an unconfirmed effect must not become a per-step retry or fallback.
+const stopInvocation = (err: unknown, signal: AbortSignal) =>
+  signal.aborted ||
+  err instanceof ApprovalSuspension ||
+  err instanceof SchedulingSuspension ||
+  err instanceof ElapsedRunDeadline ||
+  err instanceof StepCheckpointFailure ||
+  faultOf(err).uncertain === true;
+
 async function runSingleInvocation(
   step: GraphStep,
   scope: Map<string, unknown>,
@@ -1060,14 +1076,6 @@ async function runSingleInvocation(
   execute: GraphLeafExecutor,
 ): Promise<unknown> {
   const resolvedArgs = resolveReferences(step.arguments, scope) as Record<string, unknown>;
-  // 这几类情况既不能重试也不能用回退值掩盖：等待审批、让出运行槽、整个运行被中止、
-  // 副作用结果未知。
-  const final = (err: unknown) =>
-    err instanceof ApprovalSuspension ||
-    err instanceof SchedulingSuspension ||
-    signal.aborted ||
-    err instanceof StepCheckpointFailure ||
-    faultOf(err).uncertain === true;
   const attempts = 1 + (step.retry?.attempts ?? 0);
   let failure: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -1075,7 +1083,7 @@ async function runSingleInvocation(
       if (step.tool === '$transform') return resolvedArgs;
       return await invokeWithTimeout(step, resolvedArgs, signal, execute);
     } catch (err) {
-      if (final(err)) throw err;
+      if (stopInvocation(err, signal)) throw err;
       failure = err;
       if (attempt + 1 < attempts && step.retry?.backoff_ms)
         await sleep(step.retry.backoff_ms, signal);
@@ -1126,14 +1134,7 @@ async function invokeWithTimeout(
     return await execute(step, args, attempt.signal);
   } catch (err) {
     // 超时把这次尝试中止了：报成明确的超时，而不是笼统的「已取消」。
-    if (
-      expired &&
-      !signal.aborted &&
-      !(err instanceof ApprovalSuspension) &&
-      !(err instanceof SchedulingSuspension) &&
-      !faultOf(err).uncertain &&
-      !(err instanceof StepCheckpointFailure)
-    )
+    if (expired && !stopInvocation(err, signal))
       throw new Fault(
         'step_timeout',
         `Step '${step.id}' exceeded its ${step.timeout_ms} ms timeout.`,

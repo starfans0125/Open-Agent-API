@@ -31,6 +31,15 @@ import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
+import {
+  batchStepRows,
+  checkFailedStep,
+  validateFailureTarget,
+  prepareDispatchSteps,
+  type StepChange,
+  type DispatchFence,
+  type UnprovedDispatch,
+} from './step-preparation.js';
 import { CommitNotifications } from './commit-notifications.js';
 import { terminalNotice, TerminalPublications } from './terminal-publication.js';
 import {
@@ -1015,12 +1024,13 @@ export class Store {
       quarantineFailure,
     );
   }
-  failToolStep(run: Run, step: ExecutionStep, event: EventInput) {
+  failToolStep(run: Run, step: ExecutionStep, event: EventInput, preparation?: UnprovedDispatch) {
+    validateFailureTarget(run, step, event);
     return this.stepWrite(
       run,
       step,
       () => {
-        if (this.getStep(step.id)?.status === 'completed') throw new UnconfirmedStepCommit();
+        checkFailedStep(run, step, this.getStep(step.id), preparation);
         this.mutation(run.id, () => writeStepRow(this, step), event, [], true);
       },
       true,
@@ -1310,33 +1320,25 @@ export class Store {
   step(step: ExecutionStep, event?: EventInput): void {
     this.mutation(step.runId, () => writeStepRow(this, step), event);
   }
-  batchSteps(items: { step: ExecutionStep; event?: EventInput }[]): void {
-    if (!items.length) return;
-    const runId = items[0]!.step.runId;
-    this.terminalPublications.requireConfirmed(runId);
-    const events: RunEvent[] = [];
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const stmt = this.prepare(
-        'INSERT INTO steps VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE steps.run_id=excluded.run_id',
-      );
-      for (const item of items) {
-        const changed = stmt.run(item.step.id, item.step.runId, JSON.stringify(item.step));
-        if (!changed.changes)
-          throw new Fault('step_scope_mismatch', 'Step identity belongs to another run.', 403);
-        if (item.event) {
-          events.push(this.insertEvent(item.step.runId, item.event));
-        }
-      }
-      this.db.exec('COMMIT');
-    } catch (e) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw e;
-    }
-    if (events.length) {
+  private readonly stepEvents = {
+    invalidate: (runId: string) => this.eventRing.delete(runId),
+    insert: (runId: string, event: EventInput) => this.insertEvent(runId, event),
+    publish: (runId: string, events: RunEvent[]) => {
       this.appendHotEvents(runId, events);
-      this.notices.publish(events.map((e) => ({ name: runId, value: e })));
-    }
+      this.notices.publish(events.map((value) => ({ name: runId, value })));
+    },
+  };
+  batchSteps(items: StepChange[]): void {
+    batchStepRows(this, items, this.stepEvents);
+  }
+  prepareSteps(
+    run: Run,
+    items: StepChange[],
+    signal: AbortSignal,
+    fence?: DispatchFence,
+    retryFrom?: string,
+  ) {
+    return prepareDispatchSteps(this, run, items, signal, this.stepEvents, fence, retryFrom);
   }
   steps(runId: string): ExecutionStep[] {
     return (

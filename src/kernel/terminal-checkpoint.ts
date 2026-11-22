@@ -2,6 +2,7 @@ import { terminal, type Run } from '../core/contracts.js';
 import { sleep } from '../core/util.js';
 import { isWriteContended, isWriteUnavailable } from '../store/checkpoint.js';
 import { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { hasUnconfirmedSteps } from '../store/step-commit.js';
 import type { KernelRuntime } from './runtime.js';
 
 /** Retry local persistence, never the model, tool or scheduler that produced the outcome. */
@@ -18,7 +19,7 @@ export async function commitTerminal(
   for (;;) {
     try {
       rt.store.terminalPublications.requireConfirmed(run.id);
-      if (retry) {
+      if (retry && !hasUnconfirmedSteps(run)) {
         // A storage error may have been reported after the commit became durable.
         const saved = rt.store.run(run.id);
         if (terminal(saved.status)) {

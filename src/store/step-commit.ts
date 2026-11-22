@@ -15,7 +15,12 @@ import { tryBeginWrite } from './write-lock.js';
 import { finishOutput, type EventInput } from './output.js';
 
 type Storage = { db: DatabaseSync; prepare(sql: string): StatementSync };
-type StepIssue = { step: ExecutionStep; confirm?: () => boolean };
+type StepIssue = {
+  step: ExecutionStep;
+  confirm?: () => boolean;
+  originalDispatchScope?: () => boolean;
+  notExecuted?: (row: ExecutionStep) => boolean;
+};
 const unsettled = new WeakMap<Run, Map<string, StepIssue>>();
 export const hasUnconfirmedSteps = (run: Run) => unsettled.has(run);
 
@@ -41,13 +46,29 @@ function quarantineStep(
 export function clearStepIssues(run: Run) {
   unsettled.delete(run);
 }
+/** No new dispatch occurred. Preserve the current row instead of fabricating a failed effect. */
+export function retainRefusedStep(
+  run: Run,
+  step: ExecutionStep,
+  originalDispatchScope: () => boolean,
+  notExecuted?: (row: ExecutionStep) => boolean,
+) {
+  let pending = unsettled.get(run);
+  if (!pending) unsettled.set(run, (pending = new Map()));
+  if (!pending.has(step.id))
+    pending.set(step.id, {
+      step: { ...step, result: undefined },
+      originalDispatchScope,
+      notExecuted,
+    });
+}
 
-export function writeStepRow(store: Storage, step: ExecutionStep) {
+export function writeStepRow(store: Storage, step: ExecutionStep, payload = JSON.stringify(step)) {
   const changed = store
     .prepare(
       'INSERT INTO steps VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE steps.run_id=excluded.run_id',
     )
-    .run(step.id, step.runId, JSON.stringify(step));
+    .run(step.id, step.runId, payload);
   if (!changed.changes)
     throw new Fault('step_scope_mismatch', 'Step identity belongs to another run.', 403);
 }
@@ -154,6 +175,7 @@ export function interruptUnconfirmedSteps(
   store: Storage & {
     run(id: string, owner: string): Run;
     getStep(id: string): ExecutionStep | undefined;
+    terminalPublications: { detachedRun(id: string): Fault };
   },
   run: Run,
   write: (steps: ExecutionStep[], events: EventInput[]) => void,
@@ -163,6 +185,21 @@ export function interruptUnconfirmedSteps(
     error = run.error;
   tryBeginWrite(store.db, Number(store.prepare('PRAGMA busy_timeout').get()!.timeout));
   try {
+    for (const issue of issues.values()) {
+      if (!issue.originalDispatchScope) continue;
+      let owned = false;
+      try {
+        owned = issue.originalDispatchScope();
+      } catch (e) {
+        if (isWriteUnavailable(e)) throw e;
+      }
+      if (!owned) {
+        // The old task must not interrupt, settle, or expose a different durable run generation.
+        store.db.exec('ROLLBACK');
+        clearStepIssues(run);
+        throw store.terminalPublications.detachedRun(run.id);
+      }
+    }
     const saved = store.run(run.id, run.owner);
     if (terminal(saved.status)) {
       store.db.exec('ROLLBACK');
@@ -171,8 +208,9 @@ export function interruptUnconfirmedSteps(
       return;
     }
     const failed: ExecutionStep[] = [];
-    let foreign = false;
-    for (const { step, confirm } of issues.values()) {
+    let foreign = false,
+      existingUncertain = false;
+    for (const { step, confirm, originalDispatchScope, notExecuted } of issues.values()) {
       try {
         if (confirm?.()) continue;
       } catch {
@@ -183,6 +221,18 @@ export function interruptUnconfirmedSteps(
         row?.run_id === run.id ? (JSON.parse(String(row.payload)) as ExecutionStep) : undefined;
       if (row && (row.run_id !== run.id || durable?.runId !== run.id || durable?.id !== step.id)) {
         foreign = true;
+        continue;
+      }
+      if (originalDispatchScope && durable?.status !== 'running') {
+        existingUncertain ||= durable?.status === 'uncertain';
+        continue;
+      }
+      if (durable && notExecuted?.(durable)) {
+        failed.push({
+          ...durable,
+          status: 'failed',
+          error: 'not_executed: invalid_step_checkpoint',
+        });
         continue;
       }
       failed.push({ ...(durable ?? step), status: 'uncertain', error: 'step_checkpoint_failed' });
@@ -196,7 +246,18 @@ export function interruptUnconfirmedSteps(
         message:
           'The stored step identity conflicts with this run. Repair the catalog before retrying.',
       };
-    } else if (!failed.length && error?.code === 'effect_outcome_unknown') {
+    } else if (
+      !existingUncertain &&
+      error?.code === 'effect_outcome_unknown' &&
+      [...issues.values()].every((i) => i.originalDispatchScope) &&
+      !failed.some((s) => s.status === 'uncertain')
+    ) {
+      run.error = {
+        code: 'invalid_step_checkpoint',
+        message:
+          'Dispatch was refused. The current stored evidence was retained; this attempt did not execute the worker.',
+      };
+    } else if (!failed.length && !existingUncertain && error?.code === 'effect_outcome_unknown') {
       run.error = {
         code: 'step_checkpoint_failed',
         message: 'The saved step was verified after execution stopped.',

@@ -63,6 +63,12 @@ const artifactBusy = () =>
     500,
     true,
   );
+const preparationBusy = () =>
+  new Fault(
+    'persistence_failed',
+    'The step could not acquire the writer before dispatch. No work was sent.',
+    500,
+  );
 
 /** All file admissions here share one probe and owner rotation. Staged outputs have
  * a separate waiter budget: they do not consume the buffered upload slots. */
@@ -165,7 +171,7 @@ export class FileWriter {
     // Release expired/revoked callers even when a different owner is at the head.
     for (const group of this.owners.values())
       for (const w of group) {
-        if (w.checkpoint) continue;
+        if (w.checkpoint && !w.guard) continue;
         try {
           w.guard?.();
           if (performance.now() >= w.until) throw w.unavailable();
@@ -251,7 +257,7 @@ export class FileWriter {
       throw new Fault('persistence_failed', 'An upload cannot use another transaction.', 500);
     guard?.();
     const timeout = this.policy(),
-      until = budget ? performance.now() + Math.min(5000, timeout) : Infinity;
+      until = budget || guard ? performance.now() + Math.min(5000, timeout) : Infinity;
     if (!this.owners.size) {
       if (this.acquire(timeout)) return finish();
       this.backoff = 10;
@@ -293,11 +299,23 @@ export class FileWriter {
   /** The result already owns its run/tool slot. Do not discard it for an upload budget
    * or retry the effect. Wait only for BEGIN; shutdown rejects any remaining admissions. */
   checkpoint(owner: string, finish: () => undefined): void | Promise<void> {
+    return this.kernelWrite(owner, undefined, finish);
+  }
+
+  /** Before dispatch there is no effect to preserve. Cancellation or expiry abandons only acquisition. */
+  prepare(owner: string, guard: UploadGuard, finish: () => undefined): void | Promise<void> {
+    return this.kernelWrite(owner, guard, finish);
+  }
+  private kernelWrite(
+    owner: string,
+    guard: UploadGuard | undefined,
+    finish: () => undefined,
+  ): void | Promise<void> {
     if (this.checkpointsStopped) throw stopping();
     return this.locked(
       owner,
       0,
-      undefined,
+      guard,
       () => {
         try {
           finish();
@@ -307,7 +325,7 @@ export class FileWriter {
         }
       },
       undefined,
-      artifactBusy,
+      preparationBusy,
     );
   }
 }

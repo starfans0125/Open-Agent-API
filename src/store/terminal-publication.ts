@@ -32,6 +32,7 @@ type Storage = { db: DatabaseSync; prepare(sql: string): StatementSync };
  * event IDs and wakeups until the catalog confirms them; a status column alone cannot. */
 export class TerminalPublications {
   private pending = new Map<string, Receipt>();
+  private detached = new Map<string, PendingTerminalCommit>();
   private timer?: NodeJS.Timeout;
   private delay = 20;
   private stopped = false;
@@ -40,7 +41,18 @@ export class TerminalPublications {
     private notify: (error: UnconfirmedRunCommit) => void,
   ) {}
   issue(id: string) {
-    return this.pending.get(id)?.issue;
+    return this.pending.get(id)?.issue ?? this.detached.get(id);
+  }
+  /** A live execution no longer owns this database generation. Inspection is still available. */
+  detachedRun(id: string) {
+    const held = this.issue(id);
+    if (held) return held;
+    const fault = new PendingTerminalCommit(id, Promise.resolve('stopped'));
+    this.detached.set(id, fault);
+    queueMicrotask(() => {
+      if (this.issue(id) === fault) this.notify(fault);
+    });
+    return fault;
   }
   requireConfirmed(id: string) {
     const issue = this.issue(id);
@@ -180,5 +192,6 @@ export class TerminalPublications {
   close() {
     this.stop();
     this.pending.clear();
+    this.detached.clear();
   }
 }

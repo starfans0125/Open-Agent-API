@@ -11,11 +11,12 @@ import { executionFor } from '../core/contracts.js';
 import type { Store } from '../store/store.js';
 import { permits } from '../fabric/network.js';
 import { responseObject } from './response-object.js';
-import { Fault, checkAbort, faultOf, id } from '../core/util.js';
+import { ElapsedRunDeadline, Fault, checkAbort, faultOf, id } from '../core/util.js';
 import { isWriteUnavailable, isCheckpointUnavailable } from '../store/checkpoint.js';
 import { commitTerminal } from './terminal-checkpoint.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
 import { hasUnconfirmedSteps, UnconfirmedStepCommit } from '../store/step-commit.js';
+import { DispatchStateConflict, UnprovedDispatch } from '../store/step-preparation.js';
 import { ApprovalSuspension, SchedulingSuspension } from '../core/suspension.js';
 import { ExecutionPool } from './execution-pool.js';
 import { classifyFailure, terminalEventType } from './run-state.js';
@@ -347,6 +348,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       }
     }
     rt.admission.clearParked(runId);
+    if (error instanceof ElapsedRunDeadline) timedOut = true;
     const stepIssue = hasUnconfirmedSteps(run);
     const fault =
       (stepIssue ? new UnconfirmedStepCommit() : eventError) ??
@@ -404,7 +406,10 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
         run.error = classification.error;
         const failedStep: ExecutionStep | undefined =
           unconfirmed ??
-          (step?.status === 'running'
+          (step?.status === 'running' &&
+          step.runId === run.id &&
+          !(error instanceof DispatchStateConflict) &&
+          (!(error instanceof UnprovedDispatch) || error.accepts(step.id, step))
             ? {
                 ...step,
                 status: uncertain ? 'uncertain' : 'failed',

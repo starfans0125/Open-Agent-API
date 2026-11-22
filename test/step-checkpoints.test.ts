@@ -308,6 +308,106 @@ test('a trigger silently altering a completion cannot publish success', async ()
   }
 });
 
+test('step registration rejects mixed runs, a borrowed transaction and a start naming a different node', async () => {
+  const s = await setup(),
+    a = runFixture(),
+    b = runFixture('resp_b'),
+    signal = new AbortController().signal;
+  try {
+    s.store.createRun(a);
+    s.store.createRun(b);
+    const first = { ...stepFixture(a), status: 'pending' as const },
+      other = { ...stepFixture(b, 'other'), status: 'pending' as const };
+    assert.throws(() => s.store.batchSteps([{ step: first }, { step: other }]), {
+      code: 'step_scope_mismatch',
+    });
+    assert.throws(() => s.store.prepareSteps(a, [{ step: other }], signal), {
+      code: 'invalid_step_checkpoint',
+    });
+    s.store.db.exec('BEGIN IMMEDIATE');
+    assert.throws(() => s.store.prepareSteps(a, [{ step: first }], signal), {
+      code: 'persistence_failed',
+    });
+    assert.ok(s.store.db.isTransaction);
+    s.store.db.exec('ROLLBACK');
+    assert.deepEqual(s.store.steps(a.id), []);
+    assert.deepEqual(s.store.steps(b.id), []);
+    await s.store.prepareSteps(a, [{ step: first }], signal);
+    assert.throws(
+      () =>
+        s.store.prepareSteps(
+          a,
+          [
+            {
+              step: { ...first, status: 'running', nodeId: 'different' },
+              event: { type: 'tool.started', data: { step_id: first.id, node_id: 'different' } },
+            },
+          ],
+          signal,
+          { nodeId: 'local', check() {}, verifyAtHandoff() {} },
+        ),
+      { code: 'invalid_step_checkpoint' },
+    );
+    assert.equal(s.store.getStep(first.id)?.status, 'pending');
+    assert.deepEqual(s.store.history(a.id), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('native fallback may replace only the pending preparation of the reassigned run', async () => {
+  const s = await setup(),
+    run = runFixture(),
+    signal = new AbortController().signal;
+  try {
+    run.agentId = 'agent/old';
+    s.store.createRun(run);
+    const before: ExecutionStep = {
+      id: 'native_' + run.id,
+      runId: run.id,
+      callId: 'native',
+      name: 'adapter/old',
+      effect: 'unknown',
+      status: 'pending',
+      arguments: { model: 'old' },
+    };
+    await s.store.prepareSteps(run, [{ step: before }], signal);
+    run.agentId = 'agent/test';
+    run.digest = 'b'.repeat(64);
+    run.metadata['oaa.fallback_from'] = 'agent/old';
+    s.store.checkpointReassigned(run, [
+      {
+        type: 'run.queued',
+        data: { reason: 'agent_fallback', from: 'agent/old', to: run.agentId },
+      },
+    ]);
+    const next: ExecutionStep = {
+      ...before,
+      name: 'adapter/replacement',
+      arguments: { model: 'new' },
+    };
+    await s.store.prepareSteps(run, [{ step: next }], signal);
+    assert.deepEqual(s.store.getStep(next.id), next);
+    const start = { ...next, status: 'running' as const, nodeId: 'local', startedAt: 1 };
+    let verify = () => {};
+    await s.store.prepareSteps(run, [{ step: start }], signal, {
+      nodeId: 'local',
+      check() {},
+      verifyAtHandoff: (f) => {
+        verify = f;
+      },
+    });
+    verify();
+    assert.ok(start.startedAt > 1);
+    assert.throws(() => s.store.prepareSteps(run, [{ step: before }], signal), {
+      code: 'invalid_step_checkpoint',
+    });
+    assert.deepEqual(s.store.getStep(next.id), start);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('failed durable completion of a non-idempotent tool is uncertain and never retried', async () => {
   let calls = 0;
   const s = await setup(

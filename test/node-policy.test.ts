@@ -12,7 +12,7 @@ import { makeBundle } from '../src/lang/bundle.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
 import { workerSchema } from '../src/config/config.js';
 import { WorkerRuntime, type LocalHandler } from '../src/fabric/worker.js';
-import { connectWorker } from '../src/fabric/network.js';
+import { connectWorker, RemoteExecutor } from '../src/fabric/network.js';
 import { createGateway } from '../src/gateway/server.js';
 import { Store } from '../src/store/store.js';
 
@@ -120,6 +120,85 @@ async function denied(url: string, nodeToken: string) {
     ws.on('error', () => {});
   });
 }
+
+for (const change of ['drain', 'revoke', 'capability', 'receipt', 'lease', 'replacement'] as const)
+  test('registered work is not authorized by a stale handoff: ' + change, async (t) => {
+    let calls = 0;
+    const s = await start(async () => ({ value: ++calls }));
+    const registered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const hub = s.hub.execute.bind(s.hub);
+    let remoteSends = 0;
+    const replacementStop = new AbortController();
+    let replacement: Promise<void> | undefined;
+    const node = s.hub.nodes.get(nodeId)!,
+      execute = node.executor.execute.bind(node.executor);
+    t.mock.method(node.executor, 'execute', (...args: Parameters<typeof execute>) => {
+      remoteSends++;
+      return execute(...args);
+    });
+    t.mock.method(s.hub, 'execute', (...args: Parameters<typeof hub>) => {
+      const original = args[4]?.onStart;
+      if (args[0].kind === 'tool' && original)
+        args[4] = {
+          ...args[4],
+          onStart: async (id, fence) => {
+            await original(id, fence);
+            registered.resolve();
+            await release.promise;
+          },
+        };
+      return hub(...args);
+    });
+    try {
+      const run = s.submit();
+      await registered.promise;
+      assert.equal(s.store.steps(run.id)[0]!.status, 'running');
+      assert.equal(remoteSends, 0);
+      if (change === 'drain' || change === 'revoke') {
+        const result = await s.request('POST', api(change), {});
+        assert.equal(result.statusCode, 200, result.body);
+      } else if (change === 'capability') {
+        const advert = node.executor.advertisement.bind(node.executor);
+        t.mock.method(node.executor, 'advertisement', () => ({ ...advert(), capabilities: [] }));
+      } else if (change === 'lease') {
+        assert.ok(node.executor instanceof RemoteExecutor);
+        node.executor.lastSeen = Date.now() - s.hub.leaseMs - 1000;
+      } else if (change === 'replacement') {
+        await s.stopWorker();
+        await waitFor(() => !s.hub.nodes.has(nodeId));
+        replacement = connectWorker(
+          s.workerConfig,
+          replacementStop.signal,
+          new WorkerRuntime(
+            s.workerConfig,
+            new Map([['operation', async () => ({ value: ++calls })]]),
+          ),
+        );
+        void replacement.catch(() => {});
+        await waitFor(() => s.hub.nodes.has(nodeId));
+        assert.notEqual(s.hub.nodes.get(nodeId), node);
+      } else {
+        s.store.prepare("DELETE FROM events WHERE run_id=? AND type='tool.started'").run(run.id);
+      }
+      release.resolve();
+      const done = await s.kernel.wait(run.id, false, AbortSignal.timeout(20_000));
+      assert.notEqual(done.status, 'completed');
+      assert.equal(remoteSends, 0);
+      assert.equal(calls, 0);
+      assert.equal(node.failures, 0, 'a refused local handoff is not a worker execution failure');
+      if (change === 'drain') assert.equal(done.error?.code, 'node_draining');
+      if (change === 'revoke' || change === 'lease' || change === 'replacement')
+        assert.equal(done.error?.code, 'node_disconnected');
+      if (change === 'capability') assert.equal(done.error?.code, 'capability_unavailable');
+    } finally {
+      release.resolve();
+      replacementStop.abort();
+      await replacement;
+      await s.cleanup();
+    }
+  });
+
 test('drain preserves started work, blocks queued/new steps and can be resumed under the same grant', async () => {
   const gate = Promise.withResolvers<void>();
   let calls = 0,

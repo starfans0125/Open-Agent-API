@@ -151,6 +151,12 @@ export function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(Buffer.from(sha(a)), Buffer.from(sha(b)));
 }
 export const abortError = () => new Fault('cancelled', 'The operation was cancelled.', 409);
+/** The deadline passed before the event loop delivered the run's abort timer. */
+export class ElapsedRunDeadline extends Fault {
+  constructor() {
+    super('cancelled', 'The run deadline elapsed before dispatch.', 409);
+  }
+}
 export function checkAbort(signal: AbortSignal): void {
   if (signal.aborted) throw abortError();
 }

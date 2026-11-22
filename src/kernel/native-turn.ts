@@ -10,7 +10,8 @@ import type {
 } from '../core/contracts.js';
 import { Fault, checkAbort, faultOf, StepCheckpointFailure } from '../core/util.js';
 import { RunTextSink } from './text-sink.js';
-import { UnconfirmedStepCommit } from '../store/step-commit.js';
+import { UnconfirmedStepCommit, retainRefusedStep } from '../store/step-commit.js';
+import { UnprovedDispatch } from '../store/step-preparation.js';
 import { addUsage } from './run-state.js';
 import { storeNativeArtifacts } from './agent-events.js';
 import type { KernelRuntime } from './runtime.js';
@@ -65,7 +66,8 @@ export async function runNativeAgent(
     status: 'pending',
     arguments: { model: agent.model },
   };
-  rt.store.step(nativeStep);
+  const preparing = rt.store.prepareSteps(run, [{ step: nativeStep }], signal);
+  if (preparing) await preparing;
   const nativeStarted = Date.now();
   session.pending(true);
   const result = await rt.hub
@@ -99,19 +101,22 @@ export async function runNativeAgent(
       signal,
       session.emit,
       {
+        requireStartReceipt: true,
         preferred:
           typeof run.checkpoint.nativeState?.nodeId === 'string'
             ? run.checkpoint.nativeState.nodeId
             : undefined,
-        onStart: (node) => {
+        onStart: (node, fence) => {
           nativeStep.status = 'running';
           nativeStep.nodeId = node;
           nativeStep.startedAt = Date.now();
-          rt.store.step(nativeStep);
+          return rt.store.prepareSteps(run, [{ step: nativeStep }], signal, fence);
         },
       },
     )
     .catch((error) => {
+      if (error instanceof UnprovedDispatch)
+        retainRefusedStep(run, nativeStep, error.owns, (s) => error.accepts(nativeStep.id, s));
       rt.router.record(
         run,
         Math.max(0, Date.now() - nativeStarted - session.approvalElapsed()),

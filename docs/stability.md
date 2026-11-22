@@ -295,8 +295,21 @@ exact event IDs before publishing completion. A lost COMMIT acknowledgement trig
 readback, not a second tool call or event. If the facts cannot be confirmed, recovery
 starts from the durable run, retains available results and prevents automatic replay of
 unresolved steps. A repairable uncertainty uses the normal reconciliation gate; a foreign
-step identity is never overwritten. Recording the start of a tool before dispatch still
-uses a separate synchronous writer.
+step identity is never overwritten.
+
+Preparing a worker dispatch is different from recording an effect that already happened.
+Tool queue windows and tool/native start registrations wait cooperatively for the writer
+for at most the shorter of the connection timeout and five seconds. Cancelling while
+queued abandons that preparation; a cancellation response may still wait to persist the
+run's terminal state. All tools in a parallel queue window wait for its one committed
+registration. A lost acknowledgement never causes another INSERT or a speculative send.
+Before handoff the gateway checks the exact start row and event, active run scope and
+turn, current worker identity, lease, policy and placement. A start event records a
+registration, not proof that the worker already executed. Cancellation or revocation
+after an actual send retains the existing in-flight effect semantics.
+If the receipt is superseded, the refused attempt may not overwrite newer step results
+or artifact references. If the durable caller, agent or turn itself changed, this process
+does not finalize that other generation; observers get an unconfirmed outcome for inspection.
 
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
