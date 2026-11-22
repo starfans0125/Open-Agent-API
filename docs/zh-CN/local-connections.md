@@ -33,7 +33,7 @@
 
 ## DeepSeek Harness 工具插件
 
-[Open Agent API 社区插件](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/dsh-open-agent-api-v0.1.0)为 DSH `0.2.2-rc.5` 增加原生委派和任务查询工具。它独立于上文的「API 提供方自动接入」，不会自动安装，也不会修改 DSH 的模型提供方。请使用专用网关密钥，只授权不会再委派回同一 DSH profile 的智能体。需要显式开启委派，插件本身不能批准任务。
+[Open Agent API 社区插件](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/dsh-open-agent-api-v0.1.1#install-the-prebuilt-bundle)为 DSH `0.2.2-rc.5` 和 `0.2.3-alpha.2` 增加原生委派和任务查询工具。它独立于上文的「API 提供方自动接入」，不会自动安装，也不会修改 DSH 的模型提供方。请使用专用网关密钥，只授权不会再委派回同一 DSH profile 的智能体。需要显式开启委派，插件本身不能批准任务。
 
 ## 安全与防自环保护
 
