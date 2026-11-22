@@ -35,7 +35,8 @@ function model(parallel = false, text = 'Editing.') {
   });
 }
 async function bridgeSetup(m: FixtureModel) {
-  const s = await setup(m);
+  // These are multi-request protocol tests, not approval-expiry tests. A busy runner can pause between requests.
+  const s = await setup(m, { approvalTimeoutMs: 300_000 });
   s.store.publish(
     'owner',
     makeBundle(agent({ id: 'agent/bridge', tools: [builtin('list_files')] })),
