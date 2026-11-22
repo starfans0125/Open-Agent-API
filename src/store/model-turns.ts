@@ -9,7 +9,7 @@ import {
 } from './checkpoint-proof.js';
 import { isWriteUnavailable } from './checkpoint.js';
 import type { FileWriter, UploadGuard } from './file-writer.js';
-import type { EventInput } from './output.js';
+import { isOutputEvent, type EventInput, type OutputCursor } from './output.js';
 import { PendingTerminalCommit, type TerminalPublications } from './terminal-publication.js';
 
 type Storage = {
@@ -72,8 +72,8 @@ export class ModelTurns {
   stop() {
     this.stopSignal.abort();
   }
-  private detached(live: Run) {
-    return this.store.terminalPublications.detachedRun(live.id, 'model');
+  private detached(live: Run, boundary: 'output' | 'model' = 'model') {
+    return this.store.terminalPublications.detachedRun(live.id, boundary);
   }
   remember(live: Run, view: Run, saved: string, summary: string) {
     if (!this.sources.has(live)) return;
@@ -139,7 +139,7 @@ export class ModelTurns {
       },
     };
     const guard = this.guard(live, signal);
-    const proof = await this.write(live, next, source, events, guard, signal);
+    const proof = await this.write(live, next, source, events, { guard, signal });
     guard();
     const prepared = this.sources.get(live);
     if (!prepared || prepared.mark !== mark.receipt) throw this.detached(live);
@@ -189,15 +189,33 @@ export class ModelTurns {
     const proof = await this.write(live, next, source, events);
     if (!proof()) throw this.detached(live);
   }
-  private async write(
+  /** Native caller splits and normalized answers also close an item in a run snapshot. */
+  sealOutput(live: Run, events: EventInput[], output: OutputCursor & { matches: () => boolean }) {
+    const source = this.sources.get(live);
+    if (!source || source.scope !== scopeOf(live)) throw this.detached(live, 'output');
+    const proof = this.write(live, { ...live }, source, events, { output });
+    const verify = (matches: () => boolean) => {
+      if (!matches()) throw this.detached(live, 'output');
+    };
+    return typeof proof === 'function' ? verify(proof) : proof.then(verify);
+  }
+  private write(
     live: Run,
     next: Run,
     before: Source,
     events: EventInput[],
-    guard?: UploadGuard,
-    signal?: AbortSignal,
+    {
+      guard,
+      signal,
+      output,
+    }: {
+      guard?: UploadGuard;
+      signal?: AbortSignal;
+      output?: OutputCursor & { matches: () => boolean };
+    } = {},
   ) {
     const store = this.store;
+    const boundary = output ? 'output' : 'model';
     let witness: (() => boolean) | undefined,
       written = '',
       frozen: string | undefined,
@@ -208,7 +226,8 @@ export class ModelTurns {
       frozenEvents ??= JSON.stringify(events);
     };
     const work = (): undefined => {
-      if (this.sources.get(live) !== before || !before.matches()) throw this.detached(live);
+      if (this.sources.get(live) !== before || !before.matches() || (output && !output.matches()))
+        throw this.detached(live, boundary);
       this.record(
         frozen ? JSON.parse(frozen) : next,
         frozenEvents ? JSON.parse(frozenEvents) : events,
@@ -216,7 +235,21 @@ export class ModelTurns {
           live,
           commit: (view, saved, summary, batch, publish) => {
             const encoded = encodeCheckpointEvents(batch),
-              matches = checkpointProof(store, view, saved, summary, encoded, 'model');
+              matches = checkpointProof(
+                store,
+                view,
+                saved,
+                summary,
+                encoded,
+                output
+                  ? {
+                      output: {
+                        ...output,
+                        cursor: batch.findLast((e) => isOutputEvent(e.type))?.id ?? output.cursor,
+                      },
+                    }
+                  : 'model',
+              );
             if (!matches()) throw new ModelPersistenceFailure();
             witness = matches;
             written = saved;
@@ -239,7 +272,7 @@ export class ModelTurns {
               if (state === 'absent') throw new AbsentModelCommit();
               const output = JSON.stringify(view.output),
                 id = live.id;
-              receipt = store.terminalPublications.hold(id, 'model', inspect, () => {
+              receipt = store.terminalPublications.hold(id, boundary, inspect, () => {
                 const restored = JSON.parse(saved) as Run;
                 restored.output = JSON.parse(output);
                 publish(restored, decodeCheckpointEvents(id, encoded));
@@ -260,40 +293,15 @@ export class ModelTurns {
       : this.stopSignal.signal;
     let backoff = 10,
       retry = false;
-    for (;;) {
+    const attempt = () => {
       guard?.();
-      if (this.stopSignal.signal.aborted) throw this.detached(live);
+      if (this.stopSignal.signal.aborted) throw this.detached(live, boundary);
       if (retry && performance.now() >= until) throw new ModelPersistenceFailure();
-      try {
-        const wait = guard
-          ? store.fileWriter.prepare(live.owner, guard, work, { until, onWait: freeze })
-          : store.fileWriter.checkpoint(live.owner, work, { onWait: freeze });
-        if (wait) await wait;
-        break;
-      } catch (error) {
-        if (error instanceof PendingTerminalCommit) {
-          if (error !== receipt) throw error;
-          freeze();
-          const state = await error.settlement;
-          if (state === 'committed') break;
-          if (state === 'stopped') throw error;
-        } else if (!(error instanceof AbsentModelCommit) && !isWriteUnavailable(error)) {
-          if (!guard) throw this.detached(live);
-          if (error instanceof Fault && error.code !== 'persistence_failed') throw error;
-          throw new ModelPersistenceFailure();
-        }
-        guard?.();
-        if (this.stopSignal.signal.aborted) throw this.detached(live);
-        if (performance.now() >= until) throw new ModelPersistenceFailure();
-        freeze();
-        await delay(Math.min(backoff, Math.max(0, until - performance.now())), undefined, {
-          signal: retrySignal,
-        }).catch(() => {});
-        backoff = Math.min(500, 2 * backoff);
-        retry = true;
-      }
-    }
-    return () => {
+      return guard
+        ? store.fileWriter.prepare(live.owner, guard, work, { until, onWait: freeze })
+        : store.fileWriter.checkpoint(live.owner, work, { onWait: freeze });
+    };
+    const proof = () => {
       try {
         return (
           !store.db.isTransaction &&
@@ -304,5 +312,43 @@ export class ModelTurns {
         return false;
       }
     };
+    const recover = async (error: unknown): Promise<typeof proof> => {
+      for (;;) {
+        if (error instanceof PendingTerminalCommit) {
+          if (error !== receipt) throw error;
+          freeze();
+          const state = await error.settlement;
+          if (state === 'committed') return proof;
+          if (state === 'stopped') throw error;
+        } else if (!(error instanceof AbsentModelCommit) && !isWriteUnavailable(error)) {
+          if (!guard) throw this.detached(live, boundary);
+          if (error instanceof Fault && error.code !== 'persistence_failed') throw error;
+          throw new ModelPersistenceFailure();
+        }
+        guard?.();
+        if (this.stopSignal.signal.aborted) throw this.detached(live, boundary);
+        if (performance.now() >= until) throw new ModelPersistenceFailure();
+        freeze();
+        await delay(Math.min(backoff, Math.max(0, until - performance.now())), undefined, {
+          signal: retrySignal,
+        }).catch(() => {});
+        backoff = Math.min(500, 2 * backoff);
+        retry = true;
+        try {
+          const wait = attempt();
+          if (wait) await wait;
+          return proof;
+        } catch (nextError) {
+          error = nextError;
+        }
+      }
+    };
+    // An uncontended native item split must not retain or size-limit its following control frame.
+    try {
+      const wait = attempt();
+      return wait ? wait.then(() => proof, recover) : proof;
+    } catch (error) {
+      return recover(error);
+    }
   }
 }

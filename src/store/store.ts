@@ -9,7 +9,6 @@ import type {
   RunEvent,
   RunStatus,
   FilePayload,
-  OutputMessage,
 } from '../core/contracts.js';
 import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
@@ -22,8 +21,11 @@ import {
   isOutputEvent,
   outputEventTypes,
   projectOutput,
+  replayOutput,
+  type Projection,
   type EventInput,
 } from './output.js';
+import { OutputPublications } from './output-publication.js';
 import { putPrivateMemory, deletePrivateMemory } from './private-memory.js';
 import { installRunOutcomes } from './run-outcomes.js';
 import { installArtifactOrigins } from './artifact-origin.js';
@@ -96,7 +98,6 @@ const MEMORY_COLUMNS =
   "owner TEXT NOT NULL,namespace TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,updated_at INTEGER NOT NULL,run_id TEXT,subject TEXT NOT NULL DEFAULT 'legacy',PRIMARY KEY(owner,subject,namespace,key)";
 /** Event types a run timeline needs; output deltas and content parts are never read. */
 const timelineEventTypes = TIMELINE_EVENT_TYPES;
-type Projection = { messages: OutputMessage[]; updatedAt: number };
 export type RunSummary = {
   id: string;
   agent: string;
@@ -146,6 +147,7 @@ const summaryRow = (row: Row, created: number): SummaryRow => ({
 export class Store {
   readonly db: DatabaseSync;
   readonly fileWriter: FileWriter;
+  private readonly outputWrites: OutputPublications;
   readonly modelTurns: ModelTurns;
   readonly terminalPublications: TerminalPublications;
   readonly provisionalInputs: ProvisionalInputs;
@@ -177,8 +179,19 @@ export class Store {
     const file = path.join(root, 'state.sqlite');
     this.db = new DatabaseSync(file);
     this.fileWriter = new FileWriter(this.db);
+    this.outputWrites = new OutputPublications(
+      this,
+      (id) => this.output(id),
+      (run, next, batch) => {
+        this.remember(run.id, next);
+        run.output = next.messages.map((m) => ({ ...m }));
+        run.updatedAt = next.updatedAt;
+        this.appendHotEvents(run.id, batch);
+        this.notices.publish(batch.map((value) => ({ name: run.id, value })));
+      },
+    );
     this.modelTurns = new ModelTurns(this, (next, events, model) =>
-      this.record(next, events, true, {}, true, model),
+      this.record(next, events, {}, true, model),
     );
     this.terminalPublications = new TerminalPublications(this, (issue) => {
       this.projections.delete(issue.runId);
@@ -365,22 +378,7 @@ export class Store {
       this.remember(runId, cached);
       return cached;
     }
-    const baseline = this.prepare(
-      'SELECT cursor,payload FROM run_output_baselines WHERE run_id=?',
-    ).get(runId);
-    if (!baseline) throw new Fault('run_not_found', 'Response not found.', 404);
-    let messages = JSON.parse(baseline.payload as string) as OutputMessage[];
-    let updatedAt = 0;
-    for (const row of this.prepare(
-      `SELECT type,time,payload FROM events WHERE run_id=? AND id>? AND type IN (${outputEventTypes.map((t) => `'${t}'`).join(',')}) ORDER BY id`,
-    ).iterate(runId, baseline.cursor as number)) {
-      messages = projectOutput(messages, {
-        type: row.type as RunEventType,
-        data: JSON.parse(row.payload as string),
-      });
-      updatedAt = Number(row.time);
-    }
-    const projection = { messages, updatedAt };
+    const projection = replayOutput(this, runId);
     this.remember(runId, projection);
     return projection;
   }
@@ -543,6 +541,9 @@ export class Store {
       this.remember(run.id, {
         messages: run.output.map((m) => ({ ...m })),
         updatedAt: run.updatedAt,
+        base: 0,
+        cursor: 0,
+        baseline: JSON.stringify(run.output),
       });
       this.appendHotEvents(run.id, event ? [event] : [], true);
       if (parentEvent) this.appendHotEvents(parentEvent.runId, [parentEvent]);
@@ -925,10 +926,10 @@ export class Store {
   }
   save(run: Run, stageAdmission?: () => () => void): void {
     if (!stageAdmission) return this.checkpoint(run);
-    this.record(run, [], true, { stageAdmission });
+    this.record(run, [], { stageAdmission });
   }
   checkpoint(run: Run, events: EventInput[] = [], final?: (view: Run) => EventInput): void {
-    this.record(run, events, true, { final });
+    this.record(run, events, { final });
   }
   checkpointActions(
     run: Run,
@@ -938,7 +939,7 @@ export class Store {
     committed?: () => void,
     published?: () => void,
   ): void {
-    this.record(run, events, true, { actions, final, committed, published });
+    this.record(run, events, { actions, final, committed, published });
   }
   checkpointTerminal(
     run: Run,
@@ -949,9 +950,9 @@ export class Store {
     this.terminalPublications.requireConfirmed(run.id);
     if (hasUnconfirmedSteps(run))
       return interruptUnconfirmedSteps(this, run, (steps, actualEvents) => {
-        this.record(run, actualEvents, true, terminalOptions(run, final, { steps }), true);
+        this.record(run, actualEvents, terminalOptions(run, final, { steps }), true);
       });
-    this.record(run, events, true, terminalOptions(run, final, failure));
+    this.record(run, events, terminalOptions(run, final, failure));
   }
   openApproval(run: Run, approval: Approval): void {
     const previous = run.status;
@@ -972,7 +973,7 @@ export class Store {
    * 目录列与摘要列一起改，避免出现「载荷说是 B、索引还是 A」的中间状态。
    */
   checkpointReassigned(run: Run, events: EventInput[]): void {
-    this.record(run, events, true, { reassign: true });
+    this.record(run, events, { reassign: true });
   }
   checkpointStep(
     run: Run,
@@ -983,7 +984,7 @@ export class Store {
   ): void | Promise<void> {
     return this.stepWrite(run, step, () => {
       validateStepCompletion(this, run, step, artifactIds, event);
-      this.record(run, [event], true, { completion: { step, artifactIds, usageDelta } });
+      this.record(run, [event], { completion: { step, artifactIds, usageDelta } });
     });
   }
   /**
@@ -998,7 +999,7 @@ export class Store {
   ): void | Promise<void> {
     return this.stepWrite(run, step, () => {
       validateStepCompletion(this, run, step, artifactIds);
-      this.record(run, events, true, { completion: { step, artifactIds } });
+      this.record(run, events, { completion: { step, artifactIds } });
     });
   }
   private stepWrite(run: Run, step: ExecutionStep, work: () => void, quarantineFailure = false) {
@@ -1026,18 +1027,15 @@ export class Store {
       true,
     );
   }
-  recordOutput(run: Run, events: EventInput[]): void {
-    if (
-      !events.length ||
-      events.some((e) => !isOutputEvent(e.type) && !e.type.startsWith('response.content_part.'))
-    )
-      throw new Fault('invalid_output_event', 'Output writes require output events.', 500);
-    this.record(run, events, false);
+  recordOutput(run: Run, events: EventInput[]): void | Promise<void> {
+    return this.outputWrites.append(run, events);
+  }
+  checkpointOutput(run: Run, events: EventInput[]) {
+    return this.modelTurns.sealOutput(run, events, this.outputWrites.fence(run.id));
   }
   private record(
     run: Run,
     specs: EventInput[],
-    snapshot: boolean,
     options: CheckpointOptions = {},
     writerOwned = false,
     model?: ModelCommit,
@@ -1048,7 +1046,8 @@ export class Store {
       throw new UnconfirmedStepCommit();
     const owner = this.ownerOf(run.id);
     if (owner !== run.owner) throw new Fault('run_not_found', 'Response not found.', 404);
-    let messages = this.output(run.id).messages;
+    const prior = this.output(run.id);
+    let messages = prior.messages;
     for (const spec of specs) messages = projectOutput(messages, spec);
     const view = {
       ...run,
@@ -1075,19 +1074,25 @@ export class Store {
       }
       publishAdmission?.();
       committed?.();
-      this.remember(run.id, { messages, updatedAt: result.updatedAt });
+      this.remember(run.id, {
+        ...prior,
+        messages,
+        updatedAt: result.updatedAt,
+        cursor: batch.findLast((e) => isOutputEvent(e.type))?.id ?? prior.cursor,
+      });
       this.appendHotEvents(run.id, batch);
       run.output = result.output;
       run.updatedAt = result.updatedAt;
       run.artifactIds = result.artifactIds;
       if (completion?.usageDelta) run.usage = result.usage;
       if (model) this.modelTurns.apply(model.live, result);
-      if (snapshot) this.modelTurns.remember(model?.live ?? run, result, saved, summary);
+      this.modelTurns.remember(model?.live ?? run, result, saved, summary);
+      this.outputWrites.remember(model?.live ?? run, saved);
       if (options.tryLock) clearStepIssues(run);
       this.notices.publish([
         ...batch.map((event) => ({ name: run.id, value: event })),
         // Delivered only after commit: summary/metrics read models never see provisional state.
-        ...(snapshot ? [{ name: 'summary', value: this.summaryChange(result) }] : []),
+        { name: 'summary', value: this.summaryChange(result) },
         ...decisions.map((a) => ({ name: `approval:${a.id}`, value: a })),
         ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
       ]);
@@ -1100,7 +1105,6 @@ export class Store {
     else if (!writerOwned && !completion) this.db.exec('BEGIN IMMEDIATE');
     try {
       const enteringTerminal =
-        snapshot &&
         final &&
         terminal(view.status) &&
         !this.prepare('SELECT 1 FROM runs WHERE id=? AND status=?').get(run.id, view.status);
@@ -1116,11 +1120,9 @@ export class Store {
         this.prepare('UPDATE run_summaries SET agent_id=? WHERE run_id=?').run(run.agentId, run.id);
       }
       for (const spec of specs) events.push(this.insertEvent(run.id, spec, view.updatedAt));
-      if (snapshot) {
-        saved = this.snapshot(view);
-        writeStatus(this, view, saved);
-        summary = saveSummary(this, view);
-      }
+      saved = this.snapshot(view);
+      writeStatus(this, view, saved);
+      summary = saveSummary(this, view);
       if (final) {
         const event = final(view);
         if (isOutputEvent(event.type))

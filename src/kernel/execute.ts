@@ -116,7 +116,9 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
   // 外部智能体调用了调用方工具：之前的文本已作为一条输出消息结束，结束时不再整段补发。
   let callerSplit = false;
   const emit = async (event: WorkEvent): Promise<Record<string, unknown> | void> => {
+    if (event.type !== 'text') checkAbort(controller.signal);
     if (event.type === 'text') {
+      if (controller.signal.aborted) return;
       try {
         const delta = String(event.data.delta ?? '');
         if (
@@ -125,7 +127,8 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
           !run.checkpoint.outputContract &&
           !orchestration
         ) {
-          pendingPreToolText += delta;
+          if (writer.canBuffer(pendingPreToolText.length + delta.length))
+            pendingPreToolText += delta;
         } else {
           writer.emit(delta);
         }
@@ -143,31 +146,36 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
         await emit({ type: 'progress', data: tooLarge.progress });
         return { decision: tooLarge.decision };
       }
-      writer.flush();
-      if (
-        external &&
-        (agent.access?.approval === 'auto' || (!agent.access && agent.approvals === 'auto'))
-      )
-        return autoApprove(rt, run, event.data);
-      if (activeApprovals++ === 0) approvalStart = Date.now();
-      try {
-        return await awaitApproval(
-          rt,
-          run,
-          `native:${id('action')}`,
-          'native',
-          event.data,
-          controller.signal,
-        );
-      } finally {
-        if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
-      }
+      return writer.control(event.data, async (details) => {
+        checkAbort(controller.signal);
+        if (
+          external &&
+          (agent.access?.approval === 'auto' || (!agent.access && agent.approvals === 'auto'))
+        )
+          return autoApprove(rt, run, details);
+        if (activeApprovals++ === 0) approvalStart = Date.now();
+        try {
+          return await awaitApproval(
+            rt,
+            run,
+            `native:${id('action')}`,
+            'native',
+            details,
+            controller.signal,
+          );
+        } finally {
+          if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
+        }
+      });
     } else if (event.type === 'client_tool') {
       if (!external || !run.checkpoint.bridge) return { error: 'Caller tools are not bridged.' };
       // 中继报告智能体放弃了仍在等待的调用：结束那次等待，不登记新调用。
       if (event.data.abandoned === true) {
-        abandonCallerTool(rt.store, run, event.data.relay_call_id);
-        return {};
+        return writer.control(event.data, (details) => {
+          checkAbort(controller.signal);
+          abandonCallerTool(rt.store, run, details.relay_call_id);
+          return {};
+        });
       }
       if (forcedExternalChoice && !forcedChoiceMet) {
         const calledName = typeof event.data.name === 'string' ? event.data.name : '';
@@ -184,33 +192,39 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
         }
       }
       // 调用前的文本结束成一条输出消息：续接后的新文本开出新消息，`delivered` 按条推进。
-      const finished = writer.finish('completed');
-      if (finished.length) rt.store.checkpoint(run, finished);
-      writer.close();
-      callerSplit ||= run.output.length > 0;
-      if (activeApprovals++ === 0) approvalStart = Date.now();
-      try {
-        return await awaitCallerTool(rt, run, event.data, controller.signal);
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          eventError ??= faultOf(error);
+      return writer.control(
+        event.data,
+        async (details) => {
+          checkAbort(controller.signal);
+          callerSplit ||= run.output.length > 0;
+          if (activeApprovals++ === 0) approvalStart = Date.now();
+          try {
+            return await awaitCallerTool(rt, run, details, controller.signal);
+          } catch (error) {
+            if (!controller.signal.aborted) {
+              eventError ??= faultOf(error);
+              controller.abort();
+            }
+            throw error;
+          } finally {
+            if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
+          }
+        },
+        (events) => rt.store.checkpointOutput(run, events),
+      );
+    } else {
+      return writer.control(event.data, (details) => {
+        checkAbort(controller.signal);
+        const fault = recordProgress(rt.store, run.id, details, external);
+        if (fault) {
+          eventError ??= fault;
           controller.abort();
         }
-        throw error;
-      } finally {
-        if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
-      }
-    } else {
-      writer.flush();
-      const fault = recordProgress(rt.store, run.id, event.data, external);
-      if (fault) {
-        eventError ??= fault;
-        controller.abort();
-      }
+      });
     }
   };
   try {
-    if (!external) rt.store.modelTurns.track(run);
+    rt.store.modelTurns.track(run);
     run.status = 'in_progress';
     run.error = null;
     rt.store.checkpoint(run, [], (view) => ({
@@ -242,8 +256,9 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
           pass(input),
         );
         if (!run.checkpoint.outputContract) {
-          const finished = writer.publishFinalOnce(answer);
-          if (finished.length) rt.store.checkpoint(run, finished);
+          const finished = await writer.publishFinalOnce(answer);
+          if (eventError) throw eventError;
+          if (finished.length) await rt.store.checkpointOutput(run, finished);
           writer.close();
         }
       } else answer = await pass(nativeInput);
@@ -283,7 +298,8 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
           );
         }
       }
-      const settled = settleStructuredOutput(rt, run, agent, writer, answer);
+      const settled = await settleStructuredOutput(rt, run, agent, writer, answer);
+      if (eventError) throw eventError;
       if (!settled.again) break;
       nativeInput = settled.nativeInput;
     }
@@ -319,6 +335,9 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       isWriteUnavailable,
     );
   } catch (error) {
+    // Text accepted before cancellation or a worker error precedes any terminal event.
+    const draining = writer.flush();
+    if (draining) await draining;
     const suspended = error instanceof ApprovalSuspension || error instanceof SchedulingSuspension;
     if (suspended && !controller.signal.aborted && !rt.closing()) {
       const scheduling = error instanceof SchedulingSuspension;
@@ -382,7 +401,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       hadEventError: Boolean(eventError),
     };
     delete run.checkpoint.suspension;
-    const finalEvents = stepIssue ? [] : writer.finish('incomplete');
+    const finalEvents = stepIssue ? [] : await writer.finish('incomplete');
     releaseCommitted = await commitTerminal(
       rt,
       run,

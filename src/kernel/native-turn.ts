@@ -135,8 +135,8 @@ export async function runNativeAgent(
   // 流式路径攒下的增量按流式的错误语义落盘；整段补发的文本保持原有的直接报错语义。
   if (!session.writer.open && native.text && !session.split?.()) {
     session.writer.emit(native.text);
-    session.writer.flush(true);
-  } else session.writer.flush();
+    await session.writer.flush(true);
+  } else await session.writer.flush();
   const failure = session.failure();
   if (failure) throw failure;
   run.checkpoint.nativeState = { ...native.nativeState, nodeId: result.nodeId };
@@ -161,7 +161,7 @@ export async function runNativeAgent(
     await rt.store.checkpointNativeStep(
       run,
       nativeStep,
-      session.writer.finish('completed'),
+      await session.writer.finish('completed'),
       artifactIds,
     );
   } catch (error) {

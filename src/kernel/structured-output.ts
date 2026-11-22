@@ -28,21 +28,21 @@ export function resumableSession(state: Record<string, unknown> | undefined): bo
 /** The follow-up for an external agent when the previous answer was rejected; `undefined` for everything else. */
 export type Settled = { again: false } | { again: true; nativeInput?: string };
 
-export function settleStructuredOutput(
+export async function settleStructuredOutput(
   rt: KernelRuntime,
   run: Run,
   agent: AgentDefinition,
   writer: RunTextSink,
   /** The text of the final answer: the last model message, or the external agent's reply. */
   answer: string,
-): Settled {
+): Promise<Settled> {
   const contract = run.checkpoint.outputContract;
   if (!contract) return { again: false };
   const verdict = checkAnswer(contract, answer, rt.outputSchemas);
   if (verdict.ok) {
     if (run.checkpoint.orchestration) {
       run.checkpoint.orchestration.finalText = verdict.text;
-      rt.store.checkpoint(run, writer.publishFinalOnce(verdict.text));
+      await rt.store.checkpointOutput(run, await writer.publishFinalOnce(verdict.text));
       writer.close();
       return { again: false };
     }
@@ -53,8 +53,8 @@ export function settleStructuredOutput(
     }
     writer.hold(false);
     writer.emit(verdict.text);
-    writer.flush(true);
-    rt.store.checkpoint(run, writer.finish('completed'));
+    await writer.flush(true);
+    await rt.store.checkpointOutput(run, await writer.finish('completed'));
     writer.close();
     return { again: false };
   }

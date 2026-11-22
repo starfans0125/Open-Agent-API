@@ -361,8 +361,8 @@ export async function runModelTurn(
   // 流式路径攒下的增量按流式的错误语义落盘；整段补发的文本保持原有的直接报错语义。
   if (!session.writer.open && answer.text) {
     session.writer.emit(answer.text);
-    session.writer.flush(true);
-  } else session.writer.flush();
+    await session.writer.flush(true);
+  } else await session.writer.flush();
   const failure = session.failure();
   if (failure) throw failure;
   const account = (view: Run) => {
@@ -386,26 +386,31 @@ export async function runModelTurn(
       502,
     );
   }
-  await rt.store.modelTurns.finish(run, permit, session.writer.finish('completed'), (next) => {
-    account(next);
-    next.checkpoint.messages.push({
-      role: 'assistant',
-      content: answer.text,
-      tool_calls: answer.calls,
-      providerItems: providerState ? undefined : answer.providerItems,
-      ...(providerState ? { providerState } : {}),
-    });
-    if (providerState) next.checkpoint.modelInstructions ??= requestInstructions;
-    next.checkpoint.pending = answer.calls;
-    next.checkpoint.phase = answer.calls.length ? 'tools' : 'done';
-    const completed = next.checkpoint.marks!.at(-1)!;
-    Object.assign(completed, {
-      dispatched: mark?.dispatched,
-      end: mark?.end,
-      status: 'completed',
-      calls: answer.calls.length,
-    });
-  });
+  await rt.store.modelTurns.finish(
+    run,
+    permit,
+    await session.writer.finish('completed'),
+    (next) => {
+      account(next);
+      next.checkpoint.messages.push({
+        role: 'assistant',
+        content: answer.text,
+        tool_calls: answer.calls,
+        providerItems: providerState ? undefined : answer.providerItems,
+        ...(providerState ? { providerState } : {}),
+      });
+      if (providerState) next.checkpoint.modelInstructions ??= requestInstructions;
+      next.checkpoint.pending = answer.calls;
+      next.checkpoint.phase = answer.calls.length ? 'tools' : 'done';
+      const completed = next.checkpoint.marks!.at(-1)!;
+      Object.assign(completed, {
+        dispatched: mark?.dispatched,
+        end: mark?.end,
+        status: 'completed',
+        calls: answer.calls.length,
+      });
+    },
+  );
   session.pending(false);
   session.writer.close();
   checkAbort(signal);

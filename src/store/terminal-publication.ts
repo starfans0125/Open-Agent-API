@@ -16,7 +16,7 @@ export class PendingTerminalCommit extends UnconfirmedRunCommit {
   constructor(
     id: string,
     readonly settlement: Promise<Outcome>,
-    readonly boundary: 'terminal' | 'model' | 'detached' = 'terminal',
+    readonly boundary: 'terminal' | 'model' | 'output' | 'detached' = 'terminal',
   ) {
     super(id);
   }
@@ -45,7 +45,7 @@ export class TerminalPublications {
     return this.pending.get(id)?.issue ?? this.detached.get(id);
   }
   /** A live execution no longer owns this database generation. Inspection is still available. */
-  detachedRun(id: string, boundary: 'model' | 'detached' = 'detached') {
+  detachedRun(id: string, boundary: 'model' | 'output' | 'detached' = 'detached') {
     const held = this.issue(id);
     if (held) return held;
     const fault = new PendingTerminalCommit(id, Promise.resolve('stopped'), boundary);
@@ -61,7 +61,7 @@ export class TerminalPublications {
   }
   hold(
     id: string,
-    boundary: 'terminal' | 'model',
+    boundary: 'terminal' | 'model' | 'output',
     inspect: Receipt['inspect'],
     publish: () => void,
   ): PendingTerminalCommit {

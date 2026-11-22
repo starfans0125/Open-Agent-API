@@ -1,3 +1,4 @@
+import type { StatementSync } from 'node:sqlite';
 import type { OutputMessage, RunEvent } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { OUTPUT_EVENT_TYPES, type RunEventType } from '../core/events.js';
@@ -5,6 +6,45 @@ import { OUTPUT_EVENT_TYPES, type RunEventType } from '../core/events.js';
 /** 写入的事件只接受事件目录里登记的类型；读出的 RunEvent.type 仍是 string。 */
 export type EventInput = { type: RunEventType; data: RunEvent['data'] };
 export const outputEventTypes = OUTPUT_EVENT_TYPES;
+export const projectedTypesSql = outputEventTypes.map((t) => `'${t}'`).join(',');
+export const outputCursorSql = ` AND $cursor=coalesce((
+  SELECT e.id FROM events e WHERE e.run_id=r.id AND e.id>b.cursor AND e.type IN (${projectedTypesSql})
+  ORDER BY e.id DESC LIMIT 1),b.cursor)`;
+export type OutputCursor = { cursor: number; base: number; baseline: string };
+export type Projection = {
+  messages: OutputMessage[];
+  updatedAt: number;
+  cursor: number;
+  base: number;
+  baseline: string;
+};
+export function replayOutput(
+  db: { prepare(sql: string): StatementSync },
+  runId: string,
+): Projection {
+  const row = db
+    .prepare('SELECT cursor,payload FROM run_output_baselines WHERE run_id=?')
+    .get(runId);
+  if (!row) throw new Fault('run_not_found', 'Response not found.', 404);
+  const base = Number(row.cursor),
+    baseline = String(row.payload);
+  let messages = JSON.parse(baseline) as OutputMessage[],
+    cursor = base,
+    updatedAt = 0;
+  for (const event of db
+    .prepare(
+      `SELECT id,type,time,payload FROM events WHERE run_id=? AND id>? AND type IN (${projectedTypesSql}) ORDER BY id`,
+    )
+    .iterate(runId, base)) {
+    messages = projectOutput(messages, {
+      type: event.type as RunEventType,
+      data: JSON.parse(String(event.payload)),
+    });
+    cursor = Number(event.id);
+    updatedAt = Number(event.time);
+  }
+  return { messages, cursor, base, baseline, updatedAt };
+}
 export const isOutputEvent = (type: string) =>
   (outputEventTypes as readonly string[]).includes(type);
 

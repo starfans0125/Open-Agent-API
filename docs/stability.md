@@ -323,6 +323,21 @@ with the run ID rather than suggesting a retry; `GET /v1/runs/:id` reports
 This protects the gateway's own handoff and checkpoint, not external provider billing or
 exactly-once delivery across a crash. Incremental text writes precede this checkpoint.
 
+Streamed text has its own durable boundary. Opening an item and appending its deltas wait
+for the writer without blocking the gateway. Readers are notified only after the exact event
+IDs, order and contents are committed. On a lost acknowledgement the gateway checks those
+rows; only a proven rollback permits another local append. An unresolved append or standalone
+item completion reports `effect_outcome_unknown` and `output_checkpoint_confirmed: false`
+on the run inspector. It does not prompt the worker again. Cancellation stops new text;
+already accepted text drains before the terminal event. Process exit can still lose text
+that had not reached SQLite.
+
+Buffered text counts toward the existing run output limit. Large bursts yield between batches
+of at most 1,024 deltas without combining their public events. Progress, approval and caller-tool
+frames wait behind preceding text; at most 64 such frames and 1 MiB of their JSON can wait per
+run. Exceeding either bound stops the producer with `node_backpressure`. A registered approval
+waiting for a user decision does not occupy this buffer.
+
 The input journal rolls back abandoned materialization even after restart, independently of
 retention. It records deletion before unlinking and keeps the receipt until absence is confirmed.
 It does not sweep unmarked files. In particular, an empty filesystem entry left before the first

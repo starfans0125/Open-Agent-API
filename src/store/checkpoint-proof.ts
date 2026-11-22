@@ -1,8 +1,10 @@
 import type { StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
+import { outputCursorSql, type OutputCursor } from './output.js';
 
 type Evidence =
   | 'model'
+  | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
 const common = ` FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
@@ -29,6 +31,12 @@ const terminalProof =
     AND NOT EXISTS(SELECT 1 FROM json_each($approvals) j WHERE NOT EXISTS(
       SELECT 1 FROM approvals a WHERE a.id=json_extract(j.value,'$[0]') AND a.run_id=r.id AND a.owner=r.owner AND a.payload=json_extract(j.value,'$[1]')))`;
 const modelProof = 'SELECT 1 AS model_confirmed' + common;
+const outputProof =
+  'SELECT 1 AS output_snapshot_confirmed' +
+  common +
+  ' AND EXISTS(SELECT 1 FROM run_output_baselines b WHERE b.run_id=r.id AND b.cursor=$base AND b.payload=$baseline' +
+  outputCursorSql +
+  ')';
 
 /** Freeze the intended values; later verification is one read snapshot, never a write. */
 export const encodeCheckpointEvents = (events: RunEvent[]) =>
@@ -51,7 +59,14 @@ export function checkpointProof(
   events: string,
   evidence: Evidence,
 ) {
-  const sql = evidence === 'model' ? modelProof : 'step' in evidence ? stepProof : terminalProof;
+  const sql =
+    evidence === 'model'
+      ? modelProof
+      : 'output' in evidence
+        ? outputProof
+        : 'step' in evidence
+          ? stepProof
+          : terminalProof;
   const facts: Record<string, string | number> = {
     run: run.id,
     owner: run.owner,
@@ -79,6 +94,9 @@ export function checkpointProof(
     facts.step = evidence.step.id;
     facts.stepPayload = JSON.stringify(evidence.step);
     facts.artifacts = JSON.stringify(evidence.artifacts);
+  } else if ('output' in evidence) {
+    const { cursor, base, baseline } = evidence.output;
+    Object.assign(facts, { cursor, base, baseline });
   } else {
     facts.steps = JSON.stringify(evidence.steps.map((s) => [s.id, JSON.stringify(s)]));
     facts.approvals = JSON.stringify(evidence.approvals ? [...evidence.approvals] : []);

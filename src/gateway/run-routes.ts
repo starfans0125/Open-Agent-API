@@ -215,11 +215,13 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     return {
       response: responseObject(run),
       status: run.status,
-      ...(issue?.boundary === 'model'
-        ? { model_checkpoint_confirmed: false }
-        : issue
-          ? { terminal_commit_confirmed: false }
-          : {}),
+      ...(issue?.boundary === 'output'
+        ? { output_checkpoint_confirmed: false }
+        : issue?.boundary === 'model'
+          ? { model_checkpoint_confirmed: false }
+          : issue
+            ? { terminal_commit_confirmed: false }
+            : {}),
       error: run.error,
       route: run.route,
       steps: store.steps(run.id),

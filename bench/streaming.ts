@@ -30,6 +30,10 @@ const sources: Record<string, string> = {};
 for (const file of [
   'src/store/store.ts',
   'src/store/output.ts',
+  'src/store/output-batch.ts',
+  'src/store/output-publication.ts',
+  'src/store/file-writer.ts',
+  'src/kernel/text-sink.ts',
   'src/kernel/kernel.ts',
   'src/gateway/server.ts',
   'src/gateway/protocol.ts',
