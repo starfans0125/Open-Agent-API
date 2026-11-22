@@ -1,0 +1,19 @@
+# Open Agent API
+
+> An Apache-2.0, self-hosted gateway for calling published agents from existing SDK clients. It exposes agent discovery, task runs, and operator approvals, not just model inference.
+
+The public website is documentation, not a hosted inference endpoint. Start a local gateway and use a caller key restricted to the agents and operations you need. The quickstart uses a deterministic offline agent and does not need a model account. The source docs track main; use the matching Git tag when checking a released binary.
+
+## Get started
+
+- [Quickstart](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/quickstart.md): Start a gateway and call the offline sample.
+- [Installation](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/install.md): Source, native release, and container options.
+- [Published releases](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases): Download released builds and check the assets for your platform.
+- [Chinese quickstart](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/zh-CN/quickstart.md): Chinese-language setup and first call.
+
+## API and integration
+
+- [Protocol](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/protocol.md): Compatible endpoints, run status, approvals, and artifacts.
+- [Security model](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/security-model.md): Credential scopes, caller isolation, and operator responsibilities.
+- [Stdio MCP bundle v0.0.64](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/mcp-open-agent-api-v0.0.64): Installable local bridge for MCP clients.
+- [Runnable cookbook](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/examples/cookbook/README.md): Integration examples for operating a local gateway.
