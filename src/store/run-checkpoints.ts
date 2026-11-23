@@ -1,7 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type Run, type RunEvent } from '../core/contracts.js';
-import { ElapsedRunDeadline, Fault, checkAbort } from '../core/util.js';
+import { ElapsedRunDeadline, Fault, checkAbort, id } from '../core/util.js';
 import {
   checkpointProof,
   encodeCheckpointEvents,
@@ -134,6 +134,8 @@ export class RunCheckpoints {
     next.error = null;
     delete next.checkpoint.suspension;
     next.checkpoint.deadlineAt = deadlineAt;
+    // Rolled-back SQLite row IDs can be reused. Mint once per admission, not per local write retry.
+    next.checkpoint.startReceipt = id('start');
     return this.write(live, next, source, [], {
       guard: this.guard(live, signal, deadlineAt),
       signal,

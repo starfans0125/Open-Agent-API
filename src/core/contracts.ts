@@ -288,6 +288,8 @@ export const terminal = (s: RunStatus) =>
   ['completed', 'failed', 'cancelled', 'interrupted', 'incomplete'].includes(s);
 /** Model-turn timings live in checkpoints for derived timelines; times are epoch milliseconds. */
 export type Checkpoint = {
+  /** Private identity of the last admitted start; legacy snapshots need no migration. */
+  startReceipt?: string;
   modelIdentity?: string;
   media?: { kind: 'image' | 'document' | 'audio' | 'video'; format: string; mime: string };
   durability?: { deadlineAt: number; attempts: number; maxAttempts: number };

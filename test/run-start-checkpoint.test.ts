@@ -5,6 +5,8 @@ import test, { type TestContext } from 'node:test';
 import type { RunEvent } from '../src/core/contracts.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
+import { responseObject } from '../src/kernel/response-object.js';
+import { RunCheckpoints } from '../src/store/run-checkpoints.js';
 import { agent, FixtureModel, principal, setup, token, secondToken, waitFor } from './helpers.js';
 
 const io = () =>
@@ -80,12 +82,14 @@ for (const mode of [
       lost = false,
       readable = ['committed', 'rolled-back', 'open-rollback'].includes(mode);
     const rolledBack = mode === 'rolled-back' || mode.endsWith('rollback');
-    db.function('watch_start', () => {
+    const attempts: string[] = [];
+    db.function('watch_start', (receipt) => {
+      attempts.push(String(receipt));
       if (!lost) armed = true;
       return 1;
     });
     db.exec(
-      "CREATE TEMP TRIGGER watch_start AFTER INSERT ON events WHEN NEW.type='response.in_progress' BEGIN SELECT watch_start(); END",
+      "CREATE TEMP TRIGGER watch_start AFTER INSERT ON events WHEN NEW.type='response.in_progress' BEGIN SELECT watch_start((SELECT json_extract(payload,'$.checkpoint.startReceipt') FROM runs WHERE id=NEW.run_id)); END",
     );
     t.mock.method(db, 'exec', (sql: string) => {
       if (sql === 'COMMIT' && armed) {
@@ -166,6 +170,10 @@ for (const mode of [
     assert.equal(s.driver.calls, f.dispatched());
     assert.equal(saved.usage?.total_tokens ?? 0, cancelled ? 0 : 15);
     assert.equal(starts.length, mode === 'cancel-rollback' ? 0 : 1);
+    assert.equal(new Set(attempts).size, 1);
+    assert.match(attempts[0]!, /^start_[a-f0-9]{32}$/);
+    assert.equal(saved.checkpoint.startReceipt, starts.length ? attempts[0] : undefined);
+    assert.ok(!JSON.stringify(starts).includes(attempts[0]!));
     assert.deepEqual(f.observed, starts);
     if (starts.length) {
       const payload = starts[0]!.data.response as {
@@ -396,6 +404,55 @@ test('a refused start transaction rolls back without a phantom start event', asy
   assert.equal(f.dispatched(), 0);
   assert.equal(f.observed.length, 0);
   assert.ok(!f.s.store.history(f.id()).some((e) => e.type === 'response.in_progress'));
+});
+
+test('a separate admission reusing a rolled-back event ID in the same millisecond is not our start', async (t) => {
+  const f = await fixture(t),
+    { s } = f,
+    db = s.store.db,
+    exec = db.exec.bind(db),
+    at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  let armed = false,
+    replaced = false;
+  db.function('another_start', () => {
+    if (!replaced) armed = true;
+    return 1;
+  });
+  db.exec(
+    "CREATE TEMP TRIGGER another_start AFTER INSERT ON events WHEN NEW.type='response.in_progress' BEGIN SELECT another_start(); END",
+  );
+  t.mock.method(db, 'exec', (sql: string) => {
+    if (sql !== 'COMMIT' || !armed) return exec(sql);
+    armed = false;
+    replaced = true;
+    exec('ROLLBACK');
+    // A different admission reads only the durable queue and registers itself. SQLite can reuse
+    // the original uncommitted event ID, and its public payload and time are identical.
+    const competing = s.store.queuedRun(f.id())!;
+    const deadline =
+      at +
+      s.store.bundle(competing.owner, competing.agentId, competing.digest).agent.limits.timeoutMs;
+    const itsProof = RunCheckpoints.prototype.startRun.call(
+      s.store.runCheckpoints,
+      competing,
+      deadline,
+      new AbortController().signal,
+      (view) => ({ type: 'response.in_progress', data: { response: responseObject(view) } }),
+    );
+    assert.ok(typeof itsProof === 'function' && itsProof());
+    s.store.runCheckpoints.release(competing);
+    throw io();
+  });
+  const r = await f.post();
+  assert.ok(replaced);
+  assert.equal(r.status, 409);
+  assert.equal((await r.json()).error.run_id, f.id());
+  assert.equal(f.dispatched(), 0);
+  assert.equal(f.observed.length, 1);
+  assert.equal(s.store.history(f.id()).filter((e) => e.type === 'response.in_progress').length, 1);
+  assert.equal(s.store.run(f.id()).status, 'in_progress');
+  assert.equal(s.auth.keyUsage(f.key).activeRuns, 1);
 });
 
 test('an uncertain start never streams an unconfirmed lifecycle event or runs its producer', async (t) => {

@@ -313,6 +313,8 @@ does not finalize that other generation; observers get an unconfirmed outcome fo
 
 Starting or readmitting a queued run also waits cooperatively for the writer. The gateway
 checks the queued snapshot, listing and event cursor before recording `response.in_progress`.
+A private attempt ID distinguishes separate admissions even if SQLite reuses a rolled-back
+event ID in the same millisecond. Retries of the same local transition keep the same attempt ID.
 The first worker is not dispatched until the new snapshot, listing and exact start event
 are confirmed. A lost COMMIT acknowledgement is read back, not treated as a failed run;
 only a proven rollback allows retrying the local transition. During unresolved readback the
