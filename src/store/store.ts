@@ -14,6 +14,7 @@ import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
 import { LIMITS } from '../core/limits.js';
 import { modelTimelineHead, saveSummary, writeStatus } from './run-snapshot.js';
+import { readRun } from './run-read.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
 import {
@@ -32,7 +33,8 @@ import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
-import { ModelTurns, type ModelCommit } from './model-turns.js';
+import { ModelTurns } from './model-turns.js';
+import { RunCheckpoints, type RunCheckpointCommit } from './run-checkpoints.js';
 import {
   batchStepRows,
   checkFailedStep,
@@ -149,6 +151,7 @@ export class Store {
   readonly fileWriter: FileWriter;
   private readonly outputWrites: OutputPublications;
   readonly modelTurns: ModelTurns;
+  readonly runCheckpoints: RunCheckpoints;
   readonly terminalPublications: TerminalPublications;
   readonly provisionalInputs: ProvisionalInputs;
   readonly events = new EventEmitter();
@@ -190,9 +193,10 @@ export class Store {
         this.notices.publish(batch.map((value) => ({ name: run.id, value })));
       },
     );
-    this.modelTurns = new ModelTurns(this, (next, events, model) =>
-      this.record(next, events, {}, true, model),
+    this.runCheckpoints = new RunCheckpoints(this, (next, events, checkpoint) =>
+      this.record(next, events, { final: checkpoint.final }, true, checkpoint),
     );
+    this.modelTurns = new ModelTurns(this.runCheckpoints);
     this.terminalPublications = new TerminalPublications(this, (issue) => {
       this.projections.delete(issue.runId);
       this.eventRing.delete(issue.runId);
@@ -565,22 +569,15 @@ export class Store {
    * found so its existence is not revealed. Omitting `subject` means every subject of the owner.
    */
   run(runId: string, owner?: string, subject?: string): Run {
-    const row = this.prepare('SELECT owner,subject,payload FROM runs WHERE id=?').get(runId) as
-      Row | undefined;
-    if (!row) throw new Fault('run_not_found', 'Response not found.', 404);
-    if (
-      (owner !== undefined && row.owner !== owner) ||
-      (subject !== undefined && row.subject !== subject)
-    )
-      throw new Fault('run_not_found', 'Response not found.', 404);
-    this.rememberOwner(runId, String(row.owner));
-    const run = JSON.parse(row.payload as string) as Run;
-    run.subject = String(row.subject ?? LEGACY_SUBJECT);
-    const projection = this.output(runId);
-    run.output = projection.messages.map((m) => ({ ...m }));
-    run.updatedAt = Math.max(run.updatedAt, projection.updatedAt);
-    return run;
+    return readRun(this, runId, this.runProjection, { owner, subject });
   }
+  queuedRun(id: string): Run | undefined {
+    return readRun(this, id, this.runProjection, 'admission');
+  }
+  private runProjection = (id: string, owner: string) => {
+    this.rememberOwner(id, owner);
+    return this.output(id);
+  };
   runIdentity(runId: string, owner: string, subject?: string) {
     const row = this.prepare('SELECT agent_id,status,subject FROM runs WHERE id=? AND owner=?').get(
       runId,
@@ -1031,18 +1028,18 @@ export class Store {
     return this.outputWrites.append(run, events);
   }
   checkpointOutput(run: Run, events: EventInput[]) {
-    return this.modelTurns.sealOutput(run, events, this.outputWrites.fence(run.id));
+    return this.runCheckpoints.sealOutput(run, events, this.outputWrites.fence(run.id));
   }
   private record(
     run: Run,
     specs: EventInput[],
     options: CheckpointOptions = {},
     writerOwned = false,
-    model?: ModelCommit,
+    checkpoint?: RunCheckpointCommit,
   ): void {
     const { final, completion, reassign, stageAdmission, actions, committed } = options;
     this.terminalPublications.requireConfirmed(run.id);
-    if (hasUnconfirmedSteps(model?.live ?? run) && !options.tryLock)
+    if (hasUnconfirmedSteps(checkpoint?.live ?? run) && !options.tryLock)
       throw new UnconfirmedStepCommit();
     const owner = this.ownerOf(run.id);
     if (owner !== run.owner) throw new Fault('run_not_found', 'Response not found.', 404);
@@ -1085,9 +1082,9 @@ export class Store {
       run.updatedAt = result.updatedAt;
       run.artifactIds = result.artifactIds;
       if (completion?.usageDelta) run.usage = result.usage;
-      if (model) this.modelTurns.apply(model.live, result);
-      this.modelTurns.remember(model?.live ?? run, result, saved, summary);
-      this.outputWrites.remember(model?.live ?? run, saved);
+      if (checkpoint) this.runCheckpoints.apply(checkpoint.live, result);
+      this.runCheckpoints.remember(checkpoint?.live ?? run, result, saved, summary);
+      this.outputWrites.remember(checkpoint?.live ?? run, saved);
       if (options.tryLock) clearStepIssues(run);
       this.notices.publish([
         ...batch.map((event) => ({ name: run.id, value: event })),
@@ -1104,6 +1101,7 @@ export class Store {
       tryBeginWrite(this.db, Number(this.prepare('PRAGMA busy_timeout').get()!.timeout));
     else if (!writerOwned && !completion) this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (final && terminal(view.status)) this.runCheckpoints.guardQueuedTerminal(run);
       const enteringTerminal =
         final &&
         terminal(view.status) &&
@@ -1152,7 +1150,7 @@ export class Store {
       publishAdmission = stageAdmission?.();
       if (completion)
         commitStep(this, view, completion.step, saved, summary, events, completion.artifactIds);
-      else if (model) model.commit(view, saved, summary, events, publish);
+      else if (checkpoint) checkpoint.commit(view, saved, summary, events, publish);
       else if (final && terminal(view.status))
         this.terminalPublications.commit(
           view,
@@ -1528,7 +1526,7 @@ export class Store {
     }
   }
   close(): void {
-    this.modelTurns.stop();
+    this.runCheckpoints.stop();
     this.terminalPublications.close();
     this.provisionalInputs.close();
     delete this.stageWebhook;

@@ -311,6 +311,15 @@ If the receipt is superseded, the refused attempt may not overwrite newer step r
 or artifact references. If the durable caller, agent or turn itself changed, this process
 does not finalize that other generation; observers get an unconfirmed outcome for inspection.
 
+Starting or readmitting a queued run also waits cooperatively for the writer. The gateway
+checks the queued snapshot, listing and event cursor before recording `response.in_progress`.
+The first worker is not dispatched until the new snapshot, listing and exact start event
+are confirmed. A lost COMMIT acknowledgement is read back, not treated as a failed run;
+only a proven rollback allows retrying the local transition. During unresolved readback the
+response API reports `effect_outcome_unknown` with the run ID and the run inspector shows
+`run_start_confirmed: false`. An authorized cancellation stops dispatch without claiming
+that cancellation is durable. Shutdown leaves unstarted work in its durable queue.
+
 Kernel model turns use the same writer queue. Before sending, the gateway records the
 attempt and verifies that the durable run and the request handed to the worker still
 match. Cancellation while waiting prevents that send. Once a valid answer is ready

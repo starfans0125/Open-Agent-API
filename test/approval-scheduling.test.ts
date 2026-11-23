@@ -266,6 +266,67 @@ test('a parked kernel approval releases the only run slot without repeating its 
   }
 });
 
+test('readmission confirms its own start event and retains output and the approved step', async (t) => {
+  const s = await setup(
+    new FixtureModel((_agent, m) =>
+      m.some((x) => x.role === 'tool')
+        ? { text: 'done' }
+        : { text: 'before approval', calls: [{ id: 'guard', name: 'guarded', arguments: {} }] },
+    ),
+    { maxActiveRuns: 1, approvalTimeoutMs: 120_000 },
+  );
+  try {
+    let writes = 0,
+      armed = false,
+      lost = false;
+    const tool = installTool(s, 'guarded', true, async () => ({ value: ++writes }));
+    s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [tool] })));
+    const run = submit(s);
+    await parked(s, run.id);
+    await waitFor(() => s.kernel.stats().executing === 0);
+    const due = s.store.run(run.id).checkpoint.deadlineAt;
+    const db = s.store.db,
+      exec = db.exec.bind(db);
+    db.function('second_start', () => {
+      armed = true;
+      return 1;
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER second_start AFTER INSERT ON events WHEN NEW.type='response.in_progress' BEGIN SELECT second_start(); END",
+    );
+    t.mock.method(db, 'exec', (sql: string) => {
+      exec(sql);
+      if (sql === 'COMMIT' && armed && !lost) {
+        lost = true;
+        armed = false;
+        throw Object.assign(Error('start acknowledgement lost'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      }
+    });
+    s.kernel.decide(principal, run.id, s.store.approvals(run.id)[0]!.id, 'approve');
+    const done = await s.kernel.wait(run.id, false, AbortSignal.timeout(15_000));
+    assert.equal(done.status, 'completed');
+    assert.equal(lost, true);
+    assert.equal(writes, 1);
+    assert.equal(s.driver.calls, 2);
+    assert.equal(done.checkpoint.deadlineAt, due);
+    assert.equal(done.checkpoint.suspension, undefined);
+    const starts = s.store.history(run.id).filter((e) => e.type === 'response.in_progress');
+    assert.equal(starts.length, 2);
+    assert.ok(starts[1]!.id > starts[0]!.id);
+    const second = starts[1]!.data.response as {
+      output: { content: { text: string }[] }[];
+      usage: { total_tokens: number };
+    };
+    assert.equal(second.output[0]?.content[0]?.text, 'before approval');
+    assert.equal(second.usage.total_tokens, 15);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('parking waits for already running parallel tools before lending the run slot', async () => {
   const gate = Promise.withResolvers<void>();
   let slowCalls = 0,

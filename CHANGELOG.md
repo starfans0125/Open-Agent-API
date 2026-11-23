@@ -4,6 +4,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Queued and readmitted runs now confirm the stored start event before dispatch. Waiting for SQLite no longer blocks the gateway or prevents cancelling an attached start.
+
 ## 0.0.71 (2026-11-23)
 
 - Bundle the EverythingACP 0.3.1 conversion core. Generate ACP wrappers for non-ACP commands and mapped APIs with `oaa wrap`, then use the existing gateway and worker to control them. Managed descriptors pin the recipe, preserve machine input, and require explicit registration and enablement.

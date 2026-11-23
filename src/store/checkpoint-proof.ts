@@ -1,9 +1,11 @@
 import type { StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
-import { outputCursorSql, type OutputCursor } from './output.js';
+import { outputCursorSql, projectedTypesSql, type OutputCursor } from './output.js';
 
+export type StartCursor = { ordinal: string; cursor: number };
 type Evidence =
   | 'model'
+  | { start: StartCursor; event?: number }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
@@ -31,6 +33,16 @@ const terminalProof =
     AND NOT EXISTS(SELECT 1 FROM json_each($approvals) j WHERE NOT EXISTS(
       SELECT 1 FROM approvals a WHERE a.id=json_extract(j.value,'$[0]') AND a.run_id=r.id AND a.owner=r.owner AND a.payload=json_extract(j.value,'$[1]')))`;
 const modelProof = 'SELECT 1 AS model_confirmed' + common;
+// A fairness yield or explicit resume may start the same run again. Fence this admission,
+// not all starts in its history; unrelated progress and approval notifications may still arrive.
+const startFacts =
+  common +
+  `
+    AND r.rowid=$ordinal AND r.session_id=$session
+    AND ($cursor=0 OR EXISTS(SELECT 1 FROM events WHERE run_id=r.id AND id=$cursor))
+    AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=r.id AND e.id>$cursor AND e.id<>$start
+      AND e.type IN ('response.created','response.in_progress','run.queued','run.parked','run.requires_action',
+        'response.completed','response.cancelled','response.failed','response.incomplete','run.interrupted',${projectedTypesSql}))`;
 const outputProof =
   'SELECT 1 AS output_snapshot_confirmed' +
   common +
@@ -62,11 +74,15 @@ export function checkpointProof(
   const sql =
     evidence === 'model'
       ? modelProof
-      : 'output' in evidence
-        ? outputProof
-        : 'step' in evidence
-          ? stepProof
-          : terminalProof;
+      : 'start' in evidence
+        ? (evidence.event === undefined
+            ? 'SELECT 1 AS queued_confirmed'
+            : 'SELECT 1 AS start_confirmed') + startFacts
+        : 'output' in evidence
+          ? outputProof
+          : 'step' in evidence
+            ? stepProof
+            : terminalProof;
   const facts: Record<string, string | number> = {
     run: run.id,
     owner: run.owner,
@@ -79,7 +95,10 @@ export function checkpointProof(
     known: run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
     events,
   };
-  if (evidence === 'model')
+  if (evidence !== 'model' && 'start' in evidence) {
+    Object.assign(facts, evidence.start, { session: run.sessionId, start: evidence.event ?? 0 });
+  }
+  if (evidence === 'model' || 'start' in evidence)
     return (first?: number) =>
       first === undefined
         ? !!store.prepare(sql).get(facts)

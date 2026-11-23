@@ -97,14 +97,15 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'invoke');
   const boundary = rt.store.terminalPublications.issue(runId)?.boundary;
-  if (boundary === 'model' || boundary === 'output') rt.controllers.get(runId)?.abort();
+  const controller = rt.controllers.get(runId);
+  if (boundary === 'start' || boundary === 'model' || boundary === 'output') controller?.abort();
   rt.store.terminalPublications.requireConfirmed(runId);
   if (terminal(run.status)) return run;
-  if (run.status === 'queued') {
+  if (run.status === 'queued' && !rt.admission.starting.has(runId)) {
     rt.admission.finishParked(run, 'cancelled');
     return run;
   }
-  if (run.checkpoint.suspension && !rt.admission.tasks.has(runId)) {
+  if (run.checkpoint.suspension && !controller && !rt.admission.tasks.has(runId)) {
     rt.admission.finishParked(
       run,
       'cancelled',
@@ -114,7 +115,6 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
     return run;
   }
   const task = rt.admission.tasks.get(runId);
-  const controller = rt.controllers.get(runId);
   // 进行中却不在本进程执行（数据不一致，或别的进程持有它）：明确拒绝，而不是假装已受理。
   if (!task && !controller)
     throw new Fault(
@@ -123,7 +123,9 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
       409,
     );
   controller?.abort();
-  await task;
+  // A synchronous start observer can cancel before Admission.pump has installed its task.
+  await (task ?? Promise.resolve().then(() => rt.admission.tasks.get(runId)));
+  rt.store.terminalPublications.requireConfirmed(runId);
   return rt.store.run(runId, principal.owner, visibleSubject(principal));
 }
 export function resume(

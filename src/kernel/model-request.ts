@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Work } from '../core/contracts.js';
-import { ModelPersistenceFailure } from '../store/model-turns.js';
+import { CheckpointPersistenceFailure } from '../store/run-checkpoints.js';
 
 type ModelWork = Extract<Work, { kind: 'model' }>;
 function fingerprint(work: ModelWork, encoded?: string) {
@@ -32,7 +32,7 @@ export function bindModelRequest(request: ModelWork, encodedMessages: string) {
       /* A changed or non-serializable request cannot be sent. */
     }
     if (!valid)
-      throw new ModelPersistenceFailure(
+      throw new CheckpointPersistenceFailure(
         'The model request changed before handoff. No work was sent.',
       );
   };

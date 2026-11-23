@@ -23,7 +23,8 @@ import { classifyFailure, terminalEventType } from './run-state.js';
 import { isFallbackExempt } from '../core/errors.js';
 import { agentFallbackChain, routeInspector, toTopologyHint } from './fallback.js';
 import { RunTextSink } from './text-sink.js';
-import { ModelPersistenceFailure } from '../store/model-turns.js';
+import { CheckpointPersistenceFailure } from '../store/run-checkpoints.js';
+import { PendingTerminalCommit } from '../store/terminal-publication.js';
 import { validateMediaOutput } from './media-output.js';
 import { boundApprovalDetail, recordProgress } from './agent-events.js';
 import type { KernelRuntime } from './runtime.js';
@@ -44,10 +45,8 @@ import {
 import { imageDemand } from './images.js';
 import { releaseRun } from './lifecycle.js';
 
-export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run): Promise<void> {
-  const run = preloaded ?? rt.store.run(runId);
-  delete run.checkpoint.suspension;
-  const bundle = rt.store.bundle(run.owner, run.agentId, run.digest);
+export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle): Promise<void> {
+  const runId = run.id;
   const agent: AgentDefinition = {
     ...bundle.agent,
     model: run.route.model,
@@ -65,7 +64,8 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
     },
   };
   const orchestration = orchestrationMode(run, agent);
-  run.checkpoint.deadlineAt ??=
+  const deadlineAt =
+    run.checkpoint.deadlineAt ??
     run.checkpoint.durability?.deadlineAt ??
     Date.now() +
       Math.min(
@@ -74,14 +74,14 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
           ? (agent.orchestration?.timeoutMs ?? ORCHESTRATION_PROFILES[orchestration].timeoutMs)
           : Infinity,
       );
-  let timedOut = Date.now() >= run.checkpoint.deadlineAt;
+  let timedOut = Date.now() >= deadlineAt;
   if (timedOut) controller.abort();
   const timer = setTimeout(
     () => {
       timedOut = true;
       controller.abort();
     },
-    Math.max(0, run.checkpoint.deadlineAt - Date.now()),
+    Math.max(0, deadlineAt - Date.now()),
   );
   let nativeApprovalMs = 0;
   let activeApprovals = 0;
@@ -91,6 +91,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
   let eventError: Fault | undefined;
   let modelPending = false;
   let releaseCommitted = true;
+  let started = false;
   const writer = new RunTextSink(
     rt.store,
     run,
@@ -224,13 +225,20 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
     }
   };
   try {
-    rt.store.modelTurns.track(run);
-    run.status = 'in_progress';
-    run.error = null;
-    rt.store.checkpoint(run, [], (view) => ({
-      type: 'response.in_progress',
-      data: { response: responseObject(view) },
-    }));
+    rt.admission.starting.add(runId);
+    const preparing = rt.store.runCheckpoints.startRun(
+      run,
+      deadlineAt,
+      controller.signal,
+      (view) => ({
+        type: 'response.in_progress',
+        data: { response: responseObject(view) },
+      }),
+    );
+    const confirmed = typeof preparing === 'function' ? preparing : await preparing;
+    if (!confirmed()) throw rt.store.terminalPublications.detachedRun(runId, 'start');
+    started = true;
+    rt.admission.starting.delete(runId);
     checkAbort(controller.signal);
     // Structured output: each pass is one try at the final answer; a rejected answer goes back to the
     // agent for a correction round (structured-output.ts) and the pass repeats.
@@ -335,6 +343,11 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
       isWriteUnavailable,
     );
   } catch (error) {
+    if (!started && (rt.closing() || error instanceof PendingTerminalCommit)) {
+      // Do not finalize an unstarted queue entry during shutdown, or another generation's checkpoint.
+      releaseCommitted = false;
+      return;
+    }
     // Text accepted before cancellation or a worker error precedes any terminal event.
     const draining = writer.flush();
     if (draining) await draining;
@@ -383,6 +396,7 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
             )
           : faultOf(error));
     if (
+      started &&
       !suspended &&
       !eventError &&
       !timedOut &&
@@ -451,11 +465,13 @@ export async function execute(rt: KernelRuntime, runId: string, preloaded?: Run)
     );
     writer.close();
   } finally {
+    rt.admission.starting.delete(runId);
     rt.store.modelTurns.release(run);
+    rt.store.runCheckpoints.release(run);
     clearTimeout(timer);
     controller.abort();
     rt.controllers.delete(runId);
-    if (!releaseCommitted) rt.hub.releaseRun(run.id);
+    if (!releaseCommitted) rt.hub.releaseRun(runId);
     else if (!run.checkpoint.suspension) {
       releaseRun(rt, run);
     }
@@ -474,7 +490,7 @@ export function fallBackToNextAgent(rt: KernelRuntime, run: Run, fault: Fault): 
     !chain.length ||
     fault.uncertain ||
     run.checkpoint.byok ||
-    fault instanceof ModelPersistenceFailure
+    fault instanceof CheckpointPersistenceFailure
   )
     return false;
   if (isFallbackExempt(fault.code)) return false;

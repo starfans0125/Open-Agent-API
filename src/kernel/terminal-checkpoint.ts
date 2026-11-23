@@ -23,6 +23,7 @@ export async function commitTerminal(
         // A storage error may have been reported after the commit became durable.
         const saved = rt.store.run(run.id);
         if (terminal(saved.status)) {
+          rt.store.runCheckpoints.guardQueuedTerminal(run);
           Object.assign(run, saved);
           return true;
         }

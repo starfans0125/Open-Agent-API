@@ -376,7 +376,7 @@ test('an uncontended native item seal leaves a legal following frame on the imme
     output: [],
   };
   s.store.createRun(run);
-  s.store.modelTurns.track(run);
+  s.store.runCheckpoints.track(run);
   try {
     s.store.checkpoint(run, []);
     const sink = new RunTextSink(
@@ -399,7 +399,7 @@ test('an uncontended native item seal leaves a legal following frame on the imme
     );
     assert.equal(s.store.run(run.id).output[0]?.status, 'completed');
   } finally {
-    s.store.modelTurns.release(run);
+    s.store.runCheckpoints.release(run);
   }
 });
 

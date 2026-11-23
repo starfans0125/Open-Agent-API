@@ -2,9 +2,10 @@
  * 准入与运行槽：排队、运行槽计数（含委托借出与领回）、停车表与唤醒定时器、占用采样与排队估计。
  * 由 Kernel 持有；需要的内核能力经 AdmissionRuntime 显式传入。
  */
-import type { Run } from '../core/contracts.js';
+import type { AgentBundle, Run } from '../core/contracts.js';
+import { Fault } from '../core/util.js';
 import type { Store } from '../store/store.js';
-import { WebhookCaptureUnavailable } from '../store/checkpoint.js';
+import { WebhookCaptureUnavailable, isWriteUnavailable } from '../store/checkpoint.js';
 import { PendingTerminalCommit } from '../store/terminal-publication.js';
 import type { NodeHub } from '../fabric/network.js';
 import { responseObject } from './response-object.js';
@@ -20,14 +21,19 @@ export interface AdmissionRuntime {
   readonly limits: KernelLimits;
   closing(): boolean;
   /** 启动一次执行（内核主流程）。 */
-  execute(runId: string, preloaded?: Run): Promise<void>;
+  execute(run: Run, bundle: AgentBundle): Promise<void>;
   releaseRun(run: Run): void;
 }
 
 export class Admission {
   readonly tasks = new Map<string, Promise<void>>();
+  /** These slots own a queued run until its start or failure is durable. */
+  readonly starting = new Set<string>();
   readonly parked = new Map<string, NodeJS.Timeout | undefined>();
   private readonly retrying = new Map<string, boolean>();
+  private readonly unreadable = new Set<string>();
+  private readWake?: NodeJS.Timeout;
+  private readDelay = 20;
   queue: string[] = [];
   /**
    * 占用运行槽的运行数。不变量：执行中的运行数 = active + 借出运行槽的父运行数；
@@ -175,7 +181,7 @@ export class Admission {
     const deferred: string[] = [];
     while (this.active < this.rt.limits.maxActiveRuns && this.queue.length) {
       const runId = this.queue.shift()!;
-      if (this.tasks.has(runId)) {
+      if (this.tasks.has(runId) || this.unreadable.has(runId)) {
         deferred.push(runId);
         continue;
       }
@@ -183,13 +189,39 @@ export class Admission {
         deferred.push(runId);
         continue;
       }
-      const queuedRun = this.rt.store.run(runId);
-      if (queuedRun.status !== 'queued') continue;
+      let queuedRun: Run, bundle: AgentBundle;
+      try {
+        const queued = this.rt.store.queuedRun(runId);
+        if (!queued) continue;
+        queuedRun = queued;
+        bundle = this.rt.store.bundle(queued.owner, queued.agentId, queued.digest);
+        if (bundle?.digest !== queued.digest || bundle.agent?.id !== queued.agentId) {
+          this.rt.store.terminalPublications.detachedRun(runId, 'start');
+          continue;
+        }
+      } catch (error) {
+        if (isWriteUnavailable(error)) {
+          // A failed read has sent no work. Retry admission, not execution, without holding a slot.
+          this.deferRead(runId);
+          deferred.push(runId);
+          continue;
+        }
+        if (
+          error instanceof SyntaxError ||
+          (error instanceof Fault &&
+            ['agent_not_found', 'run_not_found', 'invalid_output_event'].includes(error.code)) ||
+          (error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR')
+        ) {
+          this.rt.store.terminalPublications.detachedRun(runId, 'start');
+          continue;
+        }
+        throw error;
+      }
       this.clearParked(runId);
       this.active++;
       const key = this.runKey(runId, queuedRun);
       this.admitted.set(runId, { at: Date.now(), key });
-      const p = this.rt.execute(runId, queuedRun).finally(() => {
+      const p = this.rt.execute(queuedRun, bundle).finally(() => {
         this.active--;
         if (this.tasks.get(runId) === p) this.tasks.delete(runId);
         this.recordOccupancy(runId);
@@ -199,6 +231,22 @@ export class Admission {
       this.tasks.set(runId, p);
     }
     for (const runId of deferred) this.enqueue(runId);
+  }
+  private deferRead(id: string) {
+    this.unreadable.add(id);
+    if (this.readWake || this.rt.closing()) return;
+    this.readWake = setTimeout(() => {
+      this.readWake = undefined;
+      this.unreadable.clear();
+      this.pump();
+      if (!this.readWake) this.readDelay = 20;
+    }, this.readDelay).unref();
+    this.readDelay = Math.min(1000, this.readDelay * 2);
+  }
+  stopAdmissionReads() {
+    clearTimeout(this.readWake);
+    this.readWake = undefined;
+    this.unreadable.clear();
   }
   /** 入队；已经在队列里的运行不重复入队。 */
   enqueue(runId: string): void {

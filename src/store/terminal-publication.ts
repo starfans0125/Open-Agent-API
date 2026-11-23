@@ -11,12 +11,13 @@ import { alignSummaryScope } from './run-snapshot.js';
 import type { Approval } from './approval-rows.js';
 
 type Outcome = 'committed' | 'absent' | 'stopped';
+export type CheckpointBoundary = 'model' | 'output' | 'start';
 export const terminalNotice = (id: string) => 'terminal-unconfirmed:' + id;
 export class PendingTerminalCommit extends UnconfirmedRunCommit {
   constructor(
     id: string,
     readonly settlement: Promise<Outcome>,
-    readonly boundary: 'terminal' | 'model' | 'output' | 'detached' = 'terminal',
+    readonly boundary: 'terminal' | CheckpointBoundary | 'detached' = 'terminal',
   ) {
     super(id);
   }
@@ -45,7 +46,7 @@ export class TerminalPublications {
     return this.pending.get(id)?.issue ?? this.detached.get(id);
   }
   /** A live execution no longer owns this database generation. Inspection is still available. */
-  detachedRun(id: string, boundary: 'model' | 'output' | 'detached' = 'detached') {
+  detachedRun(id: string, boundary: CheckpointBoundary | 'detached' = 'detached') {
     const held = this.issue(id);
     if (held) return held;
     const fault = new PendingTerminalCommit(id, Promise.resolve('stopped'), boundary);
@@ -61,7 +62,7 @@ export class TerminalPublications {
   }
   hold(
     id: string,
-    boundary: 'terminal' | 'model' | 'output',
+    boundary: 'terminal' | CheckpointBoundary,
     inspect: Receipt['inspect'],
     publish: () => void,
   ): PendingTerminalCommit {

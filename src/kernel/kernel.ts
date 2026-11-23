@@ -59,7 +59,7 @@ export class Kernel {
       hub,
       limits,
       closing: () => this.closing,
-      execute: (runId, preloaded) => execute(this.rt, runId, preloaded),
+      execute: (run, bundle) => execute(this.rt, run, bundle),
       releaseRun: (run) => releaseRun(this.rt, run),
     });
     this.rt = {
@@ -219,8 +219,9 @@ export class Kernel {
   }
   async close(): Promise<void> {
     this.closing = true;
+    this.admission.stopAdmissionReads();
     this.store.fileWriter.stopCheckpoints();
-    this.store.modelTurns.stop();
+    this.store.runCheckpoints.stop();
     this.store.terminalPublications.stop();
     for (const c of this.controllers.values()) c.abort();
     await Promise.allSettled(this.admission.tasks.values());
