@@ -522,6 +522,109 @@ test('a failed scheduling checkpoint cannot release an uncommitted run back into
   }
 });
 
+for (const mode of ['commit', 'rollback', 'damaged-restart'] as const)
+  test('a fairness registration must settle before lending its slot: ' + mode, async (t) => {
+    const gate = Promise.withResolvers<void>(),
+      order: string[] = [];
+    const model = new FixtureModel(async (def, messages) => {
+      if (def.id === 'agent/quick') {
+        order.push('quick');
+        return { text: 'quick' };
+      }
+      if (messages.some((m) => m.role === 'tool')) {
+        order.push('final');
+        return { text: 'finished' };
+      }
+      order.push('plan');
+      await gate.promise;
+      return { calls: calls(1) };
+    });
+    const s = await setup(model, { maxActiveRuns: 1 });
+    t.after(() => s.cleanup());
+    const handler: LocalHandler = async () => {
+      order.push('tool');
+      return { value: 1 };
+    };
+    publish(s, [tool(s, 'lookup', handler)]);
+    const long = submit(s);
+    await waitFor(() => order.length === 1);
+    const quick = submit(s, 'agent/quick');
+    const db = s.store.db,
+      exec = db.exec.bind(db),
+      prepare = s.store.prepare.bind(s.store);
+    let armed = false,
+      lost = false,
+      readable = false;
+    const io = () =>
+      Object.assign(Error('fixture: fairness receipt unavailable'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    db.function('fair_published', () => {
+      if (!lost) armed = true;
+      return 1;
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER fairness_receipt AFTER INSERT ON events WHEN NEW.type='run.queued' AND json_extract(NEW.payload,'$.reason')='fairness' BEGIN SELECT fair_published(); END",
+    );
+    t.mock.method(db, 'exec', (sql: string) => {
+      if (sql !== 'COMMIT' || !armed) return exec(sql);
+      armed = false;
+      lost = true;
+      exec(mode === 'rollback' ? 'ROLLBACK' : 'COMMIT');
+      if (mode === 'damaged-restart')
+        db.prepare("UPDATE events SET payload='{}' WHERE run_id=? AND type='run.queued'").run(
+          long.id,
+        );
+      throw io();
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (!readable && lost && sql.startsWith('SELECT 1 AS suspension_confirmed')) throw io();
+      return prepare(sql);
+    });
+    gate.resolve();
+    await waitFor(() => lost);
+    await assert.rejects(s.kernel.wait(long.id, false, AbortSignal.timeout(5000)), {
+      code: 'effect_outcome_unknown',
+    });
+    assert.deepEqual(order, ['plan']);
+    assert.equal(s.kernel.stats().executing, 1);
+    if (mode === 'damaged-restart') {
+      await s.app.close();
+      const g = await createGateway(
+        s.config,
+        new WorkerRuntime(s.runtime.config, s.runtime.handlers, new Map([['fixture', model]])),
+      );
+      try {
+        await g.listen();
+        await assert.rejects(g.kernel.wait(long.id, false, AbortSignal.timeout(5000)), {
+          code: 'effect_outcome_unknown',
+        });
+        assert.equal(
+          (await g.kernel.wait(quick.id, false, AbortSignal.timeout(5000))).status,
+          'completed',
+        );
+        assert.deepEqual(order, ['plan', 'quick']);
+      } finally {
+        await g.app.close();
+      }
+      return;
+    }
+    readable = true;
+    await waitFor(() => !s.store.terminalPublications.issue(long.id));
+    assert.equal(
+      (await s.kernel.wait(long.id, false, AbortSignal.timeout(6000))).status,
+      'completed',
+    );
+    assert.deepEqual(order, ['plan', 'quick', 'tool', 'final']);
+    assert.equal(
+      s.store
+        .history(long.id)
+        .filter((e) => e.type === 'run.queued' && e.data.reason === 'fairness').length,
+      1,
+    );
+  });
+
 for (const api of ['responses', 'chat'] as const)
   test(`the official SDK ${api} stream follows one run across checkpoint readmission`, async () => {
     const gate = Promise.withResolvers<void>();

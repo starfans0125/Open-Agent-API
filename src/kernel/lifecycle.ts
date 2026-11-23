@@ -12,10 +12,18 @@ import { recoverDurable } from './durability.js';
 import { supportsReasoning } from '../fabric/model-pool.js';
 import { workflowAllowsChildRecovery } from '../store/task-workflows.js';
 import { delegateRecoveryBlock } from '../store/run-creation.js';
+import { registrationIsIntact } from '../store/parked-decisions.js';
 
 export function start(rt: KernelRuntime): void {
   recoverDurable(rt, (principal, id) => resume(rt, principal, id, undefined, 'automatic'));
   for (const run of rt.store.allRuns(['queued', 'requires_action'])) {
+    if (
+      rt.store.terminalPublications.issue(run.id) ||
+      (run.status === 'queued' && !registrationIsIntact(rt.store, run))
+    ) {
+      rt.auth()?.rejoinKeyRun(run.checkpoint.keyId, run.id);
+      continue;
+    }
     const blocked = delegateRecoveryBlock(rt.store, run);
     if (blocked || !workflowAllowsChildRecovery(rt.store, run)) {
       finishOrphan(rt, run, blocked === 'unlinked');
@@ -108,7 +116,14 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
     decision.abort();
     controller?.abort();
   }
-  if (boundary === 'start' || boundary === 'model' || boundary === 'output') controller?.abort();
+  if (
+    boundary === 'start' ||
+    boundary === 'model' ||
+    boundary === 'output' ||
+    boundary === 'opening' ||
+    boundary === 'suspension'
+  )
+    controller?.abort();
   rt.store.terminalPublications.requireConfirmed(runId);
   if (wake) {
     await wake;
@@ -116,7 +131,12 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
     return rt.store.run(runId, principal.owner, visibleSubject(principal));
   }
   if (terminal(run.status)) return run;
-  if (run.status === 'queued' && !rt.admission.starting.has(runId)) {
+  if (
+    run.status === 'queued' &&
+    !controller &&
+    !rt.admission.tasks.has(runId) &&
+    !rt.admission.starting.has(runId)
+  ) {
     rt.admission.finishParked(run, 'cancelled');
     return run;
   }

@@ -43,6 +43,8 @@ import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
 import { ModelTurns } from './model-turns.js';
 import { RunCheckpoints, type RunCheckpointCommit } from './run-checkpoints.js';
+import { SuspensionWrites } from './suspension-writes.js';
+import { keepParkedOnRestart } from './parked-decisions.js';
 import {
   batchStepRows,
   checkFailedStep,
@@ -53,7 +55,7 @@ import {
   type UnprovedDispatch,
 } from './step-preparation.js';
 import { CommitNotifications, type CommitNotice } from './commit-notifications.js';
-import { terminalNotice, TerminalPublications } from './terminal-publication.js';
+import { afterRegistration, terminalNotice, TerminalPublications } from './terminal-publication.js';
 import {
   clearStepIssues,
   combinedUsage,
@@ -77,7 +79,6 @@ import {
   approvalRow,
   writeApprovalRow,
   changeApprovalRows,
-  keepParkedOnRestart,
   installApprovalIndexes,
   pendingWaiter,
   type Approval,
@@ -952,20 +953,8 @@ export class Store {
       });
     this.record(run, events, terminalOptions(run, final, failure));
   }
-  openApproval(run: Run, approval: Approval): void {
-    const previous = run.status;
-    run.status = 'requires_action';
-    try {
-      this.checkpointActions(
-        run,
-        [approval],
-        [{ type: 'run.requires_action', data: { approval } }],
-      );
-    } catch (error) {
-      run.status = previous;
-      throw error;
-    }
-  }
+  readonly openApproval = (...args: Parameters<SuspensionWrites['open']>) =>
+    this.registrations.open(...args);
   /**
    * 换用备选智能体：把运行改挂到另一个智能体名下，并在同一个事务里写入检查点和事件。
    * 目录列与摘要列一起改，避免出现「载荷说是 B、索引还是 A」的中间状态。
@@ -1003,16 +992,18 @@ export class Store {
     });
   }
   private stepWrite(run: Run, step: ExecutionStep, work: () => void, quarantineFailure = false) {
-    return withStepWriter(
-      this.fileWriter,
-      run,
-      step,
-      work,
-      () => {
-        this.projections.delete(run.id);
-        this.eventRing.delete(run.id);
-      },
-      quarantineFailure,
+    return afterRegistration(this.terminalPublications, run.id, () =>
+      withStepWriter(
+        this.fileWriter,
+        run,
+        step,
+        work,
+        () => {
+          this.projections.delete(run.id);
+          this.eventRing.delete(run.id);
+        },
+        quarantineFailure,
+      ),
     );
   }
   failToolStep(run: Run, step: ExecutionStep, event: EventInput, preparation?: UnprovedDispatch) {
@@ -1028,10 +1019,14 @@ export class Store {
     );
   }
   recordOutput(run: Run, events: EventInput[]): void | Promise<void> {
-    return this.outputWrites.append(run, events);
+    return afterRegistration(this.terminalPublications, run.id, () =>
+      this.outputWrites.append(run, events),
+    );
   }
   checkpointOutput(run: Run, events: EventInput[]) {
-    return this.runCheckpoints.sealOutput(run, events, this.outputFence(run.id));
+    return afterRegistration(this.terminalPublications, run.id, () =>
+      this.runCheckpoints.sealOutput(run, events, this.outputFence(run.id)),
+    );
   }
   readonly outputFence = (id: string) => this.outputWrites.fence(id);
   private record(
@@ -1097,8 +1092,7 @@ export class Store {
         ...decisions.map((a) => ({ name: `approval:${a.id}`, value: a })),
         ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
       ]);
-      if (wakeWebhook && final && terminal(result.status)) this.notices.wake(wakeWebhook);
-      else wakeWebhook?.();
+      if (wakeWebhook) this.notices.wake(wakeWebhook);
       options.published?.();
     };
     if (!writerOwned && (options.tryLock || options.tryAcquire))
@@ -1150,7 +1144,10 @@ export class Store {
       }
       if (this.stageWebhook)
         for (const event of events) {
-          if (enteringTerminal || (actions && event.type === 'run.requires_action'))
+          if (
+            enteringTerminal ||
+            ((actions || checkpoint?.resolveActions) && event.type === 'run.requires_action')
+          )
             wakeWebhook = this.stageWebhook(view, event) ?? wakeWebhook;
         }
       publishAdmission = stageAdmission?.();
@@ -1328,6 +1325,7 @@ export class Store {
   private readonly recordCheckpoint = (run: Run, events: EventInput[], op: RunCheckpointCommit) =>
     this.record(run, events, { final: op.final }, true, op);
   readonly actionWrites = new ActionWrites(this);
+  readonly registrations = new SuspensionWrites(this, this.recordCheckpoint);
   readonly approvalDecisions = new ApprovalDecisions(this, this.journal, this.actionWrites);
   readonly callerResults = new CallerReturns(this, this.actionWrites, this.recordCheckpoint);
   batchSteps(items: StepChange[]): void {
@@ -1340,7 +1338,9 @@ export class Store {
     fence?: DispatchFence,
     retryFrom?: string,
   ) {
-    return prepareDispatchSteps(this, run, items, signal, this.journal, fence, retryFrom);
+    return afterRegistration(this.terminalPublications, run.id, () =>
+      prepareDispatchSteps(this, run, items, signal, this.journal, fence, retryFrom),
+    );
   }
   steps(runId: string): ExecutionStep[] {
     return (

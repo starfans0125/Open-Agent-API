@@ -1,7 +1,15 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, terminal, type Run, type RunEvent } from '../core/contracts.js';
 import { Fault, id } from '../core/util.js';
-import { decodedApproval, publicApproval, sealDecision } from './approval-evidence.js';
+import {
+  decodedApproval,
+  publicApproval,
+  sealDecision,
+  validOpening,
+  openingAuditJoin,
+  openingAuditColumns,
+  openingAudits,
+} from './approval-evidence.js';
 import type { Approval } from './approval-rows.js';
 import { ActionWrites, commitAction } from './action-writes.js';
 import {
@@ -67,9 +75,9 @@ export class ApprovalDecisions {
     const read = () =>
       s
         .prepare(
-          `SELECT r.payload AS saved,m.payload AS summary,a.payload AS pending,CAST(r.rowid AS TEXT) AS ordinal,
+          `SELECT r.payload AS saved,m.payload AS summary,a.payload AS pending,${openingAuditColumns},CAST(r.rowid AS TEXT) AS ordinal,
       coalesce((SELECT max(id) FROM events WHERE run_id=r.id),0) AS cursor
-      FROM runs r JOIN run_summaries m ON m.run_id=r.id JOIN approvals a ON a.run_id=r.id AND a.owner=r.owner
+      FROM runs r JOIN run_summaries m ON m.run_id=r.id JOIN approvals a ON a.run_id=r.id AND a.owner=r.owner ${openingAuditJoin}
       WHERE r.id=? AND r.owner=? AND r.subject=? AND a.id=?`,
         )
         .get(runId, owner, run.subject ?? LEGACY_SUBJECT, actionId);
@@ -81,6 +89,9 @@ export class ApprovalDecisions {
       original = decodedApproval(pending);
     const view = JSON.parse(saved) as Run;
     view.subject ??= run.subject ?? LEGACY_SUBJECT;
+    if (!validOpening(view, original.action, original.openingReceipt, row))
+      throw s.terminalPublications.detachedRun(runId, 'opening');
+    const opening = openingAudits(row, original.openingReceipt);
     const origin = { ordinal: String(row.ordinal), cursor: Number(row.cursor) },
       scope = runCheckpointScope(view);
     if (
@@ -103,7 +114,7 @@ export class ApprovalDecisions {
     )
       throw stale();
     const beforeProof = () =>
-      checkpointProof(s, view, saved, summary, '[]', {
+      checkpointProof(s, view, saved, summary, JSON.stringify(opening), {
         decision: origin,
         approved: JSON.stringify([[actionId, pending]]),
       });
@@ -135,7 +146,7 @@ export class ApprovalDecisions {
         type: 'approval.resolved',
         data: { approval_id: actionId, decision: choice, actor },
       });
-      const stored = sealDecision(view, action, nonce, event);
+      const stored = sealDecision(view, action, nonce, event, undefined, original.openingReceipt);
       if (
         !s
           .prepare(
@@ -152,11 +163,18 @@ export class ApprovalDecisions {
         view.status,
         summary,
       );
-      const after = checkpointProof(s, view, saved, payload, encodeCheckpointEvents([event]), {
-        decision: origin,
-        event: event.id,
-        approved: JSON.stringify([[actionId, stored]]),
-      });
+      const after = checkpointProof(
+        s,
+        view,
+        saved,
+        payload,
+        encodeCheckpointEvents([event], opening),
+        {
+          decision: origin,
+          event: event.id,
+          approved: JSON.stringify([[actionId, stored]]),
+        },
+      );
       if (!after()) throw notSaved();
       guard();
       const publish = () =>

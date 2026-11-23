@@ -6,6 +6,7 @@ import { agentAccessSchema, type ConnectionDefaults, type ToolBoundary } from '.
 import { orchestrationSchema, type OrchestrationState, type ModelMark } from './orchestration.js';
 import type { ToolChoicePolicy } from './tool-choice.js';
 import type { TraceContext } from './trace-context.js';
+import type { SuspensionCheckpoint } from './suspension.js';
 export type { ModelMark } from './orchestration.js';
 export type { ToolChoicePolicy } from './tool-choice.js';
 export type { TraceContext, TraceView } from './trace-context.js';
@@ -312,12 +313,7 @@ export type Checkpoint = {
   continuationBrief?: string;
   offeredTools?: string[];
   deadlineAt?: number;
-  suspension?: {
-    kind: 'approval' | 'scheduling';
-    approvalIds: string[];
-    /** Private evidence for a queued approval continuation, discarded on admission. */
-    wake?: { receipt: string; event: number; time: number; approvalIds: string[]; digest: string };
-  };
+  suspension?: SuspensionCheckpoint;
   grantedAgents?: string[];
   delegationDepth?: number;
   /** Step that owns this delegated child. Older checkpoints can be matched by the recorded child ID. */

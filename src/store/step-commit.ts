@@ -1,4 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { isRegistrationBoundary, PendingTerminalCommit } from './terminal-publication.js';
 import {
   LEGACY_SUBJECT,
   terminal,
@@ -82,6 +83,7 @@ export function withStepWriter(
   quarantineFailure = false,
 ) {
   const failed = (e: unknown): never => {
+    if (e instanceof PendingTerminalCommit && isRegistrationBoundary(e.boundary)) throw e;
     if (
       quarantineFailure ||
       e instanceof UnconfirmedStepCommit ||

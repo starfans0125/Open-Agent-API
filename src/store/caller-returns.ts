@@ -2,7 +2,15 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type Run } from '../core/contracts.js';
 import { Fault, RetryLaterFault, id } from '../core/util.js';
 import { ActionWrites, commitAction, runActionScope } from './action-writes.js';
-import { decodedApproval, sealDecision, type Approval } from './approval-evidence.js';
+import {
+  decodedApproval,
+  sealDecision,
+  type Approval,
+  validOpening,
+  openingAuditColumns,
+  openingAuditJoin,
+  openingAudits,
+} from './approval-evidence.js';
 import { callerReceipt, verifyCallerReceipts } from './caller-receipt.js';
 import {
   checkpointProof,
@@ -26,7 +34,10 @@ type Store = {
   outputFence(id: string): OutputCursor & { matches: () => boolean };
 };
 type RecordChange = (run: Run, events: EventInput[], op: RunCheckpointCommit) => void;
-type Row = ReturnType<typeof decodedApproval> & { raw: string };
+type Row = ReturnType<typeof decodedApproval> & {
+  raw: string;
+  opening: ReturnType<typeof openingAudits>;
+};
 const stale = () =>
   new Fault('invalid_continuation', 'The caller tool batch is no longer pending on this run.', 409);
 const notSaved = () =>
@@ -44,7 +55,7 @@ function requestIdentity({ status: _status, response: _response, ...request }: A
 function entries(s: Store, run: Run, ids: string[]) {
   const rows = s
     .prepare(
-      `SELECT a.id,a.payload FROM json_each(?) i CROSS JOIN approvals a ON a.id=i.value AND a.run_id=? AND a.owner=?
+      `SELECT a.id,a.payload,${openingAuditColumns} FROM json_each(?) i CROSS JOIN approvals a ON a.id=i.value AND a.run_id=? AND a.owner=? ${openingAuditJoin}
     ORDER BY CAST(i.key AS INTEGER)`,
     )
     .all(JSON.stringify(ids), run.id, run.owner);
@@ -67,7 +78,9 @@ function entries(s: Store, run: Run, ids: string[]) {
         throw s.terminalPublications.detachedRun(run.id, 'caller');
       return;
     }
-    out.push({ ...parsed, raw });
+    if (!validOpening(run, a, parsed.openingReceipt, row))
+      throw s.terminalPublications.detachedRun(run.id, 'opening');
+    out.push({ ...parsed, raw, opening: openingAudits(row, parsed.openingReceipt) });
   }
   s.terminalPublications.requireConfirmed(run.id);
   verifyCallerReceipts(s, run, out);
@@ -157,10 +170,17 @@ export class CallerReturns {
     );
     const delivery = s.outputFence(run.id);
     const priorProof = (state: typeof initial, items: Row[]) =>
-      checkpointProof(s, state.view, state.saved, state.summary, '[]', {
-        caller: state.origin,
-        approved: pairs(items),
-      });
+      checkpointProof(
+        s,
+        state.view,
+        state.saved,
+        state.summary,
+        JSON.stringify(items.flatMap((row) => row.opening)),
+        {
+          caller: state.origin,
+          approved: pairs(items),
+        },
+      );
     const original = priorProof(initial, rows);
     const outputs = new Map(results.map((r) => [r.call_id, r.output])),
       attempt = id('return');
@@ -254,7 +274,14 @@ export class CallerReturns {
             actions,
           );
           for (const [index, a] of actions.entries()) {
-            const raw = sealDecision(view, a, attempt, events[index]!, receipt);
+            const raw = sealDecision(
+              view,
+              a,
+              attempt,
+              events[index]!,
+              receipt,
+              remaining[index]!.openingReceipt,
+            );
             if (
               !s
                 .prepare(
@@ -271,11 +298,21 @@ export class CallerReturns {
         commit: (view, saved, summary, events, publish) => {
           const encoded = encodeCheckpointEvents(events),
             first = events[0]!.id;
-          const exact = checkpointProof(s, view, saved, summary, encoded, {
-            caller: current.origin,
-            event: first,
-            approved: JSON.stringify([...stored]),
-          });
+          const exact = checkpointProof(
+            s,
+            view,
+            saved,
+            summary,
+            encodeCheckpointEvents(
+              events,
+              batch.flatMap((row) => row.opening),
+            ),
+            {
+              caller: current.origin,
+              event: first,
+              approved: JSON.stringify([...stored]),
+            },
+          );
           // exact already checks the issued member bytes, audits and updated run. An interval
           // with gaps must not contain another event for this run masquerading as a member.
           const last = events.at(-1)!.id,

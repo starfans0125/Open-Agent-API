@@ -14,7 +14,7 @@ import type { KernelRuntime } from './runtime.js';
 import type { KernelAuth, KernelLimits, QueueInsight } from './types.js';
 import { linkWorkflowStage } from '../store/task-workflows.js';
 import { isCheckpointUnavailable } from '../store/checkpoint.js';
-import { keepParkedOnRestart } from '../store/approval-rows.js';
+import { keepParkedOnRestart } from '../store/parked-decisions.js';
 import { authorize, preview, submit } from './submission.js';
 import { context } from './model-turn.js';
 import { execute } from './execute.js';

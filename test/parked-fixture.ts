@@ -6,7 +6,7 @@ import { agent, FixtureModel, principal, setup, token, waitFor } from './helpers
 
 export const isWake = (e: RunEvent) =>
   e.type === 'run.queued' && e.data.reason === 'approval_resolved';
-export async function parkedFixture(t: TestContext, siblings = 1) {
+export async function guardedFixture(t: TestContext, siblings = 1) {
   const s = await setup(
     new FixtureModel((_a, m) =>
       m.some((x) => x.role === 'tool')
@@ -50,6 +50,12 @@ export async function parkedFixture(t: TestContext, siblings = 1) {
       }),
     ),
   );
+  const key = s.auth.authenticate('Bearer ' + token).keyId!;
+  return { s, base, effects: () => effects, active: () => s.auth.keyUsage(key).activeRuns };
+}
+export async function parkedFixture(t: TestContext, siblings = 1) {
+  const f = await guardedFixture(t, siblings),
+    { s } = f;
   const reply = await s.request('POST', '/v1/responses', {
     model: 'agent/test',
     input: 'isolated approval wake',
@@ -67,15 +73,11 @@ export async function parkedFixture(t: TestContext, siblings = 1) {
   s.store.events.on(id, (e: RunEvent) => {
     if (isWake(e)) observed.push(e);
   });
-  const key = s.auth.authenticate('Bearer ' + token).keyId!;
   return {
-    s,
+    ...f,
     id,
-    base,
     a,
     observed,
-    active: () => s.auth.keyUsage(key).activeRuns,
-    effects: () => effects,
     approve: () => s.kernel.decide(principal, id, a[0]!.id, 'approve'),
   };
 }

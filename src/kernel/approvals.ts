@@ -4,7 +4,11 @@ import { terminal, visibleSubject } from '../core/contracts.js';
 import type { Approval } from '../store/store.js';
 import { findStepApproval, pendingWaiter } from '../store/approval-rows.js';
 import { confirmedApproval } from '../store/approval-evidence.js';
-import { isActionBoundary, type PendingTerminalCommit } from '../store/terminal-publication.js';
+import {
+  afterRegistration,
+  isActionBoundary,
+  type PendingTerminalCommit,
+} from '../store/terminal-publication.js';
 import type { UploadGuard } from '../store/file-writer.js';
 import { Fault, canonical, checkAbort, id } from '../core/util.js';
 import { ApprovalSuspension } from '../core/suspension.js';
@@ -30,7 +34,13 @@ export async function awaitApproval(
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   checkAbort(signal);
-  rt.store.terminalPublications.requireConfirmed(run.id);
+  const ready = afterRegistration(rt.store.terminalPublications, run.id, () =>
+    rt.store.terminalPublications.requireConfirmed(run.id),
+  );
+  if (ready) {
+    await ready;
+    checkAbort(signal);
+  }
   const wanted = canonical(detail);
   const existing = findStepApproval(rt.store, run.id, stepId, (a) => {
     const { response: _legacyResponse, ...legacyDetail } = a.detail;
@@ -63,7 +73,8 @@ export async function awaitApproval(
     expiresAt: Date.now() + rt.limits.approvalTimeoutMs,
   };
   if (!existing) {
-    rt.store.openApproval(run, a);
+    const opened = rt.store.openApproval(run, a, signal);
+    if (opened) await opened;
   }
   checkAbort(signal);
   if (kind === 'tool') {
@@ -214,6 +225,8 @@ export function decide(
       'This publication requires publisher approval; a caller cannot grant it.',
       403,
     );
+  const held = rt.store.terminalPublications.issue(runId);
+  if (held?.boundary === 'opening' || held?.boundary === 'suspension') throw held;
   const a = rt.store.getApproval(approvalId, principal.owner);
   // 调用方工具的待办只能由调用方经桥接续接回传结果（docs/harness.md），任何入口都不能人工批准。
   if (a.runId === runId && a.kind === 'client_tool')

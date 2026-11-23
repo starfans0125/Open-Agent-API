@@ -1,38 +1,68 @@
 import type { StatementSync } from 'node:sqlite';
-import type { Run } from '../core/contracts.js';
 import { sha } from '../core/util.js';
-import type { Approval } from './approval-rows.js';
+import { pendingWaiter, type Approval } from './approval-rows.js';
+import type { Run } from '../core/contracts.js';
 import {
   decisionAuditColumns,
   decisionAuditJoin,
   decodedApproval,
   validDecision,
-  type DecisionScope,
+  validOpening,
+  openingAuditJoin,
+  openingAuditColumns,
+  openingAudits,
 } from './approval-evidence.js';
 import type { TerminalPublications } from './terminal-publication.js';
 import { verifyCallerReceipts, type CallerRow } from './caller-receipt.js';
+import { bindingOf, verifySuspension, type SuspensionView } from './suspension-evidence.js';
 
 export type ParkedDecisions = {
   actions: Approval[];
   all: string;
   approved: string;
   expires: number;
+  bindings: string[][];
+  openings: ReturnType<typeof openingAudits>;
 };
 export class RecheckParked extends Error {}
-type ParkedView = DecisionScope & {
-  checkpoint: Pick<Run['checkpoint'], 'suspension' | 'deadlineAt'>;
-};
+type Catalog = { prepare(sql: string): StatementSync; terminalPublications: TerminalPublications };
+export function registrationIsIntact(db: Catalog, run: Run) {
+  if (run.checkpoint.suspension?.registration === undefined) return true;
+  try {
+    parkedDecisions(db, run);
+    return true;
+  } catch {
+    db.terminalPublications.detachedRun(run.id, 'suspension');
+    return false;
+  }
+}
+/** A disputed registration is left untouched. Only verified parked human requests follow the normal restart expiry policy. */
+export function keepParkedOnRestart(db: Catalog, run: Run): boolean {
+  const wait = run.checkpoint.suspension;
+  if (!registrationIsIntact(db, run)) return true;
+  if (run.status !== 'requires_action' || wait?.kind !== 'approval') return false;
+  const waiting = pendingWaiter(db, run.id);
+  if (waiting) return waiting === 'caller';
+  if (!wait.approvalIds.length) return false;
+  // Only a confirmed parked boundary with every referenced decision present may escape interruption.
+  const row = db
+    .prepare(
+      `SELECT count(*) AS n FROM approvals a JOIN json_each(?) x ON x.value=a.id
+    WHERE a.run_id=? AND a.owner=? AND json_extract(a.payload,'$.status') IN ('approved','denied','expired')`,
+    )
+    .get(JSON.stringify(wait.approvalIds), run.id, run.owner);
+  return Number(row?.n) === wait.approvalIds.length;
+}
 /** Keep the original SQLite payload spelling for readback. A same-owner decision for another
  * run, or an absent sibling, is not permission to dispatch anything. */
-export function parkedDecisions(
-  store: { prepare(sql: string): StatementSync; terminalPublications: TerminalPublications },
-  run: ParkedView,
-): ParkedDecisions {
+export function parkedDecisions(store: Catalog, run: SuspensionView): ParkedDecisions {
   const ids = run.checkpoint.suspension?.approvalIds ?? [];
   const invalid = () => store.terminalPublications.detachedRun(run.id, 'wake');
   if (!Array.isArray(ids) || new Set(ids).size !== ids.length) throw invalid();
   if (run.checkpoint.suspension?.kind === 'approval' && !ids.length) throw invalid();
   const actions: Approval[] = [],
+    bindings: string[][] = [],
+    openings: ReturnType<typeof openingAudits> = [],
     callerRows: CallerRow[] = [],
     all: [string, string][] = [],
     approved: [string, string][] = [];
@@ -40,7 +70,7 @@ export function parkedDecisions(
   if (ids.length) {
     const rows = store
       .prepare(
-        `SELECT a.id,a.payload,${decisionAuditColumns} FROM json_each(?) i JOIN approvals a ON a.id=i.value ${decisionAuditJoin}
+        `SELECT a.id,a.payload,${decisionAuditColumns},${openingAuditColumns} FROM json_each(?) i JOIN approvals a ON a.id=i.value ${decisionAuditJoin} ${openingAuditJoin}
       WHERE a.run_id=? AND a.owner=? ORDER BY CAST(i.key AS INTEGER)`,
       )
       .all(JSON.stringify(ids), run.id, run.owner);
@@ -54,6 +84,10 @@ export function parkedDecisions(
         throw invalid();
       }
       const a = parsed.action;
+      if (!validOpening(run, a, parsed.openingReceipt, row))
+        throw store.terminalPublications.detachedRun(run.id, 'opening');
+      bindings.push(bindingOf(a, parsed.openingReceipt));
+      openings.push(...openingAudits(row, parsed.openingReceipt));
       if (parsed.callerReceipt !== undefined) callerRows.push({ ...parsed, raw });
       if (
         !validDecision(
@@ -62,6 +96,7 @@ export function parkedDecisions(
           parsed.receipt,
           row as Parameters<typeof validDecision>[3],
           parsed.callerReceipt,
+          parsed.openingReceipt,
         )
       )
         throw store.terminalPublications.detachedRun(
@@ -86,6 +121,7 @@ export function parkedDecisions(
     }
   }
   verifyCallerReceipts(store, run, callerRows);
+  verifySuspension(store, run, bindings, actions);
   const wake = run.checkpoint.suspension?.wake;
   if (wake !== undefined) {
     if (
@@ -117,6 +153,8 @@ export function parkedDecisions(
   let allRows: string | undefined, approvedRows: string | undefined;
   return {
     actions,
+    bindings,
+    openings,
     expires,
     get all() {
       return (allRows ??= JSON.stringify(all));

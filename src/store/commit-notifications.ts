@@ -14,7 +14,7 @@ export class CommitNotifications {
     try {
       callback();
     } catch {
-      process.emitWarning('Terminal state is durable; its downstream wakeup failed.', {
+      process.emitWarning('The checkpoint is durable; its downstream wakeup failed.', {
         code: 'OAA_TERMINAL_HOOK_FAILED',
       });
     }

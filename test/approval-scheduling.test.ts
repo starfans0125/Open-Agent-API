@@ -372,6 +372,95 @@ test('parking waits for already running parallel tools before lending the run sl
   }
 });
 
+test('an already running sibling persists its result after a peer opening becomes readable, without replay', async (t) => {
+  const started = Promise.withResolvers<void>(),
+    finish = Promise.withResolvers<void>(),
+    returned = Promise.withResolvers<void>();
+  let reads = 0,
+    writes = 0;
+  const s = await setup(
+    new FixtureModel((_a, m) =>
+      m.some((x) => x.role === 'tool')
+        ? { text: 'done' }
+        : {
+            calls: [
+              { id: 'slow', name: 'slow', arguments: {} },
+              { id: 'guard', name: 'guarded', arguments: {} },
+            ],
+          },
+    ),
+    { maxActiveRuns: 1, approvalTimeoutMs: 60000 },
+  );
+  try {
+    const slow = installTool(s, 'slow', false, async () => {
+      reads++;
+      started.resolve();
+      await finish.promise;
+      returned.resolve();
+      return { value: 'already produced' };
+    });
+    const guarded = installTool(s, 'guarded', true, async () => ({ value: ++writes }));
+    s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [slow, guarded] })));
+    const open = s.store.registrations.open.bind(s.store.registrations);
+    t.mock.method(s.store.registrations, 'open', (...args: Parameters<typeof open>) =>
+      started.promise.then(() => open(...args)),
+    );
+    const db = s.store.db,
+      exec = db.exec.bind(db),
+      prepare = s.store.prepare.bind(s.store);
+    let armed = false,
+      lost = false,
+      readable = false;
+    const io = () =>
+      Object.assign(Error('fixture: peer opening unknown'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    db.function('sibling_wait', () => {
+      if (!lost) armed = true;
+      return 1;
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER sibling_wait AFTER INSERT ON events WHEN NEW.type='run.requires_action' BEGIN SELECT sibling_wait(); END",
+    );
+    t.mock.method(db, 'exec', (sql: string) => {
+      exec(sql);
+      if (armed && sql === 'COMMIT') {
+        armed = false;
+        lost = true;
+        throw io();
+      }
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (lost && !readable && sql.startsWith('SELECT 1 AS opening_confirmed')) throw io();
+      return prepare(sql);
+    });
+    const run = submit(s);
+    await waitFor(() => lost);
+    finish.resolve();
+    await returned.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(s.store.steps(run.id).find((x) => x.name === 'slow')?.status, 'running');
+    assert.deepEqual([reads, writes], [1, 0]);
+    readable = true;
+    await parked(s, run.id);
+    assert.equal(
+      s.store.steps(run.id).find((x) => x.name === 'slow')?.result?.value,
+      'already produced',
+    );
+    await s.kernel.decide(principal, run.id, s.store.approvals(run.id)[0]!.id, 'approve');
+    assert.equal(
+      (await s.kernel.wait(run.id, false, AbortSignal.timeout(6000))).status,
+      'completed',
+    );
+    assert.deepEqual([reads, writes, s.driver.calls], [1, 1, 2]);
+  } finally {
+    started.resolve();
+    finish.resolve();
+    await s.cleanup();
+  }
+});
+
 test('independent graph branches keep making progress around approval waits and reuse confirmed steps', async () => {
   const counts = { guarded: 0, read: 0 };
   const s = await setup(
@@ -767,7 +856,10 @@ test('legacy approval replies embedded in detail remain usable on an explicitly 
       action.status = 'approved';
       action.detail.response = {};
       delete action.response;
-      legacy.approval(action);
+      // Reproduce the old writer's complete payload, without a current-format opening receipt.
+      legacy
+        .prepare('UPDATE approvals SET payload=? WHERE id=? AND run_id=?')
+        .run(JSON.stringify(action), actionId, run.id);
     } finally {
       legacy.close();
     }

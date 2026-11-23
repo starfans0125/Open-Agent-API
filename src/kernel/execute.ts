@@ -24,7 +24,7 @@ import { isFallbackExempt } from '../core/errors.js';
 import { agentFallbackChain, routeInspector, toTopologyHint } from './fallback.js';
 import { RunTextSink } from './text-sink.js';
 import { CheckpointPersistenceFailure } from '../store/run-checkpoints.js';
-import { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { isRegistrationBoundary, PendingTerminalCommit } from '../store/terminal-publication.js';
 import { validateMediaOutput } from './media-output.js';
 import { boundApprovalDetail, recordProgress } from './agent-events.js';
 import type { KernelRuntime } from './runtime.js';
@@ -228,22 +228,20 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
   try {
     rt.admission.starting.add(runId);
     const parked = { ...run, checkpoint: { ...run.checkpoint, deadlineAt } };
-    const eligible =
-      parked.checkpoint.suspension?.kind === 'approval'
-        ? () => {
-            if (Date.now() >= deadlineAt) throw new ElapsedRunDeadline();
-            const { actions } = parkedDecisions(rt.store, parked);
-            const failure = parkedFailure(actions, Date.now());
-            if (failure)
-              throw new Fault(
-                failure[0],
-                failure[1],
-                failure[0] === 'permission_denied' ? 403 : 408,
-              );
-            if (!actions.some((a) => a.status === 'approved'))
-              throw rt.store.terminalPublications.detachedRun(runId, 'wake');
-          }
-        : undefined;
+    const eligible = parked.checkpoint.suspension
+      ? () => {
+          if (Date.now() >= deadlineAt) throw new ElapsedRunDeadline();
+          const { actions } = parkedDecisions(rt.store, parked);
+          const failure = parkedFailure(actions, Date.now());
+          if (failure)
+            throw new Fault(failure[0], failure[1], failure[0] === 'permission_denied' ? 403 : 408);
+          if (
+            parked.checkpoint.suspension?.kind === 'approval' &&
+            !actions.some((a) => a.status === 'approved')
+          )
+            throw rt.store.terminalPublications.detachedRun(runId, 'wake');
+        }
+      : undefined;
     const preparing = rt.store.runCheckpoints.startRun(
       run,
       deadlineAt,
@@ -363,7 +361,10 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
       isWriteUnavailable,
     );
   } catch (error) {
-    if (!started && (rt.closing() || error instanceof PendingTerminalCommit)) {
+    if (
+      (!started && (rt.closing() || error instanceof PendingTerminalCommit)) ||
+      (error instanceof PendingTerminalCommit && isRegistrationBoundary(error.boundary))
+    ) {
       // Do not finalize an unstarted queue entry during shutdown, or another generation's checkpoint.
       releaseCommitted = false;
       return;
@@ -374,31 +375,31 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
     const suspended = error instanceof ApprovalSuspension || error instanceof SchedulingSuspension;
     if (suspended && !controller.signal.aborted && !rt.closing()) {
       const scheduling = error instanceof SchedulingSuspension;
-      run.status = scheduling ? 'queued' : 'requires_action';
-      run.checkpoint.suspension = {
-        kind: scheduling ? 'scheduling' : 'approval',
-        approvalIds: error.approvalIds,
-      };
-      rt.admission.parked.set(runId, undefined);
       try {
-        rt.store.checkpoint(run, [
-          scheduling
-            ? { type: 'run.queued', data: { reason: 'fairness', phase: run.checkpoint.phase } }
-            : {
-                type: 'run.parked',
-                data: { reason: 'approval', approval_ids: error.approvalIds },
-              },
-        ]);
+        const registration = rt.store.registrations.park(
+          run,
+          scheduling ? 'scheduling' : 'approval',
+          error.approvalIds,
+          controller.signal,
+        );
+        if (registration) await registration;
         if (!controller.signal.aborted && !rt.closing()) {
-          if (scheduling && rt.admission.parked.has(runId)) rt.admission.enqueue(runId);
+          rt.admission.parked.set(runId, undefined);
+          if (scheduling) rt.admission.enqueue(runId);
           return;
         }
-      } catch {
-        eventError = new Fault(
-          'persistence_failed',
-          'The scheduling checkpoint could not be committed. Execution was stopped.',
-          500,
-        );
+      } catch (registrationError) {
+        if (registrationError instanceof PendingTerminalCommit) {
+          releaseCommitted = false;
+          return;
+        }
+        if (registrationError instanceof ElapsedRunDeadline) timedOut = true;
+        else if (!controller.signal.aborted && !rt.closing())
+          eventError = new Fault(
+            'persistence_failed',
+            'The scheduling checkpoint could not be committed. Execution was stopped.',
+            500,
+          );
       }
     }
     rt.admission.clearParked(runId);

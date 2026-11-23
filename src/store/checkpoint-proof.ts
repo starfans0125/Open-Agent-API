@@ -9,16 +9,28 @@ type Evidence =
   | { wake: StartCursor; event?: number; approved?: string }
   | { decision: StartCursor; event?: number; approved: string }
   | { caller: StartCursor; event?: number; approved: string }
+  | {
+      registration: StartCursor;
+      kind: 'opening' | 'suspension';
+      event?: number;
+      approved: string;
+      steps: string;
+      missingAction?: string;
+      missingStep?: string;
+    }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
+const eventRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
+      SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=$run
+      AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`;
+const stepRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($stepRows) j WHERE NOT EXISTS(
+      SELECT 1 FROM steps s WHERE s.run_id=$run AND s.id=json_extract(j.value,'$[0]') AND s.payload=json_extract(j.value,'$[1]')))`;
 const common = ` FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
     AND m.agent_id=r.agent_id AND m.status=r.status AND m.ordinal=r.rowid AND m.total_tokens=$tokens AND m.usage_known=$known
   WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status=$status
     AND r.payload=$snapshot AND m.payload=$summary
-    AND NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
-      SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=r.id
-      AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`;
+    AND ${eventRowsMatch}`;
 const stepProof =
   'SELECT 1 AS confirmed' +
   common +
@@ -49,6 +61,11 @@ const decisionsMatch = `NOT EXISTS(SELECT 1 FROM json_each($decisions) d WHERE N
   SELECT 1 FROM approvals a WHERE a.id=json_extract(d.value,'$[0]') AND a.run_id=$run AND a.owner=$owner
   AND a.payload=json_extract(d.value,'$[1]')))`;
 type Db = { prepare(sql: string): StatementSync };
+export function registrationRowsMatch(store: Db, run: string, events: string, stepRows: string) {
+  return !!store
+    .prepare('SELECT 1 WHERE ' + eventRowsMatch + ' AND ' + stepRowsMatch)
+    .get({ run, events, stepRows });
+}
 export const approvalRowsMatch = (store: Db, run: Run, decisions: string) =>
   !!store
     .prepare('SELECT 1 WHERE ' + decisionsMatch)
@@ -96,8 +113,11 @@ const outputProof =
   ')';
 
 /** Freeze the intended values; later verification is one read snapshot, never a write. */
-export const encodeCheckpointEvents = (events: RunEvent[]) =>
-  JSON.stringify(events.map((e) => [e.id, e.type, e.time, JSON.stringify(e.data)]));
+export const encodeCheckpointEvents = (
+  events: RunEvent[],
+  prior: readonly [number, string, number, string][] = [],
+) =>
+  JSON.stringify([...prior, ...events.map((e) => [e.id, e.type, e.time, JSON.stringify(e.data)])]);
 export function decodeCheckpointEvents(runId: string, encoded: string): RunEvent[] {
   const rows = JSON.parse(encoded) as [number, RunEvent['type'], number, string][];
   return rows.map(([id, type, time, payload]) => ({
@@ -134,7 +154,8 @@ export function checkpointProof(
     'start' in evidence ||
     'wake' in evidence ||
     'decision' in evidence ||
-    'caller' in evidence
+    'caller' in evidence ||
+    'registration' in evidence
   ) {
     if (evidence === 'model') sql = modelProof;
     else {
@@ -146,7 +167,10 @@ export function checkpointProof(
         Object.assign(facts, evidence.start);
       } else {
         let label: string;
-        if ('caller' in evidence) {
+        if ('registration' in evidence) {
+          label = (registered ? '' : 'prior_') + evidence.kind + '_confirmed';
+          Object.assign(facts, evidence.registration, { stepRows: evidence.steps });
+        } else if ('caller' in evidence) {
           label = registered ? 'caller_results_confirmed' : 'pending_caller_confirmed';
           Object.assign(facts, evidence.caller);
         } else if ('decision' in evidence) {
@@ -157,6 +181,17 @@ export function checkpointProof(
           Object.assign(facts, evidence.wake);
         }
         sql = 'SELECT 1 AS ' + label + startFacts + ' AND ' + decisionsMatch;
+        if ('registration' in evidence) {
+          sql += ' AND ' + stepRowsMatch;
+          if (evidence.missingAction) {
+            sql += ' AND NOT EXISTS(SELECT 1 FROM approvals WHERE id=$missingAction)';
+            facts.missingAction = evidence.missingAction;
+          }
+          if (evidence.missingStep) {
+            sql += ' AND NOT EXISTS(SELECT 1 FROM steps WHERE id=$missingStep)';
+            facts.missingStep = evidence.missingStep;
+          }
+        }
         if (!registered && 'caller' in evidence)
           sql += ' AND NOT EXISTS(SELECT 1 FROM events WHERE run_id=r.id AND id>$cursor)';
         facts.decisions = evidence.approved ?? '[]';

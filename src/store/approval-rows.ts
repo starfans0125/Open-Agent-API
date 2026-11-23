@@ -1,6 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { Fault } from '../core/util.js';
-import type { Run } from '../core/contracts.js';
 import { publicApproval, type Approval } from './approval-evidence.js';
 export type { Approval };
 
@@ -75,7 +74,9 @@ export function pendingWaiter(db: Db, runId: string): 'owner' | 'caller' | undef
 export function writeApprovalRow(db: Db, a: Approval) {
   const changed = db
     .prepare(
-      'INSERT INTO approvals VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE approvals.run_id=excluded.run_id AND approvals.owner=excluded.owner',
+      `INSERT INTO approvals VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=CASE WHEN json_type(approvals.payload,'$.openingReceipt')='object'
+        THEN json_set(excluded.payload,'$.openingReceipt',json_extract(approvals.payload,'$.openingReceipt')) ELSE excluded.payload END
+        WHERE approvals.run_id=excluded.run_id AND approvals.owner=excluded.owner`,
     )
     .run(a.id, a.runId, a.owner, JSON.stringify(a));
   if (!changed.changes)
@@ -105,22 +106,11 @@ export function changeApprovalRows(
     if (a.runId !== run.id || a.owner !== run.owner)
       throw new Fault('approval_not_found', 'Approval does not belong to this run.', 404);
     writeApprovalRow(db, a);
-    evidence?.set(a.id, JSON.stringify(a));
+    if (evidence)
+      evidence.set(
+        a.id,
+        String(db.prepare('SELECT payload FROM approvals WHERE id=?').get(a.id)!.payload),
+      );
   }
   return actions;
-}
-export function keepParkedOnRestart(db: Db, run: Run): boolean {
-  const wait = run.checkpoint.suspension;
-  if (run.status !== 'requires_action' || wait?.kind !== 'approval') return false;
-  const waiting = pendingWaiter(db, run.id);
-  if (waiting) return waiting === 'caller';
-  if (!wait.approvalIds.length) return false;
-  // Only a confirmed parked boundary with every referenced decision present may escape interruption.
-  const row = db
-    .prepare(
-      `SELECT count(*) AS n FROM approvals a JOIN json_each(?) x ON x.value=a.id
-    WHERE a.run_id=? AND a.owner=? AND json_extract(a.payload,'$.status') IN ('approved','denied','expired')`,
-    )
-    .get(JSON.stringify(wait.approvalIds), run.id, run.owner);
-  return Number(row?.n) === wait.approvalIds.length;
 }

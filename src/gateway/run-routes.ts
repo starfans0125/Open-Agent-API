@@ -19,6 +19,8 @@ import { runImageSummary } from './image-summary.js';
 import { Fault, faultOf } from '../core/util.js';
 
 const confirmationFlag = {
+  opening: 'approval_open_confirmed',
+  suspension: 'suspension_confirmed',
   caller: 'caller_results_confirmed',
   decision: 'approval_decision_confirmed',
   wake: 'approval_wake_confirmed',

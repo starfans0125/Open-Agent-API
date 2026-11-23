@@ -62,6 +62,10 @@ export class CheckpointPersistenceFailure extends Fault {
 /** Sources are published run snapshots, never mutable producer objects. */
 export class RunCheckpoints {
   private sources = new WeakMap<Run, CheckpointSource | null>();
+  private registrationFences = new WeakMap<
+    Run,
+    { boundary: 'opening' | 'suspension'; owns: () => boolean }
+  >();
   private stopSignal = new AbortController();
   constructor(
     private store: Storage,
@@ -72,6 +76,10 @@ export class RunCheckpoints {
   }
   release(run: Run) {
     this.sources.delete(run);
+    this.registrationFences.delete(run);
+  }
+  protectRegistration(run: Run, boundary: 'opening' | 'suspension', owns: () => boolean) {
+    this.registrationFences.set(run, { boundary, owns });
   }
   stop() {
     this.stopSignal.abort();
@@ -125,6 +133,8 @@ export class RunCheckpoints {
   }
   /** Check under the terminal writer lock, or before adopting a terminal row after a retry. */
   guardQueuedTerminal(live: Run) {
+    const registration = this.registrationFences.get(live);
+    if (registration && !registration.owns()) throw this.detached(live, registration.boundary);
     const source = this.sources.get(live);
     if (
       (source?.start || source?.parked) &&

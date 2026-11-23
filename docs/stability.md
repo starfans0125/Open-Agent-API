@@ -331,6 +331,17 @@ repeats an approval or a tool call. On readmission the gateway checks for denial
 expiry again before dispatch. New queue records retain the event and decision evidence
 across restart. This boundary begins after a decision has been saved.
 
+Opening a pending action and registering a suspension are separate checkpoints, both
+of which wait for SQLite without blocking the gateway. A caller step is registered with
+its pending action. The gateway checks the original request, step and audit before
+announcing the opening, and the suspension event and its referenced requests before
+releasing the slot. A decision can arrive between these two commits. Only a proven
+rollback permits a bounded retry of the local registration, with the same identity.
+An unresolved acknowledgement reports `effect_outcome_unknown`; the run inspector shows
+`approval_open_confirmed: false` or `suspension_confirmed: false`. No model or tool is
+retried to settle either boundary. On recovery, new registrations verify their original
+evidence; older records and the existing restart policy for pending human approvals are unchanged.
+
 For a manual approval or denial, the gateway updates the original pending action and
 its `approval.resolved` audit together. While waiting for SQLite it rechecks the
 request grant, connection, expiry and action ownership. If the acknowledgement is lost,

@@ -210,18 +210,6 @@ export function clientToolCall(
   if (action) throw timeoutFault();
   if (!schemas.validate(tool.parameters, call.arguments))
     return { value: { error: 'invalid_arguments', detail: schemas.errorsText() } };
-  store.step(
-    {
-      id: stepId,
-      runId: run.id,
-      callId: call.id,
-      name: tool.name,
-      effect: 'unknown',
-      status: 'pending',
-      arguments: call.arguments,
-    },
-    { type: 'tool.queued', data: { step_id: stepId, tool: tool.name, effect: 'unknown' } },
-  );
   const approval: Approval = {
     id: id('call'),
     runId: run.id,
@@ -232,7 +220,20 @@ export function clientToolCall(
     status: 'pending',
     expiresAt: Date.now() + timeoutMs,
   };
-  store.openApproval(run, approval);
+  const opened = store.openApproval(run, approval, signal, {
+    id: stepId,
+    runId: run.id,
+    callId: call.id,
+    name: tool.name,
+    effect: 'unknown',
+    status: 'pending',
+    arguments: call.arguments,
+  });
+  if (opened)
+    return opened.then(() => {
+      checkAbort(signal);
+      throw new ApprovalSuspension([approval.id]);
+    });
   throw new ApprovalSuspension([approval.id]);
 }
 
@@ -292,18 +293,6 @@ export async function awaitCallerTool(
       : id('relay');
   const stepId = stepIdFor(run.id, run.checkpoint.turn, callId);
   const arguments_ = args as Record<string, unknown>;
-  store.step(
-    {
-      id: stepId,
-      runId: run.id,
-      callId,
-      name: tool.name,
-      effect: 'unknown',
-      status: 'pending',
-      arguments: arguments_,
-    },
-    { type: 'tool.queued', data: { step_id: stepId, tool: tool.name, effect: 'unknown' } },
-  );
   const approval: Approval = {
     id: id('call'),
     runId: run.id,
@@ -314,7 +303,17 @@ export async function awaitCallerTool(
     status: 'pending',
     expiresAt: Date.now() + rt.limits.approvalTimeoutMs,
   };
-  store.openApproval(run, approval);
+  const opened = store.openApproval(run, approval, signal, {
+    id: stepId,
+    runId: run.id,
+    callId,
+    name: tool.name,
+    effect: 'unknown',
+    status: 'pending',
+    arguments: arguments_,
+  });
+  if (opened) await opened;
+  checkAbort(signal);
   announceAwaiting(store, run.id);
   let completed: string | undefined;
   const result = await new Promise<CallerToolAnswer>((resolve, reject) => {

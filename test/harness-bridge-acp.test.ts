@@ -402,6 +402,74 @@ test('acp bridge: a single call becomes tool_calls; the reply reaches the agent 
   }
 });
 
+for (const rollback of [false, true])
+  test(
+    'the live MCP relay waits for its caller step and pending action to open together (rollback=' +
+      rollback +
+      ')',
+    async (t) => {
+      const s = await acpSetup({ approvalTimeoutMs: 60000 });
+      t.after(() => s.cleanup());
+      const db = s.store.db,
+        exec = db.exec.bind(db),
+        prepare = s.store.prepare.bind(s.store),
+        messages = [user(script([[edit()]]))];
+      let armed = false,
+        lost = false,
+        readable = false;
+      const io = () =>
+        Object.assign(Error('fixture: caller opening acknowledgement unavailable'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      db.function('open_caller', () => {
+        if (!lost) armed = true;
+        return 1;
+      });
+      db.exec(
+        "CREATE TEMP TRIGGER caller_open AFTER INSERT ON events WHEN NEW.type='run.requires_action' AND json_extract(NEW.payload,'$.approval.kind')='client_tool' BEGIN SELECT open_caller(); END",
+      );
+      t.mock.method(db, 'exec', (sql: string) => {
+        if (sql !== 'COMMIT' || !armed) return exec(sql);
+        armed = false;
+        lost = true;
+        exec(rollback ? 'ROLLBACK' : sql);
+        throw io();
+      });
+      t.mock.method(s.store, 'prepare', (sql: string) => {
+        if (lost && !readable && sql.startsWith('SELECT 1 AS opening_confirmed')) throw io();
+        return prepare(sql);
+      });
+      const first = await chat(s, { messages });
+      assert.ok(lost);
+      assert.equal(first.statusCode, 409, first.body);
+      const id = String(first.json().error.run_id);
+      assert.equal(eventTypes(s, id).includes('run.awaiting_caller'), false);
+      assert.equal(
+        s.store.steps(id).filter((x) => x.name === 'edit-file').length,
+        rollback ? 0 : 1,
+      );
+      assert.equal(s.store.approvals(id).length, rollback ? 0 : 1);
+      assert.equal((await s.request('GET', '/v1/runs/' + id + '/actions')).statusCode, 409);
+      readable = true;
+      await waitFor(() => eventTypes(s, id).includes('run.awaiting_caller'), 8000);
+      const a = s.store.approvals(id)[0]!;
+      const done = await chat(s, {
+        messages: [...messages, assistantCalls([a]), toolMessage(a.id, 'opened once')],
+      });
+      assert.equal(done.statusCode, 200, done.body);
+      assert.match(done.json().choices[0].message.content, /edit-file=opened once/);
+      assert.equal(
+        s.store.history(id).filter((e) => e.type === 'tool.queued' && e.data.tool === 'edit-file')
+          .length,
+        1,
+      );
+      assert.equal(s.store.history(id).filter((e) => e.type === 'run.requires_action').length, 1);
+      assert.equal(s.store.approvals(id).length, 1);
+      await assertClean(s, id);
+    },
+  );
+
 test('orchestrated ACP execution exposes caller actions on its stage-specific native step and resumes once', async () => {
   const s = await acpSetup();
   try {

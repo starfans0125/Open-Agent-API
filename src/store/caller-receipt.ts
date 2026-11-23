@@ -6,6 +6,9 @@ import { projectedTypesSql, type OutputCursor } from './output.js';
 import {
   decodedApproval,
   validDecision,
+  validOpening,
+  openingAuditJoin,
+  openingAuditColumns,
   type Approval,
   type CallerReceipt,
   type DecisionScope,
@@ -149,9 +152,9 @@ export function verifyCallerReceipts(store: Catalog, scope: DecisionScope, reque
         AND json_extract(p.payload,'$.digest')=$digest AND json_extract(p.payload,'$.createdAt')=$created AND json_extract(p.payload,'$.checkpoint.approvalAuthority') IS $authority
         AND json_extract(p.payload,'$.checkpoint.bridge.delivered')>=$delivered AND ($none=0 OR json_extract(p.payload,'$.checkpoint.toolChoice.mode')='none')
         AND $output=coalesce((SELECT o.id FROM events o WHERE o.run_id=p.id AND o.id>b.cursor AND o.id<=$cursor AND o.type IN (${projectedTypesSql}) ORDER BY o.id DESC LIMIT 1),b.cursor))
-      SELECT e.id,e.time,e.type,e.payload AS audit,a.id AS action_id,a.payload,CASE WHEN e.id=$first THEN origin.baseline END AS baseline
+      SELECT e.id,e.time,e.type,e.payload AS audit,a.id AS action_id,a.payload,${openingAuditColumns},CASE WHEN e.id=$first THEN origin.baseline END AS baseline
       FROM origin CROSS JOIN events e ON e.run_id=origin.id LEFT JOIN approvals a ON a.id=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.approval_id') END
-        AND a.run_id=origin.id AND a.owner=$owner
+        AND a.run_id=origin.id AND a.owner=$owner ${openingAuditJoin}
       WHERE e.id BETWEEN $first AND $last ORDER BY e.id LIMIT 65`,
       )
       .all({
@@ -200,6 +203,7 @@ export function verifyCallerReceipts(store: Catalog, scope: DecisionScope, reque
       const a = parsed.action;
       if (
         !sameReceipt(parsed.callerReceipt, r) ||
+        !validOpening(scope, a, parsed.openingReceipt, row) ||
         !validDecision(
           scope,
           a,
@@ -211,6 +215,7 @@ export function verifyCallerReceipts(store: Catalog, scope: DecisionScope, reque
             audit_payload: row.audit,
           },
           r,
+          parsed.openingReceipt,
         ) ||
         a.kind !== 'client_tool' ||
         a.status !== 'approved' ||

@@ -1,4 +1,18 @@
 import { Fault } from './util.js';
+export type SuspensionCheckpoint = {
+  kind: 'approval' | 'scheduling';
+  approvalIds: string[];
+  /** The registration is distinct from a later approval wake or execution start. */
+  registration?: {
+    attempt: string;
+    event: number;
+    time: number;
+    deadlineAt: number;
+    digest: string;
+  };
+  /** Private evidence for a queued approval continuation, discarded on admission. */
+  wake?: { receipt: string; event: number; time: number; approvalIds: string[]; digest: string };
+};
 
 export class ApprovalSuspension extends Error {
   readonly approvalIds: string[];

@@ -11,9 +11,45 @@ import { alignSummaryScope } from './run-snapshot.js';
 import type { Approval } from './approval-rows.js';
 
 type Outcome = 'committed' | 'absent' | 'stopped';
-export type CheckpointBoundary = 'model' | 'output' | 'start' | 'wake' | 'decision' | 'caller';
+export type CheckpointBoundary =
+  'model' | 'output' | 'start' | 'wake' | 'decision' | 'caller' | 'opening' | 'suspension';
+export const isRegistrationBoundary = (boundary: PendingTerminalCommit['boundary'] | undefined) =>
+  boundary === 'opening' || boundary === 'suspension';
+/** A sibling can hold an approval registration while a local writer is queued. Retry only
+ * the guarded storage operation, never the effect that supplied its data. */
+export function afterRegistration(
+  store: TerminalPublications,
+  run: string,
+  write: () => void | Promise<void>,
+  allActions = false,
+): void | Promise<void> {
+  const pending = (issue: unknown): issue is PendingTerminalCommit =>
+    issue instanceof PendingTerminalCommit &&
+    issue.runId === run &&
+    (allActions ? isActionBoundary(issue.boundary) : isRegistrationBoundary(issue.boundary));
+  const wait = (issue: PendingTerminalCommit): Promise<void> =>
+    issue.settlement.then((state) => {
+      if (state === 'stopped') throw issue;
+      return attempt();
+    });
+  const retry = (e: unknown) => {
+    if (pending(e)) return wait(e);
+    throw e;
+  };
+  const attempt = (): void | Promise<void> => {
+    const issue = store.issue(run);
+    if (pending(issue)) return wait(issue);
+    try {
+      const w = write();
+      return w?.catch(retry);
+    } catch (e) {
+      return retry(e);
+    }
+  };
+  return attempt();
+}
 export const isActionBoundary = (boundary: PendingTerminalCommit['boundary'] | undefined) =>
-  boundary === 'decision' || boundary === 'caller';
+  boundary === 'decision' || boundary === 'caller' || isRegistrationBoundary(boundary);
 export const terminalNotice = (id: string) => 'terminal-unconfirmed:' + id;
 export class PendingTerminalCommit extends UnconfirmedRunCommit {
   constructor(

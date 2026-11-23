@@ -4,7 +4,7 @@ import { Fault } from '../core/util.js';
 import type { UploadGuard } from './file-writer.js';
 import type { PendingTerminalCommit, TerminalPublications } from './terminal-publication.js';
 
-type Boundary = 'decision' | 'caller';
+type Boundary = 'decision' | 'caller' | 'opening' | 'suspension';
 type Store = { db: DatabaseSync; terminalPublications: TerminalPublications };
 type Attempt = {
   scope: string;
@@ -111,7 +111,7 @@ export function commitAction(
   after: () => boolean,
   delayedPublication: () => () => void,
   hold: (issue: PendingTerminalCommit) => void,
-  notSaved: () => Fault,
+  notSaved: () => Error,
 ) {
   try {
     store.db.exec('COMMIT');
