@@ -7,27 +7,41 @@ import type { TerminalPublications } from './terminal-publication.js';
 
 type Reader = {
   prepare(sql: string): StatementSync;
-  runCheckpoints: Pick<RunCheckpoints, 'captureQueued'>;
+  runCheckpoints: Pick<RunCheckpoints, 'captureQueued' | 'captureParked'>;
   terminalPublications: TerminalPublications;
 };
 type Project = (id: string, owner: string) => Projection;
-const queued = `SELECT r.owner,r.subject,r.agent_id,r.session_id,r.payload,CAST(r.rowid AS TEXT) AS ordinal,
+const scheduling = `SELECT r.owner,r.subject,r.agent_id,r.session_id,r.status,r.payload,CAST(r.rowid AS TEXT) AS ordinal,
   m.payload AS summary,coalesce((SELECT max(id) FROM events WHERE run_id=r.id),0) AS cursor
   FROM runs r LEFT JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
     AND m.agent_id=r.agent_id AND m.status=r.status AND m.ordinal=r.rowid
-  WHERE r.id=? AND r.status='queued'`;
+  WHERE r.id=? AND `;
+const queued = scheduling + "r.status='queued'",
+  parked = scheduling + "r.status IN ('requires_action','queued')";
 type Scope = { owner?: string; subject?: string };
 export function readRun(store: Reader, id: string, project: Project, scope: Scope): Run;
 export function readRun(
   store: Reader,
   id: string,
   project: Project,
-  scope: 'admission',
+  scope: 'admission' | 'parked',
 ): Run | undefined;
-export function readRun(store: Reader, id: string, project: Project, scope: Scope | 'admission') {
-  const admit = scope === 'admission';
+export function readRun(
+  store: Reader,
+  id: string,
+  project: Project,
+  scope: Scope | 'admission' | 'parked',
+) {
+  const admit = typeof scope === 'string',
+    boundary = scope === 'parked' ? 'wake' : 'start';
   const row = store
-    .prepare(admit ? queued : 'SELECT owner,subject,payload FROM runs WHERE id=?')
+    .prepare(
+      scope === 'parked'
+        ? parked
+        : admit
+          ? queued
+          : 'SELECT owner,subject,payload FROM runs WHERE id=?',
+    )
     .get(id);
   if (admit && (!row || store.terminalPublications.issue(id))) return;
   if (
@@ -43,7 +57,7 @@ export function readRun(store: Reader, id: string, project: Project, scope: Scop
     run = JSON.parse(saved) as Run;
   } catch (error) {
     if (!admit) throw error;
-    store.terminalPublications.detachedRun(id, 'start');
+    store.terminalPublications.detachedRun(id, boundary);
     return;
   }
   const subject = String(row.subject ?? LEGACY_SUBJECT);
@@ -56,23 +70,24 @@ export function readRun(store: Reader, id: string, project: Project, scope: Scop
       typeof run.digest !== 'string' ||
       run.id !== id ||
       run.owner !== row.owner ||
-      run.status !== 'queued' ||
+      run.status !== row.status ||
       run.agentId !== row.agent_id ||
       run.sessionId !== row.session_id ||
       (run.subject != null && run.subject !== subject) ||
       typeof row.summary !== 'string')
   ) {
-    store.terminalPublications.detachedRun(id, 'start');
+    store.terminalPublications.detachedRun(id, boundary);
     return;
   }
   run.subject = subject;
   const projection = project(id, String(row.owner));
   run.output = projection.messages.map((m) => ({ ...m }));
   run.updatedAt = Math.max(run.updatedAt, projection.updatedAt);
-  if (admit)
-    store.runCheckpoints.captureQueued(run, saved, String(row.summary), {
-      ordinal: String(row.ordinal),
-      cursor: Number(row.cursor),
-    });
+  if (admit) {
+    const origin = { ordinal: String(row.ordinal), cursor: Number(row.cursor) };
+    if (scope === 'admission')
+      store.runCheckpoints.captureQueued(run, saved, String(row.summary), origin);
+    else store.runCheckpoints.captureParked(run, saved, String(row.summary), origin);
+  }
   return run;
 }

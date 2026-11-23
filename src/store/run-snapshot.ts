@@ -4,6 +4,23 @@ import { sourcesOf, transitionFault } from '../core/run-status.js';
 import { inputPreview } from './inspection.js';
 import { waitingOn } from './waiting.js';
 type Db = { prepare(sql: string): StatementSync };
+/** One run as the activity pulse reads it; ordinal is its fixed insertion order. */
+export type SummaryRow = {
+  id: string;
+  agent: string;
+  status: Run['status'];
+  created: number;
+  updated: number;
+  ordinal: number;
+};
+export const summaryRow = (row: Record<string, unknown>, created: number): SummaryRow => ({
+  id: row.run_id as string,
+  agent: row.agent_id as string,
+  status: row.status as Run['status'],
+  created,
+  updated: Number(row.updated),
+  ordinal: Number(row.ordinal),
+});
 export function modelTimelineHead(db: Db, runId: string, owner: string) {
   const row = db
     .prepare(

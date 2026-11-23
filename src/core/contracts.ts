@@ -312,7 +312,12 @@ export type Checkpoint = {
   continuationBrief?: string;
   offeredTools?: string[];
   deadlineAt?: number;
-  suspension?: { kind: 'approval' | 'scheduling'; approvalIds: string[] };
+  suspension?: {
+    kind: 'approval' | 'scheduling';
+    approvalIds: string[];
+    /** Private evidence for a queued approval continuation, discarded on admission. */
+    wake?: { receipt: string; event: number; time: number; approvalIds: string[]; digest: string };
+  };
   grantedAgents?: string[];
   delegationDepth?: number;
   /** Step that owns this delegated child. Older checkpoints can be matched by the recorded child ID. */

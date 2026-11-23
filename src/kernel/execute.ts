@@ -31,7 +31,8 @@ import type { KernelRuntime } from './runtime.js';
 import type { ExecutionSlice } from './types.js';
 import { checkExecution } from './submission.js';
 import { autoApprove, awaitApproval } from './approvals.js';
-import { abandonCallerTool, awaitCallerTool } from './client-tools.js';
+import { abandonCallerTool, awaitCallerTool, parkedFailure } from './client-tools.js';
+import { parkedDecisions } from '../store/parked-decisions.js';
 import { nativeStepId } from './native-turn.js';
 import { runAgentPass } from './agent-pass.js';
 import { orchestrationMode, runOrchestration } from './orchestration.js';
@@ -226,6 +227,27 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
   };
   try {
     rt.admission.starting.add(runId);
+    const parked = {
+      id: runId,
+      owner: run.owner,
+      checkpoint: { suspension: run.checkpoint.suspension, deadlineAt },
+    };
+    const eligible =
+      parked.checkpoint.suspension?.kind === 'approval'
+        ? () => {
+            if (Date.now() >= deadlineAt) throw new ElapsedRunDeadline();
+            const { actions } = parkedDecisions(rt.store, parked);
+            const failure = parkedFailure(actions, Date.now());
+            if (failure)
+              throw new Fault(
+                failure[0],
+                failure[1],
+                failure[0] === 'permission_denied' ? 403 : 408,
+              );
+            if (!actions.some((a) => a.status === 'approved'))
+              throw rt.store.terminalPublications.detachedRun(runId, 'wake');
+          }
+        : undefined;
     const preparing = rt.store.runCheckpoints.startRun(
       run,
       deadlineAt,
@@ -234,9 +256,11 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
         type: 'response.in_progress',
         data: { response: responseObject(view) },
       }),
+      eligible,
     );
     const confirmed = typeof preparing === 'function' ? preparing : await preparing;
     if (!confirmed()) throw rt.store.terminalPublications.detachedRun(runId, 'start');
+    eligible?.();
     started = true;
     rt.admission.starting.delete(runId);
     checkAbort(controller.signal);

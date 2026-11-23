@@ -322,6 +322,15 @@ response API reports `effect_outcome_unknown` with the run ID and the run inspec
 `run_start_confirmed: false`. An authorized cancellation stops dispatch without claiming
 that cancellation is durable. Shutdown leaves unstarted work in its durable queue.
 
+When a parked approval is ready, the gateway queues the same run without holding an
+execution slot while waiting for SQLite. A lost acknowledgement is checked against the
+parked run, its authorizing decisions and the exact queue event. Until confirmed, the
+response API reports `effect_outcome_unknown` and the run inspector shows
+`approval_wake_confirmed: false`. Only the local queue write can be retried; it never
+repeats an approval or a tool call. On readmission the gateway checks for denial or
+expiry again before dispatch. New queue records retain the event and decision evidence
+across restart. This boundary begins after a decision has been saved.
+
 Kernel model turns use the same writer queue. Before sending, the gateway records the
 attempt and verifies that the durable run and the request handed to the worker still
 match. Cancellation while waiting prevents that send. Once a valid answer is ready

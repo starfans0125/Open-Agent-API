@@ -220,11 +220,12 @@ export class Kernel {
   async close(): Promise<void> {
     this.closing = true;
     this.admission.stopAdmissionReads();
+    const wakes = this.admission.wakes.stop();
     this.store.fileWriter.stopCheckpoints();
     this.store.runCheckpoints.stop();
     this.store.terminalPublications.stop();
     for (const c of this.controllers.values()) c.abort();
-    await Promise.allSettled(this.admission.tasks.values());
+    await Promise.allSettled([...this.admission.tasks.values(), ...wakes]);
     for (const runId of this.admission.parked.keys()) {
       if (this.store.terminalPublications.issue(runId)) {
         this.admission.clearParked(runId);
@@ -238,6 +239,7 @@ export class Kernel {
             'interrupted',
             'shutting_down',
             'The gateway shut down while awaiting approval. Explicit resume is required.',
+            'try',
           );
         } catch (error) {
           if (!isCheckpointUnavailable(error)) throw error;

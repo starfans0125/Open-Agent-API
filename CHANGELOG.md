@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- An approved tool no longer stalls until timeout if SQLite commits its return to the queue but loses the acknowledgement. The gateway confirms the original wake before running the tool, without requesting approval again.
 - Queued and readmitted runs now confirm the stored start event before dispatch. Waiting for SQLite no longer blocks the gateway or prevents cancelling an attached start.
 
 ## 0.0.71 (2026-11-23)

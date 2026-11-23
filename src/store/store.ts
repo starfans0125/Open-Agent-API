@@ -13,7 +13,13 @@ import type {
 import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
 import { LIMITS } from '../core/limits.js';
-import { modelTimelineHead, saveSummary, writeStatus } from './run-snapshot.js';
+import {
+  modelTimelineHead,
+  saveSummary,
+  writeStatus,
+  summaryRow,
+  type SummaryRow,
+} from './run-snapshot.js';
 import { readRun } from './run-read.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
@@ -129,23 +135,7 @@ export type MemoryRecord = {
   updatedAt: number;
   runId?: string;
 };
-/** One run as the activity pulse reads it; `ordinal` is the run's fixed insertion order. */
-export type SummaryRow = {
-  id: string;
-  agent: string;
-  status: RunStatus;
-  created: number;
-  updated: number;
-  ordinal: number;
-};
-const summaryRow = (row: Row, created: number): SummaryRow => ({
-  id: row.run_id as string,
-  agent: row.agent_id as string,
-  status: row.status as RunStatus,
-  created,
-  updated: Number(row.updated),
-  ordinal: Number(row.ordinal),
-});
+export type { SummaryRow };
 export class Store {
   readonly db: DatabaseSync;
   readonly fileWriter: FileWriter;
@@ -574,6 +564,9 @@ export class Store {
   queuedRun(id: string): Run | undefined {
     return readRun(this, id, this.runProjection, 'admission');
   }
+  parkedRun(id: string): Run | undefined {
+    return readRun(this, id, this.runProjection, 'parked');
+  }
   private runProjection = (id: string, owner: string) => {
     this.rememberOwner(id, owner);
     return this.output(id);
@@ -935,8 +928,16 @@ export class Store {
     final?: (view: Run) => EventInput,
     committed?: () => void,
     published?: () => void,
+    writer?: 'owned' | 'try',
   ): void {
-    this.record(run, events, { actions, final, committed, published });
+    if (writer === 'owned' && !this.db.isTransaction)
+      throw new Fault('persistence_failed', 'No transaction owns this parked checkpoint.', 500);
+    this.record(
+      run,
+      events,
+      { actions, final, committed, published, tryAcquire: writer === 'try' },
+      writer === 'owned',
+    );
   }
   checkpointTerminal(
     run: Run,
@@ -1097,7 +1098,7 @@ export class Store {
       else wakeWebhook?.();
       options.published?.();
     };
-    if (!writerOwned && options.tryLock)
+    if (!writerOwned && (options.tryLock || options.tryAcquire))
       tryBeginWrite(this.db, Number(this.prepare('PRAGMA busy_timeout').get()!.timeout));
     else if (!writerOwned && !completion) this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1118,6 +1119,7 @@ export class Store {
         this.prepare('UPDATE run_summaries SET agent_id=? WHERE run_id=?').run(run.agentId, run.id);
       }
       for (const spec of specs) events.push(this.insertEvent(run.id, spec, view.updatedAt));
+      checkpoint?.beforeSnapshot?.(view, events);
       saved = this.snapshot(view);
       writeStatus(this, view, saved);
       summary = saveSummary(this, view);

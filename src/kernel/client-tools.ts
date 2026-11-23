@@ -414,8 +414,14 @@ export function abandonCallerTool(store: Store, run: Run, relayCallId: unknown):
   store.approval(action);
 }
 
-/** 挂起的待办过期时运行结束用的错误码：调用方工具是 `client_tool_timeout`，其余照旧。 */
-export function parkedExpiry(actions: Approval[]): [string, string] {
+/** Apply the same decision policy while parked and immediately before a resumed dispatch. */
+export function parkedFailure(actions: Approval[], now: number): [string, string] | undefined {
+  if (actions.some((a) => a.status === 'denied'))
+    return ['permission_denied', 'The API owner denied a pending tool call.'];
+  if (
+    !actions.some((a) => a.status === 'expired' || (a.status === 'pending' && now >= a.expiresAt))
+  )
+    return;
   return actions.some(
     (a) => a.kind === 'client_tool' && (a.status === 'expired' || a.status === 'pending'),
   )

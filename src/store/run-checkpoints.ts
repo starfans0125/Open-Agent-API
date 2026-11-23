@@ -1,13 +1,16 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type Run, type RunEvent } from '../core/contracts.js';
-import { ElapsedRunDeadline, Fault, checkAbort, id } from '../core/util.js';
+import { ElapsedRunDeadline, Fault, checkAbort, id, sha } from '../core/util.js';
 import {
   checkpointProof,
   encodeCheckpointEvents,
   decodeCheckpointEvents,
   type StartCursor,
+  approvalRowsMatch,
+  sameParkedGeneration,
 } from './checkpoint-proof.js';
+import { RecheckParked, type ParkedDecisions } from './parked-decisions.js';
 import { isWriteUnavailable } from './checkpoint.js';
 import type { FileWriter, UploadGuard } from './file-writer.js';
 import { isOutputEvent, type EventInput, type OutputCursor } from './output.js';
@@ -27,12 +30,15 @@ type Publish = (saved: Run, events: RunEvent[]) => void;
 export type RunCheckpointCommit = {
   live: Run;
   final?: (view: Run) => EventInput;
+  beforeSnapshot?: (view: Run, events: RunEvent[]) => void;
   commit: (view: Run, saved: string, summary: string, events: RunEvent[], publish: Publish) => void;
 };
 type RecordChange = (run: Run, events: EventInput[], op: RunCheckpointCommit) => void;
 export type CheckpointSource = {
   id: string;
   start?: StartCursor;
+  parked?: StartCursor;
+  samePark?: () => boolean;
   saved: string;
   scope: string;
   mark?: string;
@@ -40,6 +46,7 @@ export type CheckpointSource = {
   phase: Run['checkpoint']['phase'];
   matches: (first?: number) => boolean;
 };
+export type WakeProof = (() => boolean) & { underWriter: () => boolean };
 class AbsentRunCommit extends Error {}
 export const runCheckpointScope = (run: Run) =>
   JSON.stringify([run.id, run.owner, run.subject ?? null, run.agentId, run.sessionId, run.digest]);
@@ -79,23 +86,48 @@ export class RunCheckpoints {
   captureQueued(live: Run, saved: string, summary: string, start: StartCursor) {
     this.capture(live, live, saved, summary, start);
   }
-  private capture(live: Run, view: Run, saved: string, summary: string, start?: StartCursor) {
+  captureParked(live: Run, saved: string, summary: string, parked: StartCursor) {
+    this.capture(live, live, saved, summary, undefined, parked);
+  }
+  private capture(
+    live: Run,
+    view: Run,
+    saved: string,
+    summary: string,
+    start?: StartCursor,
+    parked?: StartCursor,
+  ) {
     this.sources.set(live, {
       id: view.id,
       start,
+      parked,
+      samePark:
+        parked && view.status === 'requires_action'
+          ? sameParkedGeneration(this.store, view, saved, summary, parked)
+          : undefined,
       saved,
       scope: runCheckpointScope(view),
       mark: view.checkpoint.marks?.at(-1)?.receipt,
       turn: view.checkpoint.turn,
       phase: view.checkpoint.phase,
-      matches: checkpointProof(this.store, view, saved, summary, '[]', start ? { start } : 'model'),
+      matches: checkpointProof(
+        this.store,
+        view,
+        saved,
+        summary,
+        '[]',
+        start ? { start } : parked ? { wake: parked } : 'model',
+      ),
     });
   }
   /** Check under the terminal writer lock, or before adopting a terminal row after a retry. */
   guardQueuedTerminal(live: Run) {
     const source = this.sources.get(live);
-    if (source?.start && (source.scope !== runCheckpointScope(live) || !source.matches()))
-      throw this.detached(live, 'start');
+    if (
+      (source?.start || source?.parked) &&
+      (source.scope !== runCheckpointScope(live) || !source.matches())
+    )
+      throw this.detached(live, source.start ? 'start' : 'wake');
   }
   apply(live: Run, view: Run) {
     // Orchestration owns live references to its stages. Model boundaries change only their own checkpoint fields.
@@ -123,7 +155,13 @@ export class RunCheckpoints {
       },
     });
   }
-  startRun(live: Run, deadlineAt: number, signal: AbortSignal, final: (view: Run) => EventInput) {
+  startRun(
+    live: Run,
+    deadlineAt: number,
+    signal: AbortSignal,
+    final: (view: Run) => EventInput,
+    beforeStart?: () => void,
+  ) {
     const source = this.sources.get(live);
     if (!source?.start || live.status !== 'queued' || source.scope !== runCheckpointScope(live))
       throw this.detached(live, 'start');
@@ -140,10 +178,40 @@ export class RunCheckpoints {
       guard: this.guard(live, signal, deadlineAt),
       signal,
       startEvent: final,
+      beforeStart,
     });
   }
   sourceOf(run: Run) {
     return this.sources.get(run);
+  }
+  wakeRun(live: Run, decisions: ParkedDecisions, signal: AbortSignal) {
+    const source = this.sources.get(live),
+      suspension = live.checkpoint.suspension;
+    if (
+      !source?.parked ||
+      source.scope !== runCheckpointScope(live) ||
+      live.status !== 'requires_action' ||
+      suspension?.kind !== 'approval' ||
+      !decisions.actions.some((a) => a.status === 'approved')
+    )
+      throw this.detached(live, 'wake');
+    const next = JSON.parse(source.saved) as Run;
+    next.subject = live.subject;
+    next.status = 'queued';
+    next.checkpoint.suspension!.wake = {
+      receipt: id('wake'),
+      event: 0,
+      time: 0,
+      approvalIds: decisions.actions.filter((a) => a.status === 'approved').map((a) => a.id),
+      digest: sha(decisions.approved),
+    };
+    return this.write(
+      live,
+      next,
+      source,
+      [{ type: 'run.queued', data: { reason: 'approval_resolved' } }],
+      { wake: decisions, guard: this.guard(live, signal, decisions.expires), signal },
+    );
   }
   model(
     live: Run,
@@ -174,20 +242,26 @@ export class RunCheckpoints {
       signal,
       output,
       startEvent,
+      beforeStart,
+      wake,
     }: {
       guard?: UploadGuard;
       signal?: AbortSignal;
       output?: OutputCursor & { matches: () => boolean };
       startEvent?: (view: Run) => EventInput;
+      beforeStart?: () => void;
+      wake?: ParkedDecisions;
     } = {},
   ) {
     const store = this.store;
-    const boundary = startEvent ? 'start' : output ? 'output' : 'model';
+    const boundary = wake ? 'wake' : startEvent ? 'start' : output ? 'output' : 'model';
     const failure = () =>
       new CheckpointPersistenceFailure(
-        startEvent
-          ? 'The run start could not be confirmed. This admission did not dispatch work.'
-          : undefined,
+        wake
+          ? 'The approval wake checkpoint was not confirmed. No work was dispatched.'
+          : startEvent
+            ? 'The run start could not be confirmed. This admission did not dispatch work.'
+            : undefined,
       );
     let witness: (() => boolean) | undefined,
       written = '',
@@ -201,17 +275,29 @@ export class RunCheckpoints {
     const work = (): undefined => {
       if (
         this.sources.get(live) !== before ||
-        (startEvent && before.scope !== runCheckpointScope(live)) ||
-        !before.matches() ||
+        ((startEvent || wake) && before.scope !== runCheckpointScope(live)) ||
         (output && !output.matches())
       )
         throw this.detached(live, boundary);
+      if (!before.matches()) {
+        if (wake && before.samePark?.()) throw new RecheckParked();
+        throw this.detached(live, boundary);
+      }
+      if (wake && !approvalRowsMatch(store, live, wake.all)) throw new RecheckParked();
+      beforeStart?.();
       this.record(
         frozen ? JSON.parse(frozen) : next,
         frozenEvents ? JSON.parse(frozenEvents) : events,
         {
           live,
           final: startEvent,
+          beforeSnapshot: wake
+            ? (view, batch) => {
+                const anchor = view.checkpoint.suspension!.wake!;
+                anchor.event = batch[0]!.id;
+                anchor.time = batch[0]!.time;
+              }
+            : undefined,
           commit: (view, saved, summary, batch, publish) => {
             if (
               startEvent &&
@@ -222,6 +308,17 @@ export class RunCheckpoints {
                 batch[0]!.id <= before.start.cursor)
             )
               throw failure();
+            if (
+              wake &&
+              (!before.parked ||
+                view.status !== 'queued' ||
+                batch.length !== 1 ||
+                batch[0]!.type !== 'run.queued' ||
+                batch[0]!.data.reason !== 'approval_resolved' ||
+                batch[0]!.id <= before.parked.cursor ||
+                !approvalRowsMatch(store, live, wake.all))
+            )
+              throw failure();
             const encoded = encodeCheckpointEvents(batch),
               matches = checkpointProof(
                 store,
@@ -229,16 +326,19 @@ export class RunCheckpoints {
                 saved,
                 summary,
                 encoded,
-                startEvent && before.start
-                  ? { start: before.start, event: batch[0]!.id }
-                  : output
-                    ? {
-                        output: {
-                          ...output,
-                          cursor: batch.findLast((e) => isOutputEvent(e.type))?.id ?? output.cursor,
-                        },
-                      }
-                    : 'model',
+                wake && before.parked
+                  ? { wake: before.parked, event: batch[0]!.id, approved: wake.approved }
+                  : startEvent && before.start
+                    ? { start: before.start, event: batch[0]!.id }
+                    : output
+                      ? {
+                          output: {
+                            ...output,
+                            cursor:
+                              batch.findLast((e) => isOutputEvent(e.type))?.id ?? output.cursor,
+                          },
+                        }
+                      : 'model',
               );
             if (!matches()) throw failure();
             witness = matches;
@@ -250,7 +350,7 @@ export class RunCheckpoints {
               const inspect = (): 'committed' | 'absent' | 'unknown' => {
                 if (
                   store.db.isTransaction ||
-                  (startEvent &&
+                  ((startEvent || wake) &&
                     (this.sources.get(live) !== before ||
                       runCheckpointScope(live) !== before.scope))
                 )
@@ -297,10 +397,10 @@ export class RunCheckpoints {
         ? store.fileWriter.prepare(live.owner, guard, work, { until, onWait: freeze })
         : store.fileWriter.checkpoint(live.owner, work, { onWait: freeze });
     };
-    const proof = () => {
+    const verify = (writerOwned: boolean) => {
       try {
         return (
-          !store.db.isTransaction &&
+          store.db.isTransaction === writerOwned &&
           !!witness?.() &&
           JSON.stringify({ ...live, output: [] }) === written
         );
@@ -308,6 +408,9 @@ export class RunCheckpoints {
         return false;
       }
     };
+    const proof: WakeProof = Object.assign(() => verify(false), {
+      underWriter: () => verify(true),
+    });
     const recover = async (error: unknown): Promise<typeof proof> => {
       for (;;) {
         if (error instanceof PendingTerminalCommit) {
@@ -317,6 +420,12 @@ export class RunCheckpoints {
           if (state === 'committed') return proof;
           if (state === 'stopped') throw error;
         } else if (!(error instanceof AbsentRunCommit) && !isWriteUnavailable(error)) {
+          if (
+            wake &&
+            (error instanceof RecheckParked ||
+              (error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR'))
+          )
+            throw error;
           if (!guard) throw this.detached(live, boundary);
           if (error instanceof Fault && error.code !== 'persistence_failed') throw error;
           throw failure();

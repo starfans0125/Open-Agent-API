@@ -7,9 +7,11 @@ import { Fault } from '../core/util.js';
 import type { Store } from '../store/store.js';
 import { WebhookCaptureUnavailable, isWriteUnavailable } from '../store/checkpoint.js';
 import { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { parkedDecisions } from '../store/parked-decisions.js';
+import { ParkedWakes } from './parked-wakes.js';
 import type { NodeHub } from '../fabric/network.js';
 import { responseObject } from './response-object.js';
-import * as clientTools from './client-tools.js';
+import { parkedFailure } from './client-tools.js';
 import { estimateStart, type Sample } from './queue-estimate.js';
 import { terminalEventType } from './run-state.js';
 import type { KernelLimits, QueueInsight } from './types.js';
@@ -52,7 +54,31 @@ export class Admission {
   /** Stored-duration fallback per owner+agent, refreshed at most every 5 s. */
   private storedDurations = new Map<string, { at: number; sample: number[] }>();
   private runKeys = new Map<string, string>();
-  constructor(private readonly rt: AdmissionRuntime) {}
+  readonly wakes: ParkedWakes;
+  constructor(private readonly rt: AdmissionRuntime) {
+    this.wakes = new ParkedWakes(rt.store, {
+      closing: () => rt.closing(),
+      parked: (id) => this.parked.has(id),
+      queued: (id) => {
+        this.enqueue(id);
+        setImmediate(() => {
+          if (!rt.closing() && this.parked.has(id)) {
+            this.scheduleParked(id);
+            this.pump();
+          }
+        });
+      },
+      retry: (id, immediate) => this.retryParked(id, immediate ? 0 : 1000),
+      cancelLocked: (run) =>
+        this.finishParked(
+          run,
+          'cancelled',
+          'cancelled',
+          'Execution was cancelled while awaiting approval.',
+          'owned',
+        ),
+    });
+  }
   /** 运行槽计数的不变量检查：违反时记数并发出进程警告（测试通过 stats().breaches 断言）。 */
   private checkSlots(): void {
     if (this.active >= 0 && this.active <= this.rt.limits.maxActiveRuns) return;
@@ -262,6 +288,7 @@ export class Admission {
     status: 'failed' | 'cancelled' | 'interrupted' | 'incomplete',
     code?: string,
     message?: string,
+    writer?: 'owned' | 'try',
   ): void {
     run.status = status;
     if (code && message) run.error = { code, message };
@@ -279,17 +306,18 @@ export class Admission {
         this.queue = this.queue.filter((id) => id !== run.id);
       },
       () => this.rt.releaseRun(run),
+      writer,
     );
   }
   scheduleParked(runId: string): boolean {
     if (this.rt.closing() || this.tasks.has(runId) || !this.parked.has(runId)) return true;
-    if (this.retrying.get(runId)) return false;
+    if (this.retrying.get(runId) || this.wakes.has(runId)) return false;
     try {
       const pending = this.rt.store.terminalPublications.issue(runId);
       if (pending) throw pending;
       this.checkParked(runId);
-      this.retrying.delete(runId);
-      return true;
+      if (this.retrying.get(runId) === false) this.retrying.delete(runId);
+      return !this.wakes.has(runId) && !this.retrying.get(runId);
     } catch (error) {
       if (error instanceof PendingTerminalCommit) {
         this.retrying.set(runId, true);
@@ -316,65 +344,56 @@ export class Admission {
           'A parked decision could not be checkpointed; scheduling will retry.',
           'OAAParkedCheckpoint',
         );
-      this.retrying.set(runId, true);
-      clearTimeout(this.parked.get(runId));
-      this.parked.set(
-        runId,
-        setTimeout(() => {
-          this.retrying.set(runId, false);
-          this.scheduleParked(runId);
-          this.pump();
-        }, 1000).unref(),
-      );
+      this.retryParked(runId, 1000);
       return false;
     }
   }
+  private retryParked(runId: string, ms: number) {
+    if (this.rt.closing() || !this.parked.has(runId)) return;
+    clearTimeout(this.parked.get(runId));
+    this.retrying.set(runId, true);
+    this.parked.set(
+      runId,
+      setTimeout(() => {
+        this.retrying.set(runId, false);
+        this.scheduleParked(runId);
+        this.pump();
+      }, ms).unref(),
+    );
+  }
   private checkParked(runId: string): void {
-    const run = this.rt.store.run(runId);
-    const deadline = run.checkpoint.deadlineAt ?? Infinity;
-    const now = Date.now();
-    if (!['requires_action', 'queued'].includes(run.status)) {
+    const run = this.rt.store.parkedRun(runId);
+    if (!run) {
+      this.rt.store.terminalPublications.requireConfirmed(runId);
       this.clearParked(runId);
       return;
     }
+    const deadline = run.checkpoint.deadlineAt ?? Infinity;
+    const now = Date.now();
     if (now >= deadline) {
       this.finishParked(
         run,
         'incomplete',
         'run_timeout',
         'The run deadline expired while waiting.',
+        'try',
       );
       return;
     }
     let wakeAt = deadline;
     if (run.checkpoint.suspension) {
-      const actions = run.checkpoint.suspension.approvalIds.map((id) =>
-        this.rt.store.getApproval(id, run.owner),
-      );
-      if (actions.some((a) => a.status === 'denied')) {
-        this.finishParked(
-          run,
-          'failed',
-          'permission_denied',
-          'The API owner denied a pending tool call.',
-        );
-        return;
-      }
-      if (
-        actions.some(
-          (a) => a.status === 'expired' || (a.status === 'pending' && now >= a.expiresAt),
-        )
-      ) {
-        this.finishParked(run, 'failed', ...clientTools.parkedExpiry(actions));
+      const decisions = parkedDecisions(this.rt.store, run),
+        actions = decisions.actions;
+      const failure = parkedFailure(actions, now);
+      if (failure) {
+        this.finishParked(run, 'failed', ...failure, 'try');
         return;
       }
       if (run.status === 'requires_action' && actions.some((a) => a.status === 'approved')) {
-        run.status = 'queued';
-        this.rt.store.checkpoint(run, [
-          { type: 'run.queued', data: { reason: 'approval_resolved' } },
-        ]);
-        if (!this.parked.has(runId)) return;
-        this.enqueue(run.id);
+        clearTimeout(this.parked.get(runId));
+        this.parked.set(runId, undefined);
+        this.wakes.begin(run, decisions);
+        return;
       }
       wakeAt = Math.min(
         deadline,
@@ -382,6 +401,10 @@ export class Admission {
       );
     }
     clearTimeout(this.parked.get(runId));
+    if (!Number.isFinite(wakeAt)) {
+      this.parked.set(runId, undefined);
+      return;
+    }
     this.parked.set(
       runId,
       setTimeout(

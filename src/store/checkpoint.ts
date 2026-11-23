@@ -14,6 +14,7 @@ export type CheckpointOptions = {
   published?: () => void;
   failedSteps?: ExecutionStep[];
   tryLock?: boolean;
+  tryAcquire?: boolean;
 };
 
 /** No durable record of the required delivery could be written with this checkpoint. */
