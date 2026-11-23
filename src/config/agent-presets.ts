@@ -520,7 +520,7 @@ async function executableFile(candidate: string): Promise<boolean> {
   }
 }
 
-/** Resolve the first executable `names` entry on PATH. Only file metadata is read; nothing runs. */
+/** Resolve by file metadata, or by a small npm batch shim on Windows. Nothing runs. */
 export async function findOnPath(
   names: readonly string[],
   pathEnv = process.env.PATH ?? '',
@@ -537,7 +537,8 @@ export async function findOnPath(
       if (!candidate || !(await executableFile(candidate))) continue;
       if (realpathIncludes) {
         try {
-          const real = npmShimTarget(candidate) ?? (await realpath(candidate));
+          const shim = process.platform === 'win32' ? npmShimTarget(candidate) : undefined;
+          const real = shim ?? (await realpath(candidate));
           if (!real.toLowerCase().includes(realpathIncludes)) continue;
         } catch {
           continue;

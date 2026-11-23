@@ -10,7 +10,12 @@ import { promisify } from 'node:util';
 import { runAcp, type AcpTimings } from '../src/engines/acp.js';
 import { gatewaySchema, initialize, workerSchema } from '../src/config/config.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
-import { acpPresets, discoverAcpAgents, nativeBackends } from '../src/config/agent-presets.js';
+import {
+  acpPresets,
+  discoverAcpAgents,
+  findOnPath,
+  nativeBackends,
+} from '../src/config/agent-presets.js';
 import { conversionProfile } from '../src/engines/conformance.js';
 import { createGateway } from '../src/gateway/server.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
@@ -639,6 +644,29 @@ async function fakeBinaries(names: string[]) {
   );
   return { root, bin };
 }
+
+test(
+  'POSIX discovery identifies an executable by its real path, not its contents',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const root = await tempDir('oaa-path-marker-');
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await writeFile(path.join(root, 'cursor.js'), '');
+    for (const name of ['agent', 'agent.cmd']) {
+      await writeFile(path.join(root, name), '"%dp0%\\cursor.js" %*', { mode: 0o755 });
+      assert.equal(await findOnPath([name], root, 'cursor'), undefined);
+    }
+    const real = path.join(root, 'cursor-native');
+    await writeFile(real, '', { mode: 0o111 });
+    await symlink(real, path.join(root, 'vendor-agent'));
+    assert.equal(
+      await findOnPath(['vendor-agent'], root, 'cursor'),
+      path.join(root, 'vendor-agent'),
+    );
+  },
+);
 
 test('discovery finds installed ACP executables by name only and init records them disabled', async () => {
   const { root, bin } = await fakeBinaries(['gemini', 'qwen', 'dsh', 'codex-acp', 'npx', 'agent']);

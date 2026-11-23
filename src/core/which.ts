@@ -3,7 +3,7 @@
  * and launching. On Windows a bare name or an extension-less path is resolved through PATHEXT,
  * the way `where` does, so `codex` finds `codex.cmd` / `codex.exe`. File metadata only; nothing runs.
  */
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 /** Extensions tried for a bare command name, from PATHEXT (lower-cased, with a sane default). */
@@ -50,15 +50,32 @@ export function resolveWindowsCommand(
  * or undefined when the batch file is anything else.
  */
 export function npmShimTarget(shimPath: string, text?: string): string | undefined {
+  if (!/\.(cmd|bat)$/i.test(shimPath)) return undefined;
+  const maxBytes = 16_384;
   let body = text;
   if (body === undefined) {
+    let fd: number | undefined;
     try {
-      body = readFileSync(shimPath, 'utf8');
+      fd = openSync(shimPath, 'r');
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size > maxBytes) return undefined;
+      // Bound the read even if the launcher is replaced or grows during discovery.
+      const bytes = Buffer.alloc(info.size + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = readSync(fd, bytes, length, bytes.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      if (length !== info.size) return undefined;
+      body = bytes.toString('utf8', 0, length);
     } catch {
       return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   }
-  if (body.length > 16_384 || !/%\*/.test(body)) return undefined;
+  if (body.length > maxBytes || !/%\*/.test(body)) return undefined;
   const match = /"%~?dp0%?\\([^"%]+\.(?:js|mjs|cjs))"/i.exec(body);
   if (!match) return undefined;
   const target = path.join(path.dirname(shimPath), match[1]!);

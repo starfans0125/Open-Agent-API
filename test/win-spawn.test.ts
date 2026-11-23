@@ -86,6 +86,22 @@ test('npmShimTarget reads the entry point of an npm cmd-shim', () => {
   assert.equal(npmShimTarget('x.cmd', '@echo off\r\nnode other.js'), undefined);
 });
 
+test('only small batch launchers are read as npm shims', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-shim-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const entry = path.join(dir, 'cli.js');
+  const shim = '"%dp0%\\cli.js" %*';
+  await writeFile(entry, '');
+  for (const name of ['tool.cmd', 'tool.BAT', 'tool.exe']) {
+    const file = path.join(dir, name);
+    await writeFile(file, shim);
+    assert.equal(npmShimTarget(file), name === 'tool.exe' ? undefined : entry);
+  }
+  const big = path.join(dir, 'large.cmd');
+  await writeFile(big, shim.padEnd(16_385));
+  assert.equal(npmShimTarget(big), undefined);
+});
+
 test('launchPlan is a pass-through outside Windows', () => {
   assert.deepEqual(launchPlan('codex', ['exec', 'a b'], process.env, 'linux'), {
     command: 'codex',

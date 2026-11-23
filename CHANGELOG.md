@@ -6,6 +6,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## 0.0.72 (2026-11-24)
 
+- On macOS and Linux, discovering agents checks executable paths without opening the binaries. An agent installed on a removable volume no longer holds up startup while the OS requests access to its contents.
 - The ACP worker waits for accepted text and progress callbacks before reporting success. A slow or failed delivery is no longer hidden by an earlier `end_turn`; cancellation does not resend the prompt.
 - Embed EverythingACP 0.4.0: generated wrappers now carry a package record, managed launches verify recorded assets as well as the recipe, and `oaa acp` exposes the bundled upstream CLI. Existing unrecorded recipe-pinned wrappers keep working. The desktop and console interface are unchanged.
 - Opening an approval and parking or yielding a run now verify their own committed records. A lost SQLite acknowledgement no longer fails an already approved run, publishes a phantom request, or repeats a tool. A native caller's pending step and request are registered together.
