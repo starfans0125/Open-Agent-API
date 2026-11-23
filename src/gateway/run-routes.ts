@@ -9,12 +9,23 @@ import { responseObject } from './protocol.js';
 import { cursor, streamEvents } from './compat-stream.js';
 import { outputPage } from '../store/inspection.js';
 import { observeAuthorization, revalidateObservation } from './streams.js';
+import { requestGrant } from './request-grant.js';
 import { etagMatches } from './overview.js';
 import { streamSlots } from './stream-slots.js';
 import { buildTimeline } from './timeline.js';
 import { attachTimelineTraces, runTraceOf } from './run-trace.js';
 import { runImageSummary } from './image-summary.js';
 import { Fault, faultOf } from '../core/util.js';
+
+const confirmationFlag = {
+  decision: 'approval_decision_confirmed',
+  wake: 'approval_wake_confirmed',
+  start: 'run_start_confirmed',
+  output: 'output_checkpoint_confirmed',
+  model: 'model_checkpoint_confirmed',
+  terminal: 'terminal_commit_confirmed',
+  detached: 'terminal_commit_confirmed',
+} as const;
 
 // Request schemas are built once: constructing a zod schema costs far more than parsing with it.
 const offsetLimit = (max: number, fallback: number) => ({
@@ -139,6 +150,8 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
   });
   app.get('/v1/runs/:id/actions', async (req) => {
     const run = ownedIdentity(req);
+    const issue = store.terminalPublications.issue(run.id);
+    if (issue?.boundary === 'decision') throw issue;
     const q = actionsQuery.parse(req.query);
     return store.actionPage(run.id, run.owner, q.offset, q.limit);
   });
@@ -146,6 +159,8 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     const run = ownedIdentity(req);
     const action = store.getApproval((req.params as { action: string }).action, run.owner);
     if (action.runId !== run.id) throw new Fault('approval_not_found', 'Approval not found.', 404);
+    const issue = store.terminalPublications.issue(run.id);
+    if (issue?.boundary === 'decision') throw issue;
     reply.header('Content-Disposition', 'attachment; filename="approval.json"');
     return reply.type('application/json').send(JSON.stringify(action));
   });
@@ -215,17 +230,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     return {
       response: responseObject(run),
       status: run.status,
-      ...(issue?.boundary === 'wake'
-        ? { approval_wake_confirmed: false }
-        : issue?.boundary === 'start'
-          ? { run_start_confirmed: false }
-          : issue?.boundary === 'output'
-            ? { output_checkpoint_confirmed: false }
-            : issue?.boundary === 'model'
-              ? { model_checkpoint_confirmed: false }
-              : issue
-                ? { terminal_commit_confirmed: false }
-                : {}),
+      ...(issue ? { [confirmationFlag[issue.boundary]]: false } : {}),
       error: run.error,
       route: run.route,
       steps: store.steps(run.id),
@@ -259,11 +264,18 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
       kernel.resume(req.principal, (req.params as { id: string }).id, providerKeyOf(req)),
     ),
   );
-  app.post('/v1/runs/:id/actions/:action', async (req) => {
+  app.post('/v1/runs/:id/actions/:action', async (req, reply) => {
     const p = req.params as { id: string; action: string };
     const b = decisionBody.parse(req.body);
     // 调用方工具的待办不能人工批准：由 kernel.decide 检查（action_kind_mismatch）。
-    kernel.decide(req.principal, p.id, p.action, b.decision, b.response);
+    await kernel.decide(
+      req.principal,
+      p.id,
+      p.action,
+      b.decision,
+      b.response,
+      requestGrant(auth, req, reply),
+    );
     return { resolved: true };
   });
   app.post('/v1/runs/:id/reconcile', async (req) => {

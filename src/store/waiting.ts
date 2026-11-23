@@ -6,6 +6,7 @@
 import type { StatementSync } from 'node:sqlite';
 import type { RunStatus } from '../core/contracts.js';
 import { pendingWaiter } from './approval-rows.js';
+import { Fault } from '../core/util.js';
 
 type Db = { prepare(sql: string): StatementSync };
 type Row = Record<string, unknown>;
@@ -30,15 +31,41 @@ export function refreshWaiting(db: Db, runId: string): { name: string; value: un
     .prepare('SELECT owner,agent_id,status,payload FROM run_summaries WHERE run_id=?')
     .get(runId) as Row | undefined;
   if (!row) return [];
-  const summary = JSON.parse(row.payload as string) as { waiting_on?: string };
-  const next = waitingOn(db, runId, row.status as RunStatus).waiting_on;
-  if (summary.waiting_on === next) return [];
+  return updateWaiting(
+    db,
+    runId,
+    String(row.owner),
+    String(row.agent_id),
+    row.status as RunStatus,
+    String(row.payload),
+  ).notices;
+}
+/** Under an approval writer, derive the exact post-decision summary from its original bytes. */
+export function updateWaiting(
+  db: Db,
+  runId: string,
+  owner: string,
+  agentId: string,
+  status: RunStatus,
+  before: string,
+) {
+  const summary = JSON.parse(before) as { waiting_on?: string };
+  const next = waitingOn(db, runId, status).waiting_on;
+  if (summary.waiting_on === next) return { payload: before, notices: [] };
   if (next) summary.waiting_on = next;
   else delete summary.waiting_on;
-  db.prepare('UPDATE run_summaries SET payload=? WHERE run_id=?').run(
-    JSON.stringify(summary),
-    runId,
-  );
-  const value = { owner: row.owner, runId, agentId: row.agent_id, status: row.status };
-  return [{ name: 'summary', value }];
+  const payload = JSON.stringify(summary);
+  if (
+    !db
+      .prepare(
+        'UPDATE run_summaries SET payload=? WHERE run_id=? AND owner=? AND agent_id=? AND status=? AND payload=?',
+      )
+      .run(payload, runId, owner, agentId, status, before).changes
+  )
+    throw new Fault(
+      'persistence_failed',
+      'The approval waiting summary changed before publication.',
+      500,
+    );
+  return { payload, notices: [{ name: 'summary', value: { owner, runId, agentId, status } }] };
 }

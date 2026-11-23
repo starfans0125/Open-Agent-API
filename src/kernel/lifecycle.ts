@@ -97,8 +97,17 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'invoke');
   const boundary = rt.store.terminalPublications.issue(runId)?.boundary;
-  const wake = rt.admission.wakes.cancel(run);
   const controller = rt.controllers.get(runId);
+  const decision = rt.store.approvalDecisions.held(run);
+  const wake =
+    rt.admission.wakes.cancel(run) ??
+    (decision && run.checkpoint.suspension && !controller
+      ? rt.admission.wakes.cancelDecision(run, decision.fence)
+      : undefined);
+  if (decision) {
+    decision.abort();
+    controller?.abort();
+  }
   if (boundary === 'start' || boundary === 'model' || boundary === 'output') controller?.abort();
   rt.store.terminalPublications.requireConfirmed(runId);
   if (wake) {

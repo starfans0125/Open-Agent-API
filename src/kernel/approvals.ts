@@ -3,10 +3,23 @@ import type { Principal, Run } from '../core/contracts.js';
 import { terminal, visibleSubject } from '../core/contracts.js';
 import type { Approval } from '../store/store.js';
 import { findStepApproval, pendingWaiter } from '../store/approval-rows.js';
+import { confirmedApproval } from '../store/approval-evidence.js';
+import type { PendingTerminalCommit } from '../store/terminal-publication.js';
+import type { UploadGuard } from '../store/file-writer.js';
 import { Fault, canonical, checkAbort, id } from '../core/util.js';
 import { ApprovalSuspension } from '../core/suspension.js';
 import type { KernelRuntime } from './runtime.js';
 import { authorize } from './submission.js';
+
+function readDecision(rt: KernelRuntime, run: Run, actionId: string) {
+  try {
+    const action = confirmedApproval(rt.store, run, actionId);
+    if (action) return action;
+  } catch {
+    /* Unreadable consent is not permission to continue. */
+  }
+  throw rt.store.terminalPublications.detachedRun(run.id, 'decision');
+}
 
 export async function awaitApproval(
   rt: KernelRuntime,
@@ -17,6 +30,7 @@ export async function awaitApproval(
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   checkAbort(signal);
+  rt.store.terminalPublications.requireConfirmed(run.id);
   const wanted = canonical(detail);
   const existing = findStepApproval(rt.store, run.id, stepId, (a) => {
     const { response: _legacyResponse, ...legacyDetail } = a.detail;
@@ -26,6 +40,12 @@ export async function awaitApproval(
         : a.detail;
     return canonical(requested) === wanted && ['approved', 'denied', 'pending'].includes(a.status);
   });
+  if (
+    existing &&
+    existing.status !== 'pending' &&
+    JSON.stringify(readDecision(rt, run, existing.id).action) !== JSON.stringify(existing)
+  )
+    throw rt.store.terminalPublications.detachedRun(run.id, 'decision');
   if (existing?.status === 'approved')
     return {
       ...(existing.response ?? (existing.detail.response as Record<string, unknown>) ?? {}),
@@ -51,9 +71,15 @@ export async function awaitApproval(
       throw new Fault('approval_expired', 'Approval deadline expired.', 409);
     throw new ApprovalSuspension([a.id]);
   }
+  let answerSource: string | undefined;
+  const confirmAnswer = () => {
+    if (answerSource !== undefined && readDecision(rt, run, a.id).source !== answerSource)
+      throw rt.store.terminalPublications.detachedRun(run.id, 'decision');
+  };
   try {
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
       let settled = false;
+      let waitingFor: PendingTerminalCommit | undefined;
       const cleanup = () => {
         clearTimeout(timer);
         rt.store.events.off(`approval:${a.id}`, check);
@@ -63,8 +89,26 @@ export async function awaitApproval(
         if (settled) return;
         try {
           checkAbort(signal);
-          const current = rt.store.getApproval(a.id, run.owner);
+          const issue = rt.store.terminalPublications.issue(run.id);
+          if (issue?.boundary === 'decision') {
+            if (waitingFor !== issue) {
+              waitingFor = issue;
+              clearTimeout(timer);
+              void issue.settlement.then((state) => {
+                if (settled) return;
+                if (state === 'stopped') {
+                  settled = true;
+                  cleanup();
+                  reject(issue);
+                } else check();
+              });
+            }
+            return;
+          }
+          if (issue) throw issue;
+          const { action: current, source } = readDecision(rt, run, a.id);
           if (current.status === 'pending' && Date.now() < a.expiresAt) return arm();
+          if (current.status === 'approved' || current.status === 'denied') answerSource = source;
           settled = true;
           cleanup();
           if (current.status === 'approved')
@@ -95,15 +139,26 @@ export async function awaitApproval(
       check();
     });
   } finally {
-    const current = rt.store.getApproval(a.id, run.owner);
-    if (current.status === 'pending') {
-      current.status = 'expired';
-      rt.store.approval(current);
+    // An aborted native run expires pending actions in its cooperative terminal transaction.
+    // Do not block on a second writer, or revive it while its cancellation is outstanding.
+    const issue = rt.store.terminalPublications.issue(run.id);
+    if (!signal.aborted && issue?.boundary === 'decision' && (await issue.settlement) === 'stopped')
+      throw issue;
+    if (!signal.aborted) {
+      confirmAnswer();
+      const current = rt.store.getApproval(a.id, run.owner);
+      if (current.status === 'pending') {
+        current.status = 'expired';
+        rt.store.approval(current);
+      }
+      if (!terminal(run.status)) {
+        run.status = pendingWaiter(rt.store, run.id) ? 'requires_action' : 'in_progress';
+        rt.store.save(run);
+      }
+      // Synchronous approval and summary observers run before the worker receives its reply.
+      confirmAnswer();
     }
-    if (!terminal(run.status)) {
-      run.status = pendingWaiter(rt.store, run.id) ? 'requires_action' : 'in_progress';
-      rt.store.save(run);
-    }
+    if (answerSource !== undefined) checkAbort(signal);
   }
 }
 /**
@@ -141,7 +196,8 @@ export function decide(
   approvalId: string,
   decision: 'approve' | 'deny',
   response: Record<string, unknown> = {},
-): void {
+  grant?: UploadGuard,
+): void | Promise<void> {
   const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
   authorize(principal, run.agentId, 'approve');
   if (
@@ -161,6 +217,7 @@ export function decide(
       'This action waits for the caller to return a tool result; it cannot be approved or denied here.',
       409,
     );
+  if (a.runId === runId) rt.store.terminalPublications.requireConfirmed(runId);
   if (
     a.runId !== runId ||
     terminal(run.status) ||
@@ -168,12 +225,17 @@ export function decide(
     Date.now() >= a.expiresAt
   )
     throw new Fault('stale_approval', 'Approval is no longer pending.', 409);
-  a.status = decision === 'approve' ? 'approved' : 'denied';
-  a.response = response;
-  rt.store.approval(a, {
-    type: 'approval.resolved',
-    data: { approval_id: a.id, decision, actor: principal.name },
-  });
-  rt.admission.scheduleParked(runId);
-  rt.admission.pump();
+  return rt.store.approvalDecisions.record(
+    run,
+    a,
+    decision,
+    response,
+    principal.name,
+    () => {
+      if (rt.closing()) return;
+      rt.admission.scheduleParked(runId);
+      rt.admission.pump();
+    },
+    grant,
+  );
 }

@@ -310,6 +310,7 @@ export class Admission {
     );
   }
   scheduleParked(runId: string): boolean {
+    if (this.rt.store.approvalDecisions.has(runId)) return false;
     if (this.rt.closing() || this.tasks.has(runId) || !this.parked.has(runId)) return true;
     if (this.retrying.get(runId) || this.wakes.has(runId)) return false;
     try {
@@ -323,7 +324,11 @@ export class Admission {
         this.retrying.set(runId, true);
         void error.settlement.then((state) => {
           this.retrying.delete(runId);
-          if (state === 'absent' && !this.rt.closing() && this.parked.has(runId)) {
+          if (
+            (state === 'absent' || (state === 'committed' && error.boundary === 'decision')) &&
+            !this.rt.closing() &&
+            this.parked.has(runId)
+          ) {
             this.scheduleParked(runId);
             this.pump();
           }

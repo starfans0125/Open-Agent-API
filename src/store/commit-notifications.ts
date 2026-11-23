@@ -1,6 +1,7 @@
 import type { EventEmitter } from 'node:events';
+export type CommitNotice = { name: string; value: unknown };
 export class CommitNotifications {
-  private notifications: { name: string; value: unknown }[] = [];
+  private notifications: CommitNotice[] = [];
   private notifying = false;
   constructor(private readonly events: EventEmitter) {}
   clear() {
@@ -18,7 +19,7 @@ export class CommitNotifications {
       });
     }
   }
-  publish(batch: { name: string; value: unknown }[]): void {
+  publish(batch: CommitNotice[]): void {
     // Reentrant observers may write more events; never deliver them ahead of this committed batch.
     this.notifications.push(...batch);
     if (this.notifying) return;

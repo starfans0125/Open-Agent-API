@@ -7,6 +7,7 @@ type Evidence =
   | 'model'
   | { start: StartCursor; event?: number }
   | { wake: StartCursor; event?: number; approved?: string }
+  | { decision: StartCursor; event?: number; approved: string }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
@@ -63,7 +64,7 @@ export function sameParkedGeneration(
   const sql =
     `SELECT 1 FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
     AND m.agent_id=r.agent_id AND m.status=r.status AND m.ordinal=r.rowid AND m.total_tokens=$tokens AND m.usage_known=$known
-    WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status='requires_action'
+    WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status=$status
     AND json_remove(r.payload,'$.updatedAt','$.checkpoint.bridge.delivered')=json_remove($saved,'$.updatedAt','$.checkpoint.bridge.delivered')
     AND json_remove(m.payload,'$.updated_at','$.waiting_on')=json_remove($summary,'$.updated_at','$.waiting_on')` +
     generation;
@@ -72,6 +73,7 @@ export function sameParkedGeneration(
     owner: run.owner,
     subject: run.subject ?? LEGACY_SUBJECT,
     agent: run.agentId,
+    status: run.status,
     session: run.sessionId,
     saved,
     summary,
@@ -113,22 +115,29 @@ export function checkpointProof(
   const sql =
     evidence === 'model'
       ? modelProof
-      : 'wake' in evidence
+      : 'decision' in evidence
         ? (evidence.event === undefined
-            ? 'SELECT 1 AS parked_confirmed'
-            : 'SELECT 1 AS wake_confirmed') +
+            ? 'SELECT 1 AS pending_decision_confirmed'
+            : 'SELECT 1 AS decision_confirmed') +
           startFacts +
           ' AND ' +
           decisionsMatch
-        : 'start' in evidence
+        : 'wake' in evidence
           ? (evidence.event === undefined
-              ? 'SELECT 1 AS queued_confirmed'
-              : 'SELECT 1 AS start_confirmed') + startFacts
-          : 'output' in evidence
-            ? outputProof
-            : 'step' in evidence
-              ? stepProof
-              : terminalProof;
+              ? 'SELECT 1 AS parked_confirmed'
+              : 'SELECT 1 AS wake_confirmed') +
+            startFacts +
+            ' AND ' +
+            decisionsMatch
+          : 'start' in evidence
+            ? (evidence.event === undefined
+                ? 'SELECT 1 AS queued_confirmed'
+                : 'SELECT 1 AS start_confirmed') + startFacts
+            : 'output' in evidence
+              ? outputProof
+              : 'step' in evidence
+                ? stepProof
+                : terminalProof;
   const facts: Record<string, string | number> = {
     run: run.id,
     owner: run.owner,
@@ -144,13 +153,13 @@ export function checkpointProof(
   if (evidence !== 'model' && 'start' in evidence) {
     Object.assign(facts, evidence.start, { session: run.sessionId, start: evidence.event ?? 0 });
   }
-  if (evidence !== 'model' && 'wake' in evidence)
-    Object.assign(facts, evidence.wake, {
+  if (evidence !== 'model' && ('wake' in evidence || 'decision' in evidence))
+    Object.assign(facts, 'wake' in evidence ? evidence.wake : evidence.decision, {
       session: run.sessionId,
       start: evidence.event ?? 0,
       decisions: evidence.approved ?? '[]',
     });
-  if (evidence === 'model' || 'start' in evidence || 'wake' in evidence)
+  if (evidence === 'model' || 'start' in evidence || 'wake' in evidence || 'decision' in evidence)
     return (first?: number) =>
       first === undefined
         ? !!store.prepare(sql).get(facts)

@@ -57,6 +57,22 @@ export class ParkedWakes {
     }
     return w.cancel.promise;
   }
+  /** Cancellation while an operator decision waits for SQLite has not reached a wake yet. */
+  cancelDecision(run: Run, fence: () => boolean) {
+    const existing = this.cancel(run);
+    if (existing) return existing;
+    const w: Wake = {
+      run,
+      scope: runCheckpointScope(run),
+      controller: new AbortController(),
+      fence,
+      drained: Promise.withResolvers<void>(),
+    };
+    this.active.set(run.id, w);
+    const cancelled = this.cancel(run)!;
+    void this.cancelStored(w);
+    return cancelled;
+  }
   begin(run: Run, decisions: ParkedDecisions) {
     if (this.active.has(run.id)) return;
     const before = this.store.runCheckpoints.sourceOf(run);
@@ -70,7 +86,10 @@ export class ParkedWakes {
     };
     this.active.set(run.id, w);
     const fail = (error: unknown) => {
-      if (this.hooks.closing() || error instanceof PendingTerminalCommit) {
+      if (
+        this.hooks.closing() ||
+        (error instanceof PendingTerminalCommit && !(w.cancel && error.boundary === 'decision'))
+      ) {
         this.end(w, error);
         return;
       }
@@ -135,9 +154,9 @@ export class ParkedWakes {
         } catch (error) {
           if (error instanceof PendingTerminalCommit) {
             w.cancel?.reject(error);
-            if (error.boundary !== 'terminal') throw error;
+            if (error.boundary !== 'terminal' && error.boundary !== 'decision') throw error;
             const state = await error.settlement;
-            if (state === 'committed') break;
+            if (state === 'committed' && error.boundary === 'terminal') break;
             if (state === 'stopped') throw error;
           } else if (!isCheckpointUnavailable(error)) throw error;
           await delay(backoff, undefined, { signal: this.stopSignal.signal });

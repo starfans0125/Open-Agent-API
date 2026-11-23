@@ -50,7 +50,7 @@ import {
   type DispatchFence,
   type UnprovedDispatch,
 } from './step-preparation.js';
-import { CommitNotifications } from './commit-notifications.js';
+import { CommitNotifications, type CommitNotice } from './commit-notifications.js';
 import { terminalNotice, TerminalPublications } from './terminal-publication.js';
 import {
   clearStepIssues,
@@ -84,6 +84,7 @@ export type { Approval } from './approval-rows.js';
 import { backupBeforeMigration } from './backup.js';
 import { GatewayLease, hasLiveLease } from './gateway-lease.js';
 import { beginRunWrite, tryBeginWrite, type RunWriteMode } from './write-lock.js';
+import { ApprovalDecisions } from './approval-decisions.js';
 import { ProvisionalInputs } from './provisional-inputs.js';
 import { writeFileRecord } from './file-write.js';
 import { installUploadBudget, type UploadPolicy } from './upload-budget.js';
@@ -1289,7 +1290,7 @@ export class Store {
     runId: string,
     write: () => void,
     event?: EventInput,
-    notifications: { name: string; value: unknown }[] = [],
+    notifications: CommitNotice[] = [],
     writerOwned = false,
   ): void {
     this.terminalPublications.requireConfirmed(runId);
@@ -1310,23 +1311,23 @@ export class Store {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
-    this.appendHotEvents(runId, [recorded]);
     // Observers may dispatch work; neither the state nor its audit can be provisional.
-    this.notices.publish([{ name: runId, value: recorded }, ...notifications]);
+    this.journal.publish(runId, [recorded], notifications);
   }
   step(step: ExecutionStep, event?: EventInput): void {
     this.mutation(step.runId, () => writeStepRow(this, step), event);
   }
-  private readonly stepEvents = {
+  private readonly journal = {
     invalidate: (runId: string) => this.eventRing.delete(runId),
     insert: (runId: string, event: EventInput) => this.insertEvent(runId, event),
-    publish: (runId: string, events: RunEvent[]) => {
+    publish: (runId: string, events: RunEvent[], extra: CommitNotice[] = []) => {
       this.appendHotEvents(runId, events);
-      this.notices.publish(events.map((value) => ({ name: runId, value })));
+      this.notices.publish([...events.map((value) => ({ name: runId, value })), ...extra]);
     },
   };
+  readonly approvalDecisions = new ApprovalDecisions(this, this.journal);
   batchSteps(items: StepChange[]): void {
-    batchStepRows(this, items, this.stepEvents);
+    batchStepRows(this, items, this.journal);
   }
   prepareSteps(
     run: Run,
@@ -1335,7 +1336,7 @@ export class Store {
     fence?: DispatchFence,
     retryFrom?: string,
   ) {
-    return prepareDispatchSteps(this, run, items, signal, this.stepEvents, fence, retryFrom);
+    return prepareDispatchSteps(this, run, items, signal, this.journal, fence, retryFrom);
   }
   steps(runId: string): ExecutionStep[] {
     return (
@@ -1347,9 +1348,7 @@ export class Store {
     return r ? (JSON.parse(r.payload as string) as ExecutionStep) : undefined;
   }
   approval(a: Approval, event?: EventInput): void {
-    const notifications: { name: string; value: unknown }[] = [
-      { name: `approval:${a.id}`, value: a },
-    ];
+    const notifications: CommitNotice[] = [{ name: `approval:${a.id}`, value: a }];
     this.mutation(
       a.runId,
       () => {

@@ -19,6 +19,7 @@ import { authorize, preview, submit } from './submission.js';
 import { context } from './model-turn.js';
 import { execute } from './execute.js';
 import { decide } from './approvals.js';
+import type { UploadGuard } from '../store/file-writer.js';
 import { cancel, reconcile, releaseRun, resume, start, wait } from './lifecycle.js';
 
 export type { KernelLimits, QueueInsight } from './types.js';
@@ -196,8 +197,9 @@ export class Kernel {
     approvalId: string,
     decision: 'approve' | 'deny',
     response: Record<string, unknown> = {},
-  ): void {
-    decide(this.rt, principal, runId, approvalId, decision, response);
+    grant?: UploadGuard,
+  ): void | Promise<void> {
+    return decide(this.rt, principal, runId, approvalId, decision, response, grant);
   }
   cancel(principal: Principal, runId: string): Promise<Run> {
     return cancel(this.rt, principal, runId);

@@ -1,6 +1,8 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { Fault } from '../core/util.js';
 import type { Run } from '../core/contracts.js';
+import { publicApproval, type Approval } from './approval-evidence.js';
+export type { Approval };
 
 type Db = { prepare(sql: string): StatementSync };
 const isPending = "json_valid(payload) AND json_extract(payload,'$.status')='pending'";
@@ -9,27 +11,16 @@ export function installApprovalIndexes(db: DatabaseSync) {
   db.exec(`CREATE INDEX IF NOT EXISTS approval_pending_run ON approvals(run_id) WHERE ${isPending};
     CREATE INDEX IF NOT EXISTS approval_step_run ON approvals(run_id,json_extract(payload,'$.stepId')) WHERE json_valid(payload);`);
 }
-export type Approval = {
-  id: string;
-  runId: string;
-  owner: string;
-  stepId: string;
-  kind: 'tool' | 'native' | 'reconcile' | 'client_tool';
-  detail: Record<string, unknown>;
-  response?: Record<string, unknown>;
-  status: 'pending' | 'approved' | 'denied' | 'expired';
-  expiresAt: number;
-};
 export function approvalRows(db: Db, runId: string): Approval[] {
   return db
     .prepare('SELECT payload FROM approvals WHERE run_id=? ORDER BY rowid')
     .all(runId)
-    .map((row) => JSON.parse(String(row.payload)));
+    .map((row) => publicApproval(row.payload));
 }
 export function approvalRow(db: Db, id: string, owner: string): Approval {
   const row = db.prepare('SELECT payload FROM approvals WHERE id=? AND owner=?').get(id, owner);
   if (!row) throw new Fault('approval_not_found', 'Approval not found.', 404);
-  return JSON.parse(String(row.payload));
+  return publicApproval(row.payload);
 }
 export function pendingApprovals(db: Db, runId: string, kind?: Approval['kind']): Approval[] {
   return db
@@ -37,7 +28,7 @@ export function pendingApprovals(db: Db, runId: string, kind?: Approval['kind'])
       `SELECT payload FROM approvals WHERE ${pending}${kind ? " AND json_extract(payload,'$.kind')=?" : ''} ORDER BY rowid`,
     )
     .all(runId, ...(kind ? [kind] : []))
-    .map((row) => JSON.parse(String(row.payload)));
+    .map((row) => publicApproval(row.payload));
 }
 export function pendingApprovalIds(db: Db, runId: string, kind?: Approval['kind']): string[] {
   return db
@@ -58,7 +49,7 @@ export function findStepApproval(
       "SELECT payload FROM approvals WHERE json_valid(payload) AND run_id=? AND json_extract(payload,'$.stepId')=? ORDER BY rowid DESC",
     )
     .iterate(runId, stepId)) {
-    const a = JSON.parse(String(row.payload)) as Approval;
+    const a = publicApproval(row.payload);
     if (match(a)) return a;
   }
   return undefined;
@@ -70,7 +61,7 @@ export function selectedApprovals(db: Db, runId: string, ids: string[]): Approva
       'SELECT a.payload FROM json_each(?) i CROSS JOIN approvals a ON a.id=i.value AND a.run_id=? ORDER BY a.rowid',
     )
     .all(JSON.stringify([...new Set(ids)]), runId)
-    .map((row) => JSON.parse(String(row.payload)));
+    .map((row) => publicApproval(row.payload));
 }
 export function pendingWaiter(db: Db, runId: string): 'owner' | 'caller' | undefined {
   const row = db
@@ -106,7 +97,7 @@ export function changeApprovalRows(
       .all(run.id, run.owner)
       .map((row) => {
         const payload = String(row.payload),
-          action = JSON.parse(payload) as Approval;
+          action = publicApproval(payload);
         evidence?.set(action.id, payload);
         return action;
       });

@@ -331,6 +331,16 @@ repeats an approval or a tool call. On readmission the gateway checks for denial
 expiry again before dispatch. New queue records retain the event and decision evidence
 across restart. This boundary begins after a decision has been saved.
 
+For a manual approval or denial, the gateway updates the original pending action and
+its `approval.resolved` audit together. While waiting for SQLite it rechecks the
+request grant, connection, expiry and action ownership. If the acknowledgement is lost,
+the gateway checks the saved action, run, summary and exact audit before notifying
+waiters. While the decision is uncertain, the response API returns `effect_outcome_unknown`
+and the run inspector reports `approval_decision_confirmed: false`. A confirmed commit
+continues without another vote. A proven rollback leaves the action pending; the gateway
+does not cast a vote in the background. New manual decisions also verify their audit
+before use after a restart; legacy decisions without a receipt retain their existing behavior.
+
 Kernel model turns use the same writer queue. Before sending, the gateway records the
 attempt and verifies that the durable run and the request handed to the worker still
 match. Cancellation while waiting prevents that send. Once a valid answer is ready

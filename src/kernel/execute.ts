@@ -227,11 +227,7 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
   };
   try {
     rt.admission.starting.add(runId);
-    const parked = {
-      id: runId,
-      owner: run.owner,
-      checkpoint: { suspension: run.checkpoint.suspension, deadlineAt },
-    };
+    const parked = { ...run, checkpoint: { ...run.checkpoint, deadlineAt } };
     const eligible =
       parked.checkpoint.suspension?.kind === 'approval'
         ? () => {

@@ -2,6 +2,13 @@ import type { StatementSync } from 'node:sqlite';
 import type { Run } from '../core/contracts.js';
 import { sha } from '../core/util.js';
 import type { Approval } from './approval-rows.js';
+import {
+  decisionAuditColumns,
+  decisionAuditJoin,
+  decodedApproval,
+  validDecision,
+  type DecisionScope,
+} from './approval-evidence.js';
 import type { TerminalPublications } from './terminal-publication.js';
 
 export type ParkedDecisions = {
@@ -11,7 +18,7 @@ export type ParkedDecisions = {
   expires: number;
 };
 export class RecheckParked extends Error {}
-type ParkedView = Pick<Run, 'id' | 'owner'> & {
+type ParkedView = DecisionScope & {
   checkpoint: Pick<Run['checkpoint'], 'suspension' | 'deadlineAt'>;
 };
 /** Keep the original SQLite payload spelling for readback. A same-owner decision for another
@@ -31,19 +38,22 @@ export function parkedDecisions(
   if (ids.length) {
     const rows = store
       .prepare(
-        `SELECT a.id,a.payload FROM json_each(?) i JOIN approvals a ON a.id=i.value
+        `SELECT a.id,a.payload,${decisionAuditColumns} FROM json_each(?) i JOIN approvals a ON a.id=i.value ${decisionAuditJoin}
       WHERE a.run_id=? AND a.owner=? ORDER BY CAST(i.key AS INTEGER)`,
       )
       .all(JSON.stringify(ids), run.id, run.owner);
     if (rows.length !== ids.length) throw invalid();
     for (const [i, row] of rows.entries()) {
       const raw = String(row.payload);
-      let a: Approval;
+      let parsed: ReturnType<typeof decodedApproval>;
       try {
-        a = JSON.parse(raw) as Approval;
+        parsed = decodedApproval(raw);
       } catch {
         throw invalid();
       }
+      const a = parsed.action;
+      if (!validDecision(run, a, parsed.receipt, row as Parameters<typeof validDecision>[3]))
+        throw store.terminalPublications.detachedRun(run.id, 'decision');
       if (
         !a ||
         a.id !== ids[i] ||
