@@ -11,22 +11,31 @@ import { renderTemplate, select, parseProtocolJson } from '../syntax.js';
 type Match = Record<string, string | number | boolean | null>;
 const matches = (value: unknown, match: Match) => Object.entries(match).every(([path, expected]) => select(value, path) === expected);
 
-async function* records(stream: Readable, limit: number): AsyncGenerator<{ value: unknown; bytes: number }> {
-  const decoder = new TextDecoder('utf-8', { fatal: true }); let pending = '';
+export async function* jsonlRecords(stream: Readable, limit: number): AsyncGenerator<{ value: unknown; bytes: number }> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '', bytes = 0, endsCR = false;
   const decode = (chunk?: Uint8Array) => {
     try { return chunk === undefined ? decoder.decode() : decoder.decode(chunk, { stream: true }); }
     catch { throw new AdapterError('invalid_encoding', 'Native JSONL requires valid UTF-8.'); }
   };
   for await (const chunk of stream) {
-    pending += decode(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    let index: number;
-    while ((index = pending.indexOf('\n')) >= 0) {
-      const line = pending.slice(0, index).replace(/\r$/, ''); pending = pending.slice(index + 1);
-      const bytes = Buffer.byteLength(line);
-      if (bytes > limit) throw new AdapterError('output_limit', 'Native JSONL record exceeds maxOutputBytes.');
-      if (line.trim()) yield { value: parseProtocolJson(line, 'native_json', limit), bytes };
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    for (let start = 0; start < buffer.length;) {
+      const lf = buffer.indexOf(10, start);
+      const end = lf < 0 ? buffer.length : lf + 1;
+      const decoded = decode(buffer.subarray(start, end));
+      const part = lf < 0 ? decoded : decoded.slice(0, -1);
+      if (part) { pending += part; bytes += Buffer.byteLength(part); endsCR = part.endsWith('\r'); }
+      // A trailing CR can still be the first byte of the CRLF delimiter.
+      const recordBytes = bytes - (endsCR ? 1 : 0);
+      if (recordBytes > limit) throw new AdapterError('output_limit', 'Native JSONL record exceeds maxOutputBytes.');
+      if (lf >= 0) {
+        const line = endsCR ? pending.slice(0, -1) : pending;
+        if (line.trim()) yield { value: parseProtocolJson(line, 'native_json', limit), bytes: recordBytes };
+        pending = ''; bytes = 0; endsCR = false;
+      }
+      start = end;
     }
-    if (Buffer.byteLength(pending) > limit) throw new AdapterError('output_limit', 'Native JSONL record exceeds maxOutputBytes.');
   }
   pending += decode();
   if (pending.trim()) throw new AdapterError('truncated_output', 'Native JSONL stream ended with an unterminated record.');
@@ -161,7 +170,7 @@ export function jsonlSession(config: ManifestOf<'jsonl'>, session: SessionContex
       void boot.catch(() => {});
       void (async () => {
         try {
-          for await (const record of records(child!.stdout, config.maxOutputBytes)) await handle(record.value, record.bytes);
+          for await (const record of jsonlRecords(child!.stdout, config.maxOutputBytes)) await handle(record.value, record.bytes);
           if (!closed) throw new AdapterError('unexpected_exit', 'Native JSONL process exited before its session was closed.');
         } catch (error) { await fail(error); await close().catch(() => {}); }
       })();

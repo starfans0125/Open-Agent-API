@@ -37,7 +37,7 @@ import { nativeStepId } from './native-turn.js';
 import { runAgentPass } from './agent-pass.js';
 import { orchestrationMode, runOrchestration } from './orchestration.js';
 import { ORCHESTRATION_PROFILES } from '../core/orchestration.js';
-import { resumableSession, settleStructuredOutput } from './structured-output.js';
+import { registerToolChoiceRepair, settleStructuredOutput } from './structured-output.js';
 import {
   callerToolChoiceRepairPrompt,
   isForcedToolChoice,
@@ -300,15 +300,7 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
           writer.hold(true);
           if (!forcedChoiceRetried) {
             forcedChoiceRetried = true;
-            run.metadata['oaa.tool_choice_retries'] = '1';
-            rt.store.emit(run.id, 'tool.progress', {
-              source: 'gateway',
-              event: 'tool_choice_repair',
-              round: 1,
-            });
-            if (!resumableSession(run.checkpoint.nativeState)) {
-              delete run.checkpoint.nativeState;
-            }
+            await registerToolChoiceRepair(rt, run, controller.signal);
             nativeInput = callerToolChoiceRepairPrompt(
               run.checkpoint.toolChoice!,
               run.checkpoint.bridge!.tools.map((t) => t.name),
@@ -324,7 +316,14 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
           );
         }
       }
-      const settled = await settleStructuredOutput(rt, run, agent, writer, answer);
+      const settled = await settleStructuredOutput(
+        rt,
+        run,
+        agent,
+        writer,
+        answer,
+        controller.signal,
+      );
       if (eventError) throw eventError;
       if (!settled.again) break;
       nativeInput = settled.nativeInput;

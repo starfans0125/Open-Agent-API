@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { validExpectedAgent } from './handshake.js';
 import { pointerSchema } from './syntax.js';
 
 export const httpUrlSchema = z.url().refine(value => {
@@ -50,6 +51,7 @@ export const peerSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$(?![\s\S])/),
   description: z.string().max(2000).default(''),
   url: httpUrlSchema,
+  expectAgent: z.string().min(1).max(4096).refine(validExpectedAgent,'Expected a nonblank name of at most 4096 UTF-8 bytes.').optional(),
   tokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$(?![\s\S])/).default('EACP_TOKEN'),
 }).strict();
 

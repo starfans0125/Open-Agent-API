@@ -1,9 +1,11 @@
 {
   "name": "everything-acp",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Turn non-ACP agents into independently runnable ACP agents.",
   "type": "module",
   "private": true,
+  "license": "Apache-2.0",
+  "repository": "github:jiangxingfan1-coder/EverythingACP",
   "engines": {
     "node": ">=22.12.0"
   },
@@ -16,6 +18,7 @@
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs",
     "build": "node scripts/build.mjs",
+    "web": "npm run build && node dist/cli.js web",
     "install-local": "npm run build && node scripts/install-local.mjs",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build",
@@ -33,7 +36,6 @@
     "commander": "15.1.0",
     "ini": "5.0.0",
     "smol-toml": "1.9.1",
-    "strip-ansi": "7.1.2",
     "zod": "4.6.7"
   },
   "optionalDependencies": {

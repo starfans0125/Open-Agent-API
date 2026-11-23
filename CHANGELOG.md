@@ -4,6 +4,10 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.72 (2026-11-24)
+
+- The ACP worker waits for accepted text and progress callbacks before reporting success. A slow or failed delivery is no longer hidden by an earlier `end_turn`; cancellation does not resend the prompt.
+- Embed EverythingACP 0.4.0: generated wrappers now carry a package record, managed launches verify recorded assets as well as the recipe, and `oaa acp` exposes the bundled upstream CLI. Existing unrecorded recipe-pinned wrappers keep working. The desktop and console interface are unchanged.
 - Opening an approval and parking or yielding a run now verify their own committed records. A lost SQLite acknowledgement no longer fails an already approved run, publishes a phantom request, or repeats a tool. A native caller's pending step and request are registered together.
 - Caller-tool continuations now commit a result batch, its audits, delivery cursor and tool option together. Losing the SQLite acknowledgement no longer strands the last batch; rejected or replayed returns cannot change an existing run's tool choice.
 - Manual approvals and denials now confirm both the decision and its audit event before notifying waiters. Losing a SQLite acknowledgement no longer strands an already approved run or prompts the operator to vote again. Waiting for the writer does not block unrelated requests.

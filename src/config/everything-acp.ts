@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { bundledAcpHost, isManagedAcpLaunch } from './acp-runtime.js';
+import { bundledAcpHost, inspectBundledRecipe, isManagedAcpLaunch } from './acp-runtime.js';
 import { z } from 'zod';
 import { workerSchema } from './config.js';
 import { executableExists, Fault } from '../core/util.js';
@@ -7,13 +7,21 @@ import { readClientFile } from './local-client-files.js';
 import { lstat, opendir } from 'node:fs/promises';
 import { faultOf, sha } from '../core/util.js';
 
-export async function managedAcpDescriptor(manifestFile: string) {
+export async function managedAcpDescriptor(manifestFile: string, recordSha256?: string) {
   if (!path.isAbsolute(manifestFile))
     throw new Fault('invalid_request', 'Use an absolute recipe path.');
-  const { text } = await readClientFile(manifestFile);
-  if (text === null || Buffer.byteLength(text) > 1024 * 1024)
-    throw new Fault('invalid_request', 'The generated wrapper recipe is missing or too large.');
-  return { command: process.execPath, args: [bundledAcpHost, manifestFile, sha(text)], env: {} };
+  const { digest } = await inspectBundledRecipe(manifestFile, undefined, recordSha256).catch(() => {
+    throw new Fault(
+      'backend_conflict',
+      'The generated wrapper could not be verified against its recipe and package record.',
+      409,
+    );
+  });
+  return {
+    command: process.execPath,
+    args: [bundledAcpHost, manifestFile, digest, ...(recordSha256 ? [recordSha256] : [])],
+    env: {},
+  };
 }
 
 export async function discoverEverythingAcp(directory: string) {
@@ -53,7 +61,7 @@ export async function discoverEverythingAcp(directory: string) {
             .slice(0, 50) || 'wrapped';
         const id = `${name}-${sha(file).slice(0, 8)}`;
         try {
-          await readEverythingAcpClient(file);
+          await readEverythingAcpClient(file, undefined, 'descriptor');
           data.push({ id, client_file: file, ready: true });
         } catch (error) {
           data.push({ id, client_file: file, ready: false, error: faultOf(error).code });
@@ -62,11 +70,20 @@ export async function discoverEverythingAcp(directory: string) {
     }
   };
   await scan(directory, 0);
-  return { data: data.sort((a, b) => a.id.localeCompare(b.id)), truncated, executed: false };
+  return {
+    data: data.sort((a, b) => a.id.localeCompare(b.id)),
+    truncated,
+    executed: false,
+    inspection: 'descriptor',
+  };
 }
 
 /** Import never launches a program. Managed descriptors also pin their local recipe bytes. */
-export async function readEverythingAcpClient(file: string, mode?: 'workspace' | 'verbatim') {
+export async function readEverythingAcpClient(
+  file: string,
+  mode?: 'workspace' | 'verbatim',
+  scope: 'package' | 'descriptor' = 'package',
+) {
   if (!path.isAbsolute(file))
     throw new Fault('invalid_request', 'The EverythingACP client.json path must be absolute.');
   let raw: unknown;
@@ -108,13 +125,17 @@ export async function readEverythingAcpClient(file: string, mode?: 'workspace' |
     const recipe = descriptor.args[1];
     if (
       descriptor.command !== process.execPath ||
-      descriptor.args.length !== 3 ||
+      ![3, 4].includes(descriptor.args.length) ||
       !recipe ||
-      (await managedAcpDescriptor(recipe)).args[2] !== descriptor.args[2]
+      !descriptor.args[2] ||
+      !(await inspectBundledRecipe(recipe, descriptor.args[2], descriptor.args[3], scope).then(
+        () => true,
+        () => false,
+      ))
     )
       throw new Fault(
         'backend_conflict',
-        'The generated recipe or runtime changed. Regenerate it before registration.',
+        'The generated recipe, runtime or recorded package files changed. Regenerate it before registration.',
         409,
       );
   }

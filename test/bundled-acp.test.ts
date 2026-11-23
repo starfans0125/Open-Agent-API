@@ -6,7 +6,9 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { generateAcpWrapper } from '../src/client/acp-wrap.js';
-import { discoverEverythingAcp } from '../src/config/everything-acp.js';
+import { discoverEverythingAcp, readEverythingAcpClient } from '../src/config/everything-acp.js';
+import { bundledAcpHost } from '../src/config/acp-runtime.js';
+import { sha } from '../src/core/util.js';
 import { whichSync } from '../src/core/which.js';
 import { restoreLocalBackends } from '../src/fabric/local-backends.js';
 import { setup, token, waitFor } from './helpers.js';
@@ -220,6 +222,113 @@ test('bundled OpenAPI conversion maps a non-ACP JSON operation without invoking 
   assert.equal(reply.output[0].content[0].text, '&$ cba');
   assert.deepEqual(seen, [{ value: 'abc $&' }]);
   assert.equal(s.driver.calls, 0);
+});
+
+test('a recorded managed wrapper checks its packaged program before import and before each launch', async (t) => {
+  const { s, post, prepare, register } = await lab(t),
+    id = 'recorded-program',
+    marker = path.join(s.dir, 'effect-count.txt');
+  const program = (word: string) =>
+    `import {appendFileSync} from 'node:fs';appendFileSync(${JSON.stringify(marker)},${JSON.stringify(word)});console.log(${JSON.stringify(word)});`;
+  await writeFile(path.join(s.dir, 'program.mjs'), program('original'));
+  const wrapper = await prepare(id, {
+    schemaVersion: 1,
+    id,
+    name: 'Recorded program',
+    type: 'command',
+    command: process.execPath,
+    args: ['{wrapper}/program.mjs'],
+    history: 'none',
+  });
+  const pin = sha(await readFile(path.join(wrapper.directory, 'wrapper-build.json'))),
+    descriptor = JSON.parse(await readFile(wrapper.client_file, 'utf8'));
+  assert.equal(wrapper.record_sha256, pin);
+  assert.equal(descriptor.args[3], pin);
+  const argv = [
+    path.resolve('dist/src/cli.js'),
+    'acp',
+    'check-package',
+    wrapper.directory,
+    '--record-sha256',
+    pin,
+  ];
+  assert.equal(
+    JSON.parse(execFileSync(process.execPath, argv, { encoding: 'utf8' })).status,
+    'match',
+  );
+  await assert.rejects(access(marker), { code: 'ENOENT' });
+  await register(id, wrapper.client_file);
+  const first = await post('/v1/responses', { model: 'agent/' + id, input: 'local probe' });
+  assert.equal(first.status, 'completed');
+  assert.equal(first.output[0].content[0].text.trim(), 'original');
+  const before = await readFile(marker, 'utf8');
+  assert.equal(before, 'original');
+  const downgraded = path.join(s.dir, 'no-record-pin.json');
+  await writeFile(downgraded, JSON.stringify({ ...descriptor, args: descriptor.args.slice(0, 3) }));
+  await assert.rejects(readEverythingAcpClient(downgraded), { code: 'backend_conflict' });
+  assert.notEqual(
+    spawnSync(process.execPath, descriptor.args.slice(0, 3), { input: '', timeout: 5000 }).status,
+    0,
+  );
+  await writeFile(path.join(wrapper.directory, 'program.mjs'), program('edited'));
+  const discovery = await discoverEverythingAcp(wrapper.directory);
+  assert.equal(discovery.inspection, 'descriptor');
+  assert.equal(
+    discovery.data[0]?.ready,
+    true,
+    'listing checks the descriptor, not every packaged asset',
+  );
+  const check = spawnSync(process.execPath, argv, { encoding: 'utf8', timeout: 10000 });
+  assert.equal(check.status, 1);
+  assert.deepEqual(JSON.parse(check.stdout).assets, [{ path: 'program.mjs', status: 'modified' }]);
+  await assert.rejects(readEverythingAcpClient(wrapper.client_file), { code: 'backend_conflict' });
+  const rejected = await post('/v1/responses', { model: 'agent/' + id, input: 'changed asset' });
+  assert.notEqual(rejected.status, 'completed');
+  assert.equal(await readFile(marker, 'utf8'), before);
+  assert.equal(s.driver.calls, 0);
+});
+
+test('an unrecorded legacy descriptor still runs, but does not accept damaged recipe UTF-8', async (t) => {
+  const { s, post, register } = await lab(t),
+    root = path.join(s.dir, 'legacy'),
+    id = 'legacy-record';
+  await mkdir(root);
+  const manifest = path.join(root, 'adapter.json'),
+    client = path.join(root, 'oaa-client.json');
+  const text = JSON.stringify({
+    schemaVersion: 1,
+    id,
+    name: 'Legacy sample',
+    type: 'command',
+    status: 'ready',
+    command: process.execPath,
+    args: ['-e', "console.log('legacy ok')"],
+    history: 'none',
+  });
+  const desc = (bytes: Buffer | string) => ({
+    command: process.execPath,
+    args: [bundledAcpHost, manifest, sha(bytes)],
+    env: {},
+  });
+  await writeFile(manifest, text);
+  await writeFile(client, JSON.stringify(desc(text)));
+  await register(id, client);
+  const done = await post('/v1/responses', { model: 'agent/' + id, input: 'probe' });
+  assert.equal(done.status, 'completed');
+  assert.equal(done.output[0].content[0].text.trim(), 'legacy ok');
+  const at = text.indexOf('Legacy sample');
+  const damaged = Buffer.concat([
+    Buffer.from(text.slice(0, at)),
+    Buffer.from([0xff]),
+    Buffer.from(text.slice(at + 1)),
+  ]);
+  await writeFile(manifest, damaged);
+  await writeFile(client, JSON.stringify(desc(damaged)));
+  await assert.rejects(readEverythingAcpClient(client), { code: 'backend_conflict' });
+  assert.notEqual(
+    spawnSync(process.execPath, desc(damaged).args, { input: '', timeout: 5000 }).status,
+    0,
+  );
 });
 
 test('cancelling an active wrapped program stops its process without replay', async (t) => {

@@ -28,6 +28,22 @@ Rules are ordered arrays. Explicit error/halt rules take priority over normal re
 
 Generic recipe, JSON/NDJSON command and native JSONL decoding enforce the same finite/safe-integer and depth/node rules. Their output bytes remain bounded by `maxOutputBytes`; the traversal budget scales up for explicitly larger responses. Invalid values fail before mapping instead of rounding large integers or serializing Infinity as null. Native JSONL requires valid UTF-8 and LF/CRLF record framing; malformed bytes and an unterminated final record fail, never become replacement characters or guessed events.
 
+For native JSONL, the byte limit counts each record without its LF or CRLF delimiter, regardless of how stdout fragments the bytes. A malformed later record does not invalidate an earlier fully framed record.
+
+For ACP response text, the limit counts UTF-8 bytes of the joined text, not JSON framing or the sum of independently encoded fragments. A Unicode character split across adapter notifications counts once. Local turns, link envelopes and remote result collection apply the same rule; a limit error is not a successful partial answer.
+
+File-based manifest compilation, generation and execution require valid UTF-8 JSON in a regular file (a leading UTF-8 BOM is accepted). The serialized limit is 32,000,000 bytes before parsing; the grammar limits still apply to the parsed value. An explicitly supplied manifest symlink is read from its resolved file, but wrapper-relative arguments continue to use the directory of the supplied path. Pinned package inspection separately requires the recorded package files themselves to match.
+
+The PTY adapter also enforces `maxOutputBytes` on terminal input to the adapter, before stripping display controls, echoes or line endings. The startup phase and each submission have separate budgets. POSIX uses the actual terminal bytes; when node-pty supplies decoded text on Windows, the adapter charges its UTF-8 size. Excess input stops the owned terminal, even if little of it would have become visible reply text.
+
+PTY marker matching and plain command output use a line-oriented projection, not screen emulation. CSI, OSC (including titles and hyperlinks), and ST-terminated control strings can span reads; their payloads are never searched or emitted as reply text. PTY CRLF becomes one newline even across reads; commands keep their original line endings. An unterminated control at EOF or unsupported nested escape in a control string is an error, not a guessed completion. Display controls alone do not constitute a command answer. Cursor movement and redraws are not interpreted as screen edits.
+
+Streaming HTTP chat reads UTF-8 SSE events with LF, CRLF or CR line endings. Only a blank line dispatches an event. A disconnected stream with a partial `[DONE]` or finish-reason event cannot use that event as proof of completion.
+
+HTTP chat JSON (including streamed events) follows the same numeric and structural limits as recipe JSON. Both HTTP adapters reject invalid UTF-8 rather than silently substituting replacement characters in answers or job handles. An empty HTTP 202 body is still permitted when polling a recipe job.
+
+Command JSON, NDJSON, command recipes and Claude stream-json also reject invalid UTF-8 on stdout. Plain-text command output and diagnostic text retain their existing replacement-character behavior.
+
 ## Build Identity and Isolation
 
 `npm run build` compiles into an owned staging directory, verifies its complete file inventory, then publishes an immutable `.builds/<artifactFingerprint>` directory. `dist` is an atomically switched symlink. Under normal Node ESM realpath resolution, an already running process and its later lazy imports stay on the old build; new processes see the new build. Do not run with Node's preserve-symlinks overrides. A failed or simultaneous build does not overwrite the published files. The first migration preserves the original generated `dist` as `.builds/legacy-*`, refusing unknown files.
@@ -35,6 +51,8 @@ Generic recipe, JSON/NDJSON command and native JSONL decoding enforce the same f
 `kernel-build.json` records hashes and executable bits, without timestamps or absolute paths. `kernelFingerprint` covers executable runtime files, native source, schema and frozen dependency metadata; `artifactFingerprint` additionally covers docs and type declarations. `kernel` verifies those published files, not just a version label. A generated macOS helper cache at `native/.cache` is excluded and is not certified by this inventory. Node, OS, native optional dependencies and the target software still need their own acceptance evidence. The build lock fails closed; after a crashed build inspect its PID before removing a stale lock.
 
 Independent wrappers include the verified runtime, its identity and a dependency lock. Install with `npm ci --omit=dev` to retain the recorded dependency graph; `npm install` is not the frozen-install contract. Original targets, models, UI state, credentials and OS permissions are not bundled or made deterministic by this lock.
+
+The bundled macOS desktop helper compiles in a private staging directory on the cache volume. A successful compile publishes its executable with a no-overwrite hard link. Concurrent wrappers can reuse the complete winner; compiler failure leaves no partial executable at the cache path and a later session can retry without restarting the host. This publication check is not code signing or attestation of an existing cache.
 
 ## Acceptance Boundary
 

@@ -1,4 +1,6 @@
-import { readFile, stat } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { parseManifest, type Manifest } from './manifest.js';
@@ -57,26 +59,65 @@ export function describeOpenApi(value: unknown): Array<{ operation: string; meth
   });
 }
 
-export async function readOpenApi(target: string): Promise<unknown> {
+const documentLimit = 2_000_000;
+export interface OpenApiIdentity { sha256: string; bytes: number }
+
+async function decodeDocument(chunks: AsyncIterable<Uint8Array>, expected?: string): Promise<{value:unknown; identity:OpenApiIdentity}> {
+  const hash = createHash('sha256'), decoder = new TextDecoder('utf-8',{fatal:true});
+  let bytes = 0, text = '';
+  const decode = (chunk?: Uint8Array) => {
+    try { return decoder.decode(chunk,{stream:chunk !== undefined}); }
+    catch { throw new Error('OpenAPI document requires valid UTF-8.'); }
+  };
+  for await (const chunk of chunks) {
+    bytes += chunk.byteLength;
+    if (bytes > documentLimit) throw new Error('OpenAPI document exceeds 2 MB.');
+    hash.update(chunk); text += decode(chunk);
+  }
+  text += decode();
+  const identity = {sha256:hash.digest('hex'),bytes};
+  if (expected && identity.sha256 !== expected.toLowerCase()) throw new Error('OpenAPI document SHA-256 does not match the requested digest.');
+  try { return {value:JSON.parse(text),identity}; }
+  catch { throw new Error('OpenAPI document is not valid JSON.'); }
+}
+
+async function* fileBytes(handle: FileHandle, initialSize: number) {
+  const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, initialSize + 1));
+  let size = 0;
+  while (true) {
+    const {bytesRead} = await handle.read(chunk,0,Math.min(chunk.length,initialSize + 1 - size),null);
+    if (!bytesRead) break;
+    size += bytesRead;
+    if (size > initialSize) throw new Error('OpenAPI document changed during inspection.');
+    yield chunk.subarray(0,bytesRead);
+  }
+  if (size !== initialSize) throw new Error('OpenAPI document changed during inspection.');
+}
+
+export async function loadOpenApi(target: string, expected?: string) {
+  if (expected !== undefined && (expected.length !== 64 || /[^0-9a-f]/i.test(expected))) throw new Error('Expected a 64-digit hexadecimal OpenAPI SHA-256 digest.');
   if (!/^https?:\/\//i.test(target)) {
-    if ((await stat(target)).size > 2_000_000) throw new Error('OpenAPI document exceeds 2 MB.');
-    return JSON.parse(await readFile(target, 'utf8'));
+    const handle = await open(target,constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) throw new Error('OpenAPI input must be a regular file.');
+      if (info.size > documentLimit) throw new Error('OpenAPI document exceeds 2 MB.');
+      return await decodeDocument(fileBytes(handle,info.size),expected);
+    } finally { await handle.close(); }
   }
   const url = new URL(target);
   if (url.username || url.password) throw new Error('OpenAPI URLs may not contain credentials.');
   const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) throw new Error(`OpenAPI retrieval returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`OpenAPI retrieval returned HTTP ${response.status}.`);
+  }
   if (!response.body) throw new Error('OpenAPI endpoint returned no document.');
-  const reader = response.body.getReader(); let text = '', size = 0;
-  const decoder = new TextDecoder();
-  try {
-    while (true) {
-      const { value, done } = await reader.read(); if (done) break;
-      size += value.byteLength; if (size > 2_000_000) throw new Error('OpenAPI document exceeds 2 MB.');
-      text += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode());
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  return decodeDocument(response.body,expected);
+}
+
+export async function readOpenApi(target: string): Promise<unknown> {
+  return (await loadOpenApi(target)).value;
 }
 
 export function importOpenApi(value: unknown, source: string, options: OpenApiOptions): Manifest {

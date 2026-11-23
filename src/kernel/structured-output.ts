@@ -25,6 +25,39 @@ export function resumableSession(state: Record<string, unknown> | undefined): bo
   return ['sessionId', 'threadId', 'conversationId'].some((key) => typeof state[key] === 'string');
 }
 
+async function recordRepair(
+  rt: KernelRuntime,
+  run: Run,
+  next: Run,
+  event: string,
+  round: number,
+  signal: AbortSignal,
+) {
+  const checkpoints = rt.store.runCheckpoints,
+    source = checkpoints.sourceOf(run);
+  if (!source) throw checkpoints.detached(run);
+  const write = checkpoints.model(
+    run,
+    next,
+    source,
+    [{ type: 'tool.progress', data: { source: 'gateway', event, round } }],
+    { guard: checkpoints.guard(run, signal), signal },
+  );
+  const confirmed = typeof write === 'function' ? write : await write;
+  if (!confirmed()) throw checkpoints.detached(run);
+}
+
+/** A native repair can itself open a caller tool. Its round and resume policy must be durable first. */
+export function registerToolChoiceRepair(rt: KernelRuntime, run: Run, signal: AbortSignal) {
+  const next = {
+    ...run,
+    metadata: { ...run.metadata, 'oaa.tool_choice_retries': '1' },
+    checkpoint: { ...run.checkpoint },
+  };
+  if (!resumableSession(next.checkpoint.nativeState)) delete next.checkpoint.nativeState;
+  return recordRepair(rt, run, next, 'tool_choice_repair', 1, signal);
+}
+
 /** The follow-up for an external agent when the previous answer was rejected; `undefined` for everything else. */
 export type Settled = { again: false } | { again: true; nativeInput?: string };
 
@@ -35,6 +68,7 @@ export async function settleStructuredOutput(
   writer: RunTextSink,
   /** The text of the final answer: the last model message, or the external agent's reply. */
   answer: string,
+  signal: AbortSignal,
 ): Promise<Settled> {
   const contract = run.checkpoint.outputContract;
   if (!contract) return { again: false };
@@ -79,17 +113,16 @@ export async function settleStructuredOutput(
       422,
     );
   const prompt = repairPrompt(contract, verdict.problem, answer);
-  contract.used = used + 1;
-  run.metadata['oaa.output_repairs'] = String(contract.used);
-  // Visible as stream progress (docs/progress.md); no answer text, only the round.
-  rt.store.emit(run.id, 'tool.progress', {
-    source: 'gateway',
-    event: 'output_repair',
-    round: contract.used,
-  });
-  if (external) return { again: true, nativeInput: prompt };
-  run.checkpoint.messages.push({ role: 'user', content: prompt });
-  run.checkpoint.phase = 'model';
-  rt.store.save(run);
-  return { again: true };
+  const round = used + 1,
+    next = {
+      ...run,
+      metadata: { ...run.metadata, 'oaa.output_repairs': String(round) },
+      checkpoint: { ...run.checkpoint, outputContract: { ...contract, used: round } },
+    };
+  if (!external) {
+    next.checkpoint.messages = [...next.checkpoint.messages, { role: 'user', content: prompt }];
+    next.checkpoint.phase = 'model';
+  }
+  await recordRepair(rt, run, next, 'output_repair', round, signal);
+  return external ? { again: true, nativeInput: prompt } : { again: true };
 }

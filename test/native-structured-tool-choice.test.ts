@@ -605,6 +605,10 @@ test('external bridged agent forced tool_choice: prompt constraint, 1-round corr
     assert.equal(r2.statusCode, 200, r2.body);
     assert.equal(r2.json().choices[0].message.content, null);
     const call2 = r2.json().choices[0].message.tool_calls[0];
+    assert.equal(
+      s.store.run(String(r2.headers['x-run-id'])).metadata['oaa.tool_choice_retries'],
+      '1',
+    );
     const done2 = await s.request('POST', '/v1/chat/completions', {
       model: 'agent/tc_obey_on_repair',
       tools,

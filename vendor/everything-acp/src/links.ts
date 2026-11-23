@@ -4,6 +4,7 @@ import type { Links } from './recipe-schema.js';
 import type { AdapterSession, LinkTrace, Message, PeerCall, PeerResult, Turn } from './types.js';
 import { AdapterError, throwIfAborted } from './types.js';
 import { callRemote } from './network/client.js';
+import { BoundedText } from './bounded-text.js';
 
 const traceSchema = z.object({ taskId: z.string().min(1).max(128), chain: z.array(z.string().min(1).max(64)).max(8), limit: z.number().int().min(1).max(8).optional() }).strict();
 const controlSchema = z.discriminatedUnion('eacp', [
@@ -51,7 +52,7 @@ export function linkedSession(backend: AdapterSession, links: Links, outputLimit
       while (true) {
         throwIfAborted(turn.signal);
         if (Buffer.byteLength(JSON.stringify(history)) + Buffer.byteLength(text) > historyLimit) throw new AdapterError('context_limit', 'Peer interaction exceeded maxHistoryBytes.');
-        let output = '';
+        const collected = new BoundedText(outputLimit);
         let requested: PeerCall | undefined;
         const stopReason = await backend.run({ ...turn, text, taskText: turn.text, history,
           ...(result ? { peerResult: result } : {}),
@@ -62,10 +63,10 @@ export function linkedSession(backend: AdapterSession, links: Links, outputLimit
             requested = validated;
           },
           emit: async chunk => {
-            if (Buffer.byteLength(output) + Buffer.byteLength(chunk) > outputLimit) throw new AdapterError('output_limit', 'Peer-enabled backend response exceeded maxOutputBytes.');
-            output += chunk;
+            if (!collected.append(chunk)) throw new AdapterError('output_limit', 'Peer-enabled backend response exceeded maxOutputBytes.');
           },
         });
+        const output = collected.text;
         if (stopReason !== 'end_turn') { if (output) await turn.emit(output); return stopReason; }
         const control = requested ? { ...requested, eacp: 'call' as const } : textMode ? parseControl(output) : undefined;
         if (!control || control.eacp === 'final') {

@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -71,10 +72,19 @@ export async function generateAcpWrapper(args: string[], cli = bundledAcpCli) {
         directory: z.literal(directory),
         status: z.enum(['ready', 'draft']),
         manifest: z.object({ type: z.string() }),
+        recordSha256: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
       })
       .safeParse(raw);
     if (!report.success)
       throw new Fault('invalid_request', 'Unexpected EverythingACP wrapper report.');
+    if (cli === bundledAcpCli && !report.data.recordSha256)
+      throw new Fault(
+        'invalid_request',
+        'The bundled generator did not return its wrapper record digest.',
+      );
     const standalone = path.join(directory, 'client.json');
     await readEverythingAcpClient(standalone);
     const managed =
@@ -82,7 +92,10 @@ export async function generateAcpWrapper(args: string[], cli = bundledAcpCli) {
       report.data.status === 'ready' &&
       !['pty', 'browser', 'desktop'].includes(report.data.manifest.type);
     if (managed) {
-      const descriptor = await managedAcpDescriptor(path.join(directory, 'adapter.json'));
+      const descriptor = await managedAcpDescriptor(
+        path.join(directory, 'adapter.json'),
+        report.data.recordSha256,
+      );
       await writePrivate(
         directory,
         'oaa-client.json',
@@ -96,12 +109,34 @@ export async function generateAcpWrapper(args: string[], cli = bundledAcpCli) {
       standalone_client_file: standalone,
       runtime: managed ? 'bundled' : 'standalone',
       status: report.data.status,
+      ...(report.data.recordSha256 ? { record_sha256: report.data.recordSha256 } : {}),
       dependencies_installed: false,
       published: false,
     };
   } finally {
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
+  }
+}
+
+/** Operator-only access to the bundled upstream CLI, including offline checks and receipt recovery. */
+export async function runBundledAcp(args: string[]) {
+  const child = spawn(process.execPath, [bundledAcpCli, ...(args.length ? args : ['--help'])], {
+    stdio: 'inherit',
+    shell: false,
+    windowsHide: true,
+    env: nativeEnvironment(),
+  });
+  const interrupt = () => child.kill('SIGINT'),
+    stop = () => child.kill('SIGTERM');
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', stop);
+  try {
+    const [code, signal] = await once(child, 'close');
+    process.exitCode = code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1);
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', stop);
   }
 }
 

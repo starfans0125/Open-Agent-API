@@ -24,6 +24,7 @@ export function claudeSession(config: ManifestOf<'claude'>, session: SessionCont
       const send = (value: unknown) => { if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(value)}\n`); };
       let cancelled = false, result = false, sentPrompt = false, textEmitted = false;
       const openTools = new Set<string>();
+      const seenTools = new Set<string>();
       const streamedMessages = new Set<string>();
       let messageId = '';
       const abort = () => {
@@ -38,12 +39,17 @@ export function claudeSession(config: ManifestOf<'claude'>, session: SessionCont
       try {
         send({ type: 'control_request', request_id: 'eacp-init', request: { subtype: 'initialize', hooks: {} } });
         for await (const line of lines(child.stdout, config.maxOutputBytes)) {
+          if (cancelled || turn.signal.aborted) return 'cancelled';
           const event = record(JSON.parse(line));
           if (event.type === 'control_response' && getPath(event, 'response.request_id') === 'eacp-init') {
             if (getPath(event, 'response.subtype') !== 'success') throw new AdapterError('initialization_failed', 'Claude rejected stream initialization.');
+            if (sentPrompt) continue;
             send({ type: 'user', session_id: nativeId, parent_tool_use_id: null,
               message: { role: 'user', content: turn.text } });
             sentPrompt = true;
+          } else if (!sentPrompt && (event.type === 'stream_event' || event.type === 'assistant' || event.type === 'user' ||
+            (event.type === 'control_request' && getPath(event, 'request.subtype') === 'can_use_tool'))) {
+            throw new AdapterError('claude_protocol', 'Claude sent turn events before the prompt was submitted.');
           } else if (event.type === 'control_request') {
             const request = record(event.request);
             if (request.subtype === 'can_use_tool') {
@@ -72,32 +78,36 @@ export function claudeSession(config: ManifestOf<'claude'>, session: SessionCont
               const block = record(raw);
               if (event.type === 'assistant' && block.type === 'text' && typeof block.text === 'string' && !streamedMessages.has(String(message.id))) {
                 await turn.emit(block.text); textEmitted ||= Boolean(block.text);
-              } else if (block.type === 'tool_use' && typeof block.id === 'string') {
-                openTools.add(block.id);
+              } else if (block.type === 'tool_use') {
+                if (typeof block.id !== 'string' || !block.id || seenTools.has(block.id)) throw new AdapterError('claude_protocol', 'Claude tool call has a missing or repeated ID.');
+                seenTools.add(block.id); openTools.add(block.id);
                 await turn.update({ sessionUpdate: 'tool_call', toolCallId: block.id,
                   title: String(block.name ?? 'Tool'), kind: 'other', status: 'in_progress', rawInput: block.input });
-              } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+              } else if (block.type === 'tool_result') {
+                if (typeof block.tool_use_id !== 'string' || !openTools.has(block.tool_use_id)) throw new AdapterError('claude_protocol', 'Claude tool result has no matching open call.');
                 openTools.delete(block.tool_use_id);
                 await turn.update({ sessionUpdate: 'tool_call_update', toolCallId: block.tool_use_id,
                   status: block.is_error ? 'failed' : 'completed', rawOutput: block.content });
               }
             }
           } else if (event.type === 'result') {
-            result = true;
-            resumable = !event.is_error;
             if (event.is_error || event.subtype !== 'success') {
               if (typeof event.result === 'string' && /not logged in|authentication|invalid api key/i.test(event.result)) {
                 throw new AdapterError('auth_required', 'Claude is not authenticated. Run claude auth login, then retry.');
               }
               throw new AdapterError('backend_result', `Claude returned an error result (${String(event.subtype ?? 'unknown')}).`);
             }
+            if (!sentPrompt) throw new AdapterError('claude_protocol', 'Claude reported success before the prompt was submitted.');
+            if (openTools.size) throw new AdapterError('incomplete_tools', 'Claude reported success while tools were still running.');
+            result = true;
             if (!textEmitted && typeof event.result === 'string') { await turn.emit(event.result); textEmitted = Boolean(event.result); }
             break;
           }
         }
         if (cancelled || turn.signal.aborted) return 'cancelled';
         if (!sentPrompt || !result) throw new AdapterError('unexpected_exit', 'Claude stream closed before the turn completed.');
-        if (!textEmitted && !openTools.size) throw new AdapterError('empty_output', 'Claude returned no visible response.');
+        if (!textEmitted) throw new AdapterError('empty_output', 'Claude returned no visible response.');
+        resumable = true;
         return 'end_turn';
       } finally {
         turn.signal.removeEventListener('abort', abort);

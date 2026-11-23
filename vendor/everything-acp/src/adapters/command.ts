@@ -1,7 +1,7 @@
 import type { ManifestOf } from '../manifest.js';
 import type { AdapterSession, SessionContext, Turn } from '../types.js';
 import { AdapterError, getPath, transcript } from '../types.js';
-import stripAnsi from 'strip-ansi';
+import { TerminalText } from '../terminal-text.js';
 import { CommandRunner, lines, textChunks } from '../process.js';
 import { parseProtocolJson } from '../syntax.js';
 
@@ -16,13 +16,15 @@ export function commandSession(config: ManifestOf<'command'>, session: SessionCo
         child.stderr.resume(); child.stdin.on('error', () => {});
         child.stdin.end(config.input === 'stdin' ? input : undefined);
         let emitted = false;
-        if (config.output === 'text') {
+        const display = config.output === 'text' ? new TerminalText() : undefined;
+        if (display) {
           for await (const text of textChunks(child.stdout, config.maxOutputBytes)) {
-            if (text) { await turn.emit(stripAnsi(text)); emitted = true; }
+            const visible = display.write(text);
+            if (visible) { await turn.emit(visible); emitted = true; }
           }
         } else if (config.output === 'json') {
           let json = '';
-          for await (const text of textChunks(child.stdout, config.maxOutputBytes)) json += text;
+          for await (const text of textChunks(child.stdout, config.maxOutputBytes, 'json')) json += text;
           const value = parseProtocolJson(json, 'invalid_output', config.maxOutputBytes);
           const text = getPath(value, config.textPath ?? 'text');
           if (typeof text !== 'string') throw new AdapterError('invalid_output', 'JSON response did not contain the configured textPath.');
@@ -38,6 +40,7 @@ export function commandSession(config: ManifestOf<'command'>, session: SessionCo
         if (turn.signal.aborted) return 'cancelled';
         const code = await done;
         if (code !== 0) throw new AdapterError('backend_exit', `Backend exited with status ${code ?? 'signal'}.`);
+        display?.end();
         if (!emitted) throw new AdapterError('empty_output', 'Backend returned no response.');
         return 'end_turn';
       });

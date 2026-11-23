@@ -13,14 +13,15 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentDefinition, ClientTool, Usage, WorkEvent } from '../core/contracts.js';
+import type { AgentDefinition, ClientTool, Usage } from '../core/contracts.js';
 import type { WorkerConfig } from '../config/config.js';
 import type { NativeResult } from './native.js';
 import { nativeEnvironment, ownedProcess, terminateOwned } from './process.js';
 import { pick, type LocalText } from '../core/locale.js';
 import { Fault, checkAbort, redact } from '../core/util.js';
 import { ACP_TEXT } from './acp-text.js';
-import { AGENT_IO_LIMITS, bounded, record, safeEmit, type Emit } from './shared.js';
+import { AGENT_IO_LIMITS, bounded, record, type Emit } from './shared.js';
+import { acpDeliveries } from './acp-delivery.js';
 import { callerToolPermission, openCallerRelay, type CallerRelay } from './caller-relay.js';
 import { PRODUCT_VERSION } from '../core/version.js';
 import { acpImageBlocks, type EngineImages } from './image-blocks.js';
@@ -409,11 +410,7 @@ export async function runAcp(
     nativeEnvironment(config.nativeEnv),
   );
   let peer!: AcpPeer;
-  const report = (event: WorkEvent) => {
-    safeEmit(emit, event, (error) =>
-      peer.fail(error instanceof Error ? error : new Fault('event_failed', String(error), 500)),
-    );
-  };
+  const { report, drain } = acpDeliveries(emit, (error) => peer.fail(error));
   const progress = (data: Json) =>
     report({ type: 'progress', data: { native: 'acp', adapter: name, ...data } });
 
@@ -679,6 +676,9 @@ export async function runAcp(
     if (stopReason !== 'end_turn')
       throw new Fault('native_incomplete', ACP_TEXT.stopped(String(stopReason).slice(0, 60)), 502);
     if (denied) throw new Fault('permission_denied', ACP_TEXT.denied(denied), 403);
+    const delivery = drain();
+    if (delivery) await Promise.race([delivery, cancelledRun]);
+    checkAbort(signal);
     const usage = usageOf(response.usage);
     return {
       text,

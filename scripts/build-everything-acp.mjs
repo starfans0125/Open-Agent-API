@@ -49,13 +49,30 @@ async function compile(rel = '') {
     await writeFile(path.join(stage, child.replace(/\.ts$/, '.js')), text, { mode: 0o644 });
   }
 }
+async function copyWorkbench(rel = 'web') {
+  await mkdir(path.join(stage, rel));
+  for (const entry of await readdir(path.join(vendor, rel), { withFileTypes: true })) {
+    const child = path.join(rel, entry.name);
+    if (entry.name.startsWith('.')) throw Error('Unexpected workbench resource: ' + child);
+    if (entry.isDirectory()) await copyWorkbench(child);
+    else if (entry.isFile() && (entry.name === 'LICENSE' || /\.(css|html|js|svg)$/.test(child))) {
+      await copyFile(path.join(vendor, child), path.join(stage, child));
+      await chmod(path.join(stage, child), 0o644);
+    } else throw Error('Unexpected workbench resource: ' + child);
+  }
+}
 try {
   await compile();
+  await chmod(path.join(stage, 'cli.js'), 0o755);
+  await copyWorkbench();
   await mkdir(path.join(stage, 'native'));
   const resources = [
     ['native/ax.swift', 'native/ax.swift'],
+    ['native/AXObservation.swift', 'native/AXObservation.swift'],
     ['resources/install.mjs', 'install.mjs'],
     ['resources/oaa-stdio.mjs', 'oaa-stdio.mjs'],
+    ['resources/oaa-managed.mjs', 'oaa-managed.mjs'],
+    ['LICENSE', 'LICENSE'],
     ['resources/upstream-package.json', 'runtime-package.json'],
     ['resources/upstream-lock.json', 'runtime-lock.json'],
     ...['GENERATE.md', 'INTEROP.md', 'KERNEL.md'].map((name) => ['resources/' + name, name]),
@@ -64,7 +81,6 @@ try {
     await copyFile(path.join(vendor, src), path.join(stage, dst));
     await chmod(path.join(stage, dst), 0o644);
   }
-  await copyFile(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
   const { manifestSchema } = await import(pathToFileURL(path.join(stage, 'manifest.js')).href);
   const { describeBuild, inspectKernel } = await import(
     pathToFileURL(path.join(stage, 'kernel.js')).href

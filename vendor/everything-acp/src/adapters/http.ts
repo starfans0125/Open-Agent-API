@@ -1,33 +1,8 @@
 import type { ManifestOf } from '../manifest.js';
 import type { AdapterSession, Turn } from '../types.js';
 import { AdapterError, getPath } from '../types.js';
-
-async function* sseData(response: Response, maxBytes: number): AsyncGenerator<string> {
-  if (!response.body) throw new AdapterError('invalid_output', 'HTTP response has no body.');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = '', bytes = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > maxBytes) throw new AdapterError('output_limit', 'HTTP response exceeded maxOutputBytes.');
-      pending += decoder.decode(value, { stream: true });
-      pending = pending.replace(/\r\n/g, '\n');
-      let index: number;
-      while ((index = pending.indexOf('\n\n')) >= 0) {
-        const event = pending.slice(0, index); pending = pending.slice(index + 2);
-        const data = event.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        if (data) yield data;
-      }
-    }
-    if (pending.trim()) {
-      const data = pending.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-      if (data) yield data;
-    }
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-}
+import { parseProtocolJson } from '../syntax.js';
+import { readJsonBody, sseData } from './http-body.js';
 
 export function httpSession(config: ManifestOf<'http'>): AdapterSession {
   return {
@@ -53,8 +28,9 @@ export function httpSession(config: ManifestOf<'http'>): AdapterSession {
       let emitted = false, finished = false;
       if (config.stream) {
         for await (const data of sseData(response, config.maxOutputBytes)) {
+          if (!data) continue;
           if (data === '[DONE]') { finished = true; break; }
-          const event: unknown = JSON.parse(data);
+          const event = parseProtocolJson(data, 'invalid_output', config.maxOutputBytes);
           if (getPath(event, 'error')) throw new AdapterError('backend_error', 'Backend returned a streaming error.');
           const text = getPath(event, 'choices.0.delta.content');
           if (typeof text === 'string' && text) { await turn.emit(text); emitted = true; }
@@ -67,14 +43,7 @@ export function httpSession(config: ManifestOf<'http'>): AdapterSession {
         }
         if (!finished) throw new AdapterError('truncated_output', 'HTTP stream closed without a completion marker.');
       } else {
-        const chunks: Uint8Array[] = []; let size = 0;
-        if (!response.body) throw new AdapterError('invalid_output', 'HTTP response has no body.');
-        for await (const chunk of response.body) {
-          size += chunk.byteLength;
-          if (size > config.maxOutputBytes) throw new AdapterError('output_limit', 'HTTP response exceeded maxOutputBytes.');
-          chunks.push(chunk);
-        }
-        const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const body = await readJsonBody(response, config.maxOutputBytes, 'invalid_output');
         if (getPath(body, 'error') || getPath(body, 'choices.0.message.tool_calls')) throw new AdapterError('unsupported_output', 'Backend returned an error or unsupported tool call.');
         const reason = getPath(body, 'choices.0.finish_reason');
         if (reason != null && reason !== 'stop') throw new AdapterError('incomplete_output', `Backend ended with ${String(reason)}.`);

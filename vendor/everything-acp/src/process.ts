@@ -2,6 +2,7 @@ import { fork, spawn, type ChildProcessWithoutNullStreams } from 'node:child_pro
 import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { AdapterError, abortable, throwIfAborted } from './types.js';
+import { protocolDecoder } from './utf8.js';
 
 function targetEnv(env: Record<string, string>) {
   const childEnv = { ...process.env, ...env };
@@ -90,8 +91,8 @@ export class CommandRunner {
   async close() { await Promise.all(this.cleanups); }
 }
 
-export async function* textChunks(stream: Readable, maxBytes: number): AsyncGenerator<string> {
-  const decoder = new StringDecoder('utf8');
+export async function* textChunks(stream: Readable, maxBytes: number, format: 'text' | 'json' = 'text'): AsyncGenerator<string> {
+  const decoder = format === 'json' ? protocolDecoder('Process JSON output') : new StringDecoder('utf8');
   let bytes = 0;
   for await (const chunk of stream) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
@@ -105,7 +106,7 @@ export async function* textChunks(stream: Readable, maxBytes: number): AsyncGene
 
 export async function* lines(stream: Readable, maxBytes: number): AsyncGenerator<string> {
   let pending = '';
-  for await (const text of textChunks(stream, maxBytes)) {
+  for await (const text of textChunks(stream, maxBytes, 'json')) {
     pending += text;
     let pos: number;
     while ((pos = pending.indexOf('\n')) >= 0) {
@@ -120,6 +121,7 @@ export async function* lines(stream: Readable, maxBytes: number): AsyncGenerator
 export async function runReadOnly(command: string, args: string[], cwd: string, timeoutMs = 4000): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const child = launchForeground(command, args, cwd);
   const done = completed(child);
+  child.stdin.on('error', () => {}); child.stdin.end();
   let stdout = '', stderr = '';
   const timer = setTimeout(() => stopProcess(child, 'SIGKILL'), timeoutMs);
   try {

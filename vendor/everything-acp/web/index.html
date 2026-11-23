@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>适配器工作台 · EverythingACP</title>
+  <link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="mast"><div class="frame mast-inner">
+    <div class="brand"><img src="/mark.svg" alt="">EverythingACP</div>
+    <span class="mast-label">Local workspace</span><span class="host" id="host"></span>
+  </div></header>
+  <main class="frame">
+    <div class="page-title"><div><p class="eyebrow">Adapter studio</p><h1>适配器工作台</h1></div>
+      <div class="kernel"><img class="icon" src="/icons/activity.svg" alt=""><span id="kernel">正在读取内核</span></div></div>
+    <div class="workspace">
+      <section class="source" aria-labelledby="sourceTitle">
+        <div class="section-head"><div class="heading"><span class="num">01</span><h2 id="sourceTitle">清单编辑器</h2></div>
+          <div class="tools"><select id="preset" aria-label="清单模板">
+            <option value="command">命令行模板</option><option value="http">HTTP 模板</option><option value="recipe">Recipe 模板</option><option value="imported" hidden>导入的清单</option>
+          </select>
+          <button id="importBtn" class="icon-btn" title="导入 JSON" aria-label="导入 JSON"><img class="icon" src="/icons/file-input.svg" alt=""></button>
+          <button id="download" class="icon-btn" title="下载清单" aria-label="下载清单"><img class="icon" src="/icons/download.svg" alt=""></button>
+          <input id="file" type="file" accept=".json,application/json" hidden></div></div>
+        <div class="code-shell">
+          <div class="code-head"><span><img class="icon" src="/icons/file-json-2.svg" alt="">adapter.json</span><span>JSON</span></div>
+          <div class="code-body"><pre id="lines" aria-hidden="true"></pre><textarea id="editor" aria-label="适配器 JSON 清单" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></div>
+          <div class="code-foot"><span id="size"></span><span>UTF-8</span></div>
+        </div>
+        <div class="edit-actions"><span id="editState"></span><button class="primary" id="compile"><img class="icon" src="/icons/play.svg" alt="">编译清单</button></div>
+      </section>
+      <section class="inspector" aria-labelledby="resultTitle">
+        <div class="section-head"><div class="heading"><span class="num">02</span><h2 id="resultTitle">编译结果</h2></div><span id="badge" class="badge">待编译</span></div>
+        <dl><dt>适配器 ID</dt><dd id="adapterId">—</dd><dt>驱动类型</dt><dd id="driver">—</dd><dt>清单状态</dt><dd id="status">—</dd></dl>
+        <div class="field"><h3>配置指纹 <small>SHA-256</small></h3><output id="hash">—</output></div>
+        <div class="field package"><h3><img class="icon" src="/icons/package.svg" alt="">输出包</h3>
+          <div class="path" id="path">—</div><button id="generate" disabled>生成包装器</button></div>
+        <p id="feedback" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+    <footer><span>EverythingACP / Workbench</span><span>Apache-2.0</span></footer>
+  </main>
+</body></html>

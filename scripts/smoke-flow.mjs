@@ -228,6 +228,20 @@ export async function firstCallFlow({ run, step, sleep, freePort, expectVersion 
     const wrapped = JSON.parse(run(['wrap', 'git', '--manifest', manifest, '--out', wrapper]));
     if (wrapped.runtime !== 'bundled' || wrapped.published !== false)
       throw Error('The installed CLI did not produce a bundled ACP launch descriptor.');
+    const core = JSON.parse(run(['acp', 'kernel']));
+    const checked = JSON.parse(
+      run(['acp', 'check-package', wrapper, '--record-sha256', wrapped.record_sha256]),
+    );
+    if (
+      !checked.ok ||
+      checked.recordSha256 !== wrapped.record_sha256 ||
+      core.packageVersion !==
+        JSON.parse(fs.readFileSync(path.join(wrapper, 'package.json'), 'utf8')).version
+    )
+      throw Error('The installed converter did not verify its generated package.');
+    step(
+      `Bundled EverythingACP ${core.packageVersion}: kernel and generated package record verified`,
+    );
     run(['connect', 'packaged-git', '--client-file', wrapped.client_file, '--dir', dir]);
     const scoped = path.join(dir, 'keys', 'packaged-git.key'),
       text = 'packaged non-ACP Git $&\n';

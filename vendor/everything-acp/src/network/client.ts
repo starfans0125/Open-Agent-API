@@ -5,6 +5,8 @@ import type { Peer } from '../recipe-schema.js';
 import type { LinkTrace, Turn } from '../types.js';
 import { AdapterError, abortable, throwIfAborted } from '../types.js';
 import { VERSION } from '../version.js';
+import { BoundedText } from '../bounded-text.js';
+import { handshakeEvidence, requireAgentName, validExpectedAgent, type HandshakeEvidence } from '../handshake.js';
 import { endpointHash, RECEIPT_KEY, receiptFile, receiptId, receiptStatus, type TaskReceipt, type TaskReceiptStatus } from './receipts.js';
 
 export const TRACE_KEY = 'everythingacp.linkTrace';
@@ -28,7 +30,8 @@ export function remoteStream(peer: Pick<Peer, 'url' | 'tokenEnv'>): acp.Stream {
   });
 }
 
-export interface RemoteResult { text: string; stopReason: acp.StopReason; agent: string }
+export interface RemoteResult { text: string; stopReason: acp.StopReason; agent: string; peerId:string; handshake:HandshakeEvidence }
+type TaskPeer = Pick<Peer,'id'|'url'|'tokenEnv'|'expectAgent'>;
 export interface RemoteCall {
   prompt: string;
   signal: AbortSignal;
@@ -41,23 +44,37 @@ export interface RemoteCall {
   onReceipt?: (receipt: TaskReceipt) => Promise<void>;
 }
 
-export async function callRemote(peer: Pick<Peer, 'id' | 'url' | 'tokenEnv'>, call: RemoteCall): Promise<RemoteResult> {
+export async function callRemote(peer: TaskPeer, call: RemoteCall): Promise<RemoteResult> {
   throwIfAborted(call.signal);
-  let text = '', sessionId: string | undefined, agentName = peer.id;
+  if (peer.expectAgent !== undefined && !validExpectedAgent(peer.expectAgent)) throw new AdapterError('invalid_input','Expected a nonblank peer name of at most 4096 UTF-8 bytes.');
+  return exchangeRemoteTask(peer,call,remoteStream(peer));
+}
+
+export async function exchangeRemoteTask(peer: TaskPeer, call: RemoteCall, stream: acp.Stream): Promise<RemoteResult> {
+  const output = new BoundedText(call.maxOutputBytes ?? 4_000_000);
+  let outputError: AdapterError | undefined, sessionId: string | undefined;
+  let active = false;
+  const inTurn = (id: string) => active && id === sessionId && !outputError && !call.signal.aborted;
   const connection = acp.client({ name: 'everything-acp-peer' })
-    .onRequest('session/request_permission', ({ params }) => call.permission(params.toolCall, params.options))
+    .onRequest('session/request_permission', async ({ params }) => {
+      const cancelled = {outcome:{outcome:'cancelled' as const}};
+      if (!inTurn(params.sessionId)) return cancelled;
+      const decision = await call.permission(params.toolCall, params.options);
+      return inTurn(params.sessionId) ? decision : cancelled;
+    })
     .onNotification('session/update', async ({ params }) => {
+      if (!inTurn(params.sessionId)) return;
       if (params.update.sessionUpdate === 'agent_message_chunk' && params.update.content.type === 'text') {
-        if (Buffer.byteLength(text) + Buffer.byteLength(params.update.content.text) > (call.maxOutputBytes ?? 4_000_000)) {
-          connection.close(new Error('Peer output exceeded its configured limit.')); return;
+        if (!output.append(params.update.content.text)) {
+          outputError = new AdapterError('output_limit', 'Peer output exceeded its configured limit.');
+          connection.close(outputError); return;
         }
-        text += params.update.content.text;
       }
       await call.onUpdate?.(params.update);
     })
-    .connect(remoteStream(peer));
+    .connect(stream);
   const cancel = () => {
-    if (sessionId) void connection.agent.notify('session/cancel', { sessionId }).catch(() => {});
+    if (active && sessionId) void connection.agent.notify('session/cancel', { sessionId }).catch(() => {});
     connection.close(new Error('Peer call cancelled. Execution may have been interrupted.'));
   };
   call.signal.addEventListener('abort', cancel, { once: true });
@@ -67,12 +84,14 @@ export async function callRemote(peer: Pick<Peer, 'id' | 'url' | 'tokenEnv'>, ca
       clientInfo: { name: 'everything-acp-peer', version: VERSION }, clientCapabilities: {} },
     { cancellationSignal: call.signal, stopWaitingOnCancel: true });
     if (init.protocolVersion !== acp.PROTOCOL_VERSION) throw new AdapterError('peer_protocol', 'Peer selected an unsupported ACP version.');
+    if (peer.expectAgent !== undefined) requireAgentName(init.agentInfo,peer.expectAgent);
+    const handshake = handshakeEvidence(init);
     if (call.onReceipt && init.agentCapabilities?._meta?.[RECEIPT_KEY] !== 1) throw new AdapterError('peer_capability', 'Peer does not support task receipts. No prompt was sent.');
     if (call.resultMode && (init.agentCapabilities?._meta?.[LINK_CAPABILITY_KEY] as { passthrough?: boolean } | undefined)?.passthrough !== true) throw new AdapterError('peer_capability', 'Peer does not advertise exact peer-result delivery. No task was submitted.');
-    agentName = init.agentInfo?.name ?? peer.id;
     const session = await connection.agent.request('session/new', { cwd: '/', mcpServers: [], ...(call.onReceipt ? { _meta: { [RECEIPT_KEY]: 1 } } : {}) },
       { cancellationSignal: call.signal, stopWaitingOnCancel: true });
     sessionId = session.sessionId;
+    if (!sessionId) throw new AdapterError('peer_protocol','Peer returned an empty session ID. No prompt was sent.');
     if (call.onReceipt) {
       const id = receiptId.safeParse(session._meta?.[RECEIPT_KEY]);
       if (!id.success) throw new AdapterError('peer_receipt', 'Peer did not issue a valid receipt. No prompt was sent.');
@@ -84,11 +103,21 @@ export async function callRemote(peer: Pick<Peer, 'id' | 'url' | 'tokenEnv'>, ca
       await abortable(call.onReceipt(ticket), call.signal);
       throwIfAborted(call.signal);
     }
-    const result = await connection.agent.request('session/prompt', { sessionId,
-      prompt: [{ type: 'text', text: call.prompt }],
-      ...(call.trace || call.resultMode ? { _meta: { ...(call.trace ? { [TRACE_KEY]: call.trace } : {}), ...(call.resultMode ? { [RESULT_MODE_KEY]: call.resultMode } : {}) } } : {}),
-    }, { cancellationSignal: call.signal, stopWaitingOnCancel: true });
-    return { text, stopReason: result.stopReason, agent: agentName };
+    throwIfAborted(call.signal);
+    active = true;
+    let result: acp.PromptResponse;
+    try {
+      result = await connection.agent.request('session/prompt', { sessionId,
+        prompt: [{ type: 'text', text: call.prompt }],
+        ...(call.trace || call.resultMode ? { _meta: { ...(call.trace ? { [TRACE_KEY]: call.trace } : {}), ...(call.resultMode ? { [RESULT_MODE_KEY]: call.resultMode } : {}) } } : {}),
+      }, { cancellationSignal: call.signal, stopWaitingOnCancel: true });
+    } finally { active = false; }
+    throwIfAborted(call.signal);
+    if (outputError) throw outputError;
+    if (result.stopReason === 'end_turn' && !/\S/.test(output.text)) throw new AdapterError('empty_output','Peer completed without non-empty text for this task.');
+    return { text: output.text, stopReason: result.stopReason, agent:handshake.reportedAgent?.name ?? peer.id, peerId:peer.id, handshake };
+  } catch (error) {
+    throw outputError ?? error;
   } finally {
     call.signal.removeEventListener('abort', cancel);
     // Closing the transport releases the private remote session, including on errors.

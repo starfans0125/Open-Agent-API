@@ -118,6 +118,10 @@ The recipe translates this event into an internal typed peer action, not a magic
 
 ## Link Lifetime and Limits
 
+The task client forwards permission requests and updates only for the session and outstanding prompt it submitted. Setup and unrelated session traffic do not consume its reply budget or become caller-visible task output. A text task that returns `end_turn` without non-whitespace assistant text fails rather than being relayed as a completed answer. The transparent ACP stdio bridge is not a text-task collector and retains its own protocol behavior.
+
+Use `call <url> --expect-agent <exact-name>`, or set `expectAgent` on an entry in `links.peers`, to require an ACP initialize name before reserving a session, issuing a task receipt or submitting the prompt. The link's `id` remains its local routing alias. Direct task results include `peerId` and `handshake.reportedAgent` separately; the legacy `agent` display field falls back to the alias if no name was recorded. This check is not endpoint authentication: connection setup already sends the token to the configured URL. Only use trusted URLs and credentials.
+
 - Node IDs must be distinct within a task route. The wrapper carries task ID, visited nodes and the effective hop limit in ACP `_meta["everythingacp.linkTrace"]`. Limits can be reduced by a receiver, never increased. The root counts as the first node.
 - Only configured peer IDs are callable. Model output cannot choose a URL, token, arbitrary host or working directory.
 - `maxCalls` bounds calls made by one node in one turn. `maxHops` bounds delegation depth, and visited-node checks reject cycles. These are protocol limits, not a global cost meter.

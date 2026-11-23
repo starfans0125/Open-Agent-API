@@ -23,7 +23,7 @@ Verification record (2026-11-10): the launch commands of all 32 presets in the c
 
 Additional note: "presets that use an `npx` launcher are not discovered or run" means that OAA never downloads or executes those packages with `npx`. `claude-acp`, `codex-acp`, `codebuddy`, `pi-acp`, `deepagents`, `minimax-code`, and `glm` can discover their installed package binaries on `PATH`; discovery never enables or runs them. The latter four binary names and arguments were checked against package manifests on 2026-11-15 (MiniMax's binary is `mcode acp`, not `minimax`).
 
-The ACP client (`src/engines/acp.ts`) is a minimal JSON-RPC implementation written independently against the public Agent Client Protocol v1 specification; it does not ship or copy any code of `@agentclientprotocol/sdk`, and during development the SDK (Apache-2.0) was consulted only through the `schema.json` it publishes, to check field names.
+The OAA worker's ACP client (`src/engines/acp.ts`) is a minimal JSON-RPC implementation written independently against the public Agent Client Protocol v1 specification. The separately bundled EverythingACP converter uses the Apache-2.0 `@agentclientprotocol/sdk` dependency; it does not replace the OAA worker's client.
 
 ## Brand mark
 
@@ -32,6 +32,8 @@ The Open Agent API mark in `web/brand.svg` and `docs/brand/` (a thin-line O and 
 ## Interface icons
 
 The console's interface icons come from [Lucide](https://lucide.dev) (ISC license) and are served at `/icons.js` through the installed `lucide` dependency. The full license text (ISC, together with the MIT license that applies to some icons from Feather) is copied in `licenses/Lucide-ISC.txt` and is also distributed with `node_modules/lucide`.
+
+The optional upstream EverythingACP workbench has its own Lucide SVG files and license in `vendor/everything-acp/web/lucide`; both are copied into the converter runtime.
 
 ## Interface fonts (`web/fonts/*.woff2`)
 

@@ -46,6 +46,7 @@ import { Fault, faultOf, sleep, writePrivate, readBounded } from './core/util.js
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (argv[0] === 'wrap') return (await import('./client/acp-wrap.js')).runAcpWrap(argv.slice(1));
+  if (argv[0] === 'acp') return (await import('./client/acp-wrap.js')).runBundledAcp(argv.slice(1));
   const { values, positionals } = parseCliArgs({
     args: argv,
     allowPositionals: true,

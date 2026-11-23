@@ -5,6 +5,7 @@ import type { AdapterSession, SessionContext, Turn } from '../types.js';
 import { AdapterError, abortable, delay, throwIfAborted } from '../types.js';
 import { CommandRunner, textChunks } from '../process.js';
 import { renderTemplate, select, interpolate, parseProtocolJson } from '../syntax.js';
+import { readJsonBody } from './http-body.js';
 export { renderTemplate, select } from '../syntax.js';
 
 const transientStatuses = new Set([408, 429, 502, 503, 504]);
@@ -42,25 +43,6 @@ async function readPoll<T>(read: () => Promise<T>, budget: PollBudget, signal: A
       await delay(wait, signal);
     }
   }
-}
-
-async function jsonBody(response: Response, limit: number, allowEmpty: boolean): Promise<unknown> {
-  let size = 0; const chunks: Uint8Array[] = [];
-  if (!response.body) {
-    if (allowEmpty) return null;
-    throw new AdapterError('recipe_response', 'Backend returned no JSON body.');
-  }
-  const reader = response.body.getReader();
-  try {
-    while (true) {
-      const { value, done } = await reader.read(); if (done) break;
-      size += value.byteLength;
-      if (size > limit) throw new AdapterError('output_limit', 'Recipe response exceeded maxOutputBytes.');
-      chunks.push(value);
-    }
-    if (!size && allowEmpty) return null;
-    return parseProtocolJson(Buffer.concat(chunks).toString('utf8'), 'recipe_response', limit);
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
 export function recipeSession(config: ManifestOf<'recipe'>, session: SessionContext): AdapterSession {
@@ -103,7 +85,7 @@ export function recipeSession(config: ManifestOf<'recipe'>, session: SessionCont
           if (mode !== 'cleanup') throw new AdapterError('recipe_job_pending', 'HTTP 202 accepted the request but did not complete it. Configure a job poll; the submission was not retried.');
           return { body: null, pending };
         }
-        return { body: await jsonBody(result, config.maxOutputBytes, pending), pending };
+        return { body: await readJsonBody(result, config.maxOutputBytes, 'recipe_response', pending), pending };
       };
       return poll && step.method === 'GET' ? readPoll(read, poll, signal) : read();
     }
@@ -112,7 +94,7 @@ export function recipeSession(config: ManifestOf<'recipe'>, session: SessionCont
       child.stderr.resume(); child.stdin.on('error', () => {});
       child.stdin.end(body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body));
       let output = '';
-      for await (const text of textChunks(child.stdout, config.maxOutputBytes)) output += text;
+      for await (const text of textChunks(child.stdout, config.maxOutputBytes, 'json')) output += text;
       if (await done !== 0) throw new AdapterError('recipe_exit', 'Recipe backend process did not exit successfully.');
       return { body: parseProtocolJson(output, 'recipe_response', config.maxOutputBytes), pending: false };
     });

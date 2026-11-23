@@ -1,11 +1,13 @@
-import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { access, readdir, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { runReadOnly } from './process.js';
-import { describeOpenApi, readOpenApi } from './openapi.js';
+import { describeOpenApi, loadOpenApi, type OpenApiIdentity } from './openapi.js';
 import { inspectPythonSource, type PythonSource } from './python-source.js';
+import { helpInterface, type HelpDeclaration } from './help-interface.js';
+import { previewSource, type SourcePreview } from './source-preview.js';
 
 export interface Candidate {
   id: string;
@@ -77,19 +79,9 @@ export interface Analysis {
   suggestedType: string;
   launchArgs?: string[];
   python?: PythonSource;
-  nativeAcp?: { status: 'candidate' | 'not-detected'; checked: string[][]; note: string };
-}
-
-function directAcp(help: string): string[] | undefined {
-  if (/^\s+acp\s/m.test(help)) return ['acp'];
-  const flag = help.match(/^\s+(--(?:experimental-)?acp)(?:\s|[=,])/m)?.[1];
-  return flag ? [flag] : undefined;
-}
-
-function protocolSubcommands(help: string): string[] {
-  const section = help.split(/(?:Available subcommands|Commands):\s*\n/i)[1];
-  if (!section) return [];
-  return [...section.matchAll(/^\s{2,}(agent|stdio|serve|rpc)\s+/gm)].map(match => match[1]!).slice(0, 4);
+  sourcePreview?: SourcePreview;
+  openapiDocument?: OpenApiIdentity;
+  nativeAcp?: { status: 'candidate' | 'not-detected'; checked: string[][]; note: string; declaration?: HelpDeclaration & { probe: string[] } };
 }
 
 export async function analyze(target: string): Promise<Analysis> {
@@ -108,51 +100,55 @@ export async function analyze(target: string): Promise<Analysis> {
         'These declarations do not establish an ACP interface or prompt/completion semantics. Provide an observed mapping.'] };
   }
   if (info?.isFile() && /\.json$/i.test(target)) {
-    const value = await readOpenApi(resolve(target));
+    const {value,identity} = await loadOpenApi(resolve(target));
     if (value && typeof value === 'object' && Object.hasOwn(value, 'openapi')) {
-      return { target, resolved: resolve(target), kind: 'openapi', suggestedType: 'recipe', evidence: describeOpenApi(value).map(operation => `${operation.operation}: ${operation.method} ${operation.path}`) };
+      return { target, resolved: resolve(target), kind: 'openapi', suggestedType: 'recipe', openapiDocument:identity,
+        evidence: describeOpenApi(value).map(operation => `${operation.operation}: ${operation.method} ${operation.path}`) };
     }
     return { target, resolved: resolve(target), kind: 'source', suggestedType: 'module', evidence: ['JSON input without an OpenAPI interface. Provide an adapter manifest or inspect its owning source.'] };
   }
   if (info?.isDirectory()) {
     const path = resolve(target);
     if (path.endsWith('.app')) return { target, resolved: path, kind: 'application', suggestedType: 'desktop', evidence: ['macOS application bundle. Accessibility selectors require inspection.'] };
-    const entries = (await readdir(path)).filter(n => !n.startsWith('.')).slice(0, 100);
-    const evidence = [`Top-level entries: ${entries.join(', ')}`];
-    for (const file of ['package.json', 'pyproject.toml', 'Cargo.toml', 'README.md']) {
-      if (file === 'pyproject.toml' && python) continue;
-      const body = await readFile(join(path, file), 'utf8').catch(() => undefined);
-      if (body) evidence.push(`${file}:\n${body.slice(0, 12_000)}`);
-    }
+    const {sourcePreview,evidence} = await previewSource(path);
     if (python) evidence.push('Static Python entry declarations do not establish ACP support or prompt/completion mappings.');
-    return { target, resolved: path, kind: 'source', suggestedType: 'module', evidence, ...(python ? { python } : {}) };
+    return { target, resolved: path, kind: 'source', suggestedType: 'module', evidence, sourcePreview, ...(python ? { python } : {}) };
   }
   const path = await findCommand(target);
   if (!path) throw new Error(`Cannot find executable, directory, application or URL: ${target}`);
-  const result = await runReadOnly(path, ['--help'], process.cwd());
-  const help = `${result.stdout}\n${result.stderr}`.trim();
   const name = basename(path);
-  const checked = [['--help']];
-  let launchArgs = directAcp(help);
-  if (!launchArgs) {
-    for (const subcommand of protocolSubcommands(help)) {
-      const args = [subcommand, '--help']; checked.push(args);
-      const nested = await runReadOnly(path, args, process.cwd());
-      const nestedHelp = nested.stdout + '\n' + nested.stderr;
-      const inner = directAcp(nestedHelp);
-      if (inner) { launchArgs = [subcommand, ...inner]; break; }
-      if (/ACP|Agent Client Protocol/i.test(help + nestedHelp) && protocolSubcommands(nestedHelp).includes('stdio')) {
-        const deeper = [subcommand, 'stdio', '--help']; checked.push(deeper);
-        const stdio = await runReadOnly(path, deeper, process.cwd());
-        if (stdio.code === 0 && /stdio|standard input|stdin/i.test(stdio.stdout + stdio.stderr)) { launchArgs = [subcommand, 'stdio']; break; }
+  const checked: string[][] = [], statuses: string[] = [];
+  const probe = async (args: string[]) => {
+    checked.push(args);
+    const result = await runReadOnly(path, args, process.cwd());
+    statuses.push(`${args.join(' ')} exit status: ${result.code ?? 'signal'}`);
+    return { args, text: result.stdout + '\n' + result.stderr, parsed: result.code === 0 ? helpInterface(result.stdout,result.stderr) : undefined };
+  };
+  const root = await probe(['--help']);
+  let launchArgs = root.parsed?.direct ? [root.parsed.direct.name] : undefined;
+  let declaration = root.parsed?.direct ? {...root.parsed.direct.row.declaration,probe:root.args} : undefined;
+  if (root.parsed && !launchArgs) {
+    for (const [subcommand,entry] of root.parsed.commands) {
+      if (!['agent','stdio','serve','rpc'].includes(subcommand)) continue;
+      const nested = await probe([subcommand, '--help']);
+      if (!nested.parsed) continue;
+      const inner = nested.parsed.direct;
+      if (inner) { launchArgs = [subcommand,inner.name]; declaration = {...inner.row.declaration,probe:nested.args}; break; }
+      const transport = nested.parsed.commands.get('stdio');
+      if (transport && /^stdio(?: \[options\])?$/.test(transport.declaration.syntax) &&
+        /\b(?:ACP|Agent Client Protocol)\b/i.test([root.parsed.intro,entry.description,nested.parsed.intro,transport.description].join('\n'))) {
+        const stdio = await probe([subcommand, 'stdio', '--help']);
+        if (stdio.parsed && /\b(?:stdio|standard input|stdin)\b/i.test(stdio.parsed.intro)) {
+          launchArgs = [subcommand,'stdio']; declaration = {...transport.declaration,probe:nested.args}; break;
+        }
       }
     }
   }
-  const suggestedType = /Claude Code/.test(help) && /stream-json/.test(help) ? 'claude'
+  const suggestedType = root.parsed?.claude ? 'claude'
     : launchArgs ? 'acp' : 'command';
-  return { target, resolved: path, kind: 'command', help, suggestedType,
+  return { target, resolved: path, kind: 'command', help:root.text.trim(), suggestedType,
     ...(launchArgs ? { launchArgs } : {}),
-    nativeAcp: { status: launchArgs ? 'candidate' : 'not-detected', checked,
+    nativeAcp: { status: launchArgs ? 'candidate' : 'not-detected', checked, ...(declaration ? {declaration} : {}),
       note: launchArgs ? 'Advertised protocol entrypoint found. Validate the ACP handshake before claiming native support.' : 'No entrypoint found in these bounded help checks. This is not proof of absence.' },
-    evidence: [`Executable resolves to ${await realpath(path)}`, `--help exit status: ${result.code}`, `Command name: ${name}`] };
+    evidence: [`Executable resolves to ${await realpath(path)}`, ...statuses, `Command name: ${name}`] };
 }

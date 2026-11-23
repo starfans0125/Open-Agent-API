@@ -98,6 +98,59 @@ test('ACP turn: handshake, streamed text, ignored pre-prompt/thought chunks, rep
   }
 });
 
+for (const mode of ['delivered', 'rejected', 'cancelled'] as const)
+  test('ACP prompt completion waits for accepted output: ' + mode, async (t) => {
+    const dir = await tempDir(),
+      entered = Promise.withResolvers<void>(),
+      gate = Promise.withResolvers<void>(),
+      controller = new AbortController();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    let delivered = false,
+      settled = false;
+    const result = runAcp(
+      acpAgent(),
+      acpWorker(dir, 'stream'),
+      dir,
+      'MARKER:drain',
+      controller.signal,
+      async (event) => {
+        if (event.type === 'text' && event.data.delta === ': drain') {
+          entered.resolve();
+          await gate.promise;
+          if (mode === 'rejected')
+            throw new Fault('event_failed', 'fixture output was not accepted', 500);
+          delivered = true;
+        }
+      },
+      undefined,
+      fast,
+    )
+      .then(
+        (value) => ({ value, error: undefined }),
+        (error) => ({ value: undefined, error }),
+      )
+      .finally(() => {
+        settled = true;
+      });
+    try {
+      await entered.promise;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(settled, false, 'an end_turn frame is not a delivery acknowledgement');
+      if (mode === 'cancelled') controller.abort();
+      else gate.resolve();
+      const actual = await result;
+      if (mode === 'delivered') {
+        assert.equal(delivered, true);
+        assert.match(actual.value!.text, /: drain$/);
+      } else assert.equal(actual.error?.code, mode === 'rejected' ? 'event_failed' : 'cancelled');
+      assert.equal((await fixtureLog(dir)).filter((line) => line.startsWith('prompt:')).length, 1);
+    } finally {
+      gate.resolve();
+      controller.abort();
+      await result;
+    }
+  });
+
 test('ACP continuation uses session/load and does not replay history into new output', async () => {
   const dir = await tempDir();
   try {

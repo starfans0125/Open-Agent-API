@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { analyze, scan, findCommand } from './discovery.js';
 import { wrap } from './generate.js';
-import { manifestSchema, parseManifest, readManifest, type Manifest } from './manifest.js';
+import { manifestSchema, parseManifest, readManifest, readManifestDocument, type Manifest } from './manifest.js';
 import { verify } from './verify.js';
 import { serve } from './server.js';
 import { desktopAction } from './adapters/desktop.js';
@@ -16,6 +16,9 @@ import { callRemote, connectRemoteStdio, discoverPeer, lookupTaskReceipt } from 
 import { receiptFile, type TaskReceipt } from './network/receipts.js';
 import { compileManifest, inspectKernel } from './kernel.js';
 import { VERSION } from './version.js';
+import { checkWrapper } from './wrapper-check.js';
+import { listPackageEntries } from './package-entry.js';
+import { recoverVerificationReport } from './verification-report.js';
 
 const program = new Command();
 program.name('everything-acp').description('Wrap non-ACP agents as independent standard ACP agents.')
@@ -58,13 +61,27 @@ program.command('doctor').description('Check the local runtime and optional adap
 program.command('schema').description('Print the EACP Adapter v1 JSON Schema').action(() => print(z.toJSONSchema(manifestSchema)));
 program.command('compile <manifest>').description('Validate and fingerprint the complete v1 grammar offline; never calls a target')
   .action(async path => {
-    const { manifest, ...compiled } = compileManifest(JSON.parse(await readFile(resolve(path), 'utf8')));
+    const { manifest, ...compiled } = compileManifest(await readManifestDocument(resolve(path)));
     print({ ...compiled, adapterType: manifest.type, status: manifest.status, liveTested: false });
   });
 program.command('kernel').description('Verify all published runtime files and show their reproducible fingerprints')
   .action(async () => {
     const { files, ...build } = await inspectKernel();
     print({ ...build, filesVerified: files.length, runtime: { node: process.version, platform: process.platform, arch: process.arch } });
+  });
+program.command('web').description('Open a loopback workbench for compiling manifests and generating packages')
+  .option('--port <number>', 'Local port, or 0 for an available port', value => z.coerce.number().int().min(0).max(65535).parse(value), 8787)
+  .option('--output <directory>', 'Parent directory for new wrapper packages', 'output/workbench')
+  .action(async options => {
+    const { startWorkbench } = await import('./workbench.js');
+    const app = await startWorkbench(options.port, options.output);
+    let stop!: () => void;
+    const stopped = new Promise<void>(resolve => { stop = resolve; });
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+    try {
+      print(program.opts().json ? { url: app.url, outputRoot: resolve(options.output) } : `EverythingACP workbench: ${app.url}`);
+      await stopped;
+    } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); await app.close(); }
   });
 program.command('wrap <target>').description('Analyze a target and generate an independent ACP wrapper (never overwrites)')
   .requiredOption('--out <directory>', 'New wrapper directory')
@@ -77,6 +94,7 @@ program.command('wrap <target>').description('Analyze a target and generate an i
   .option('--model <model>', 'Model name for an OpenAI-compatible HTTP endpoint')
   .option('--manifest <path>', 'Use an existing EACP adapter manifest')
   .option('--openapi', 'Import an OpenAPI 3 JSON interface (local .json files auto-detect)')
+  .option('--openapi-sha256 <digest>', 'Require an exact SHA-256 match for the imported OpenAPI document')
   .option('--operation <id>', 'Select an OpenAPI operationId or METHOD /path')
   .option('--prompt-field <pointer>', 'OpenAPI request field mapped to the prompt')
   .option('--bind <json>', 'OpenAPI request constants as a JSON object keyed by field pointers (no credentials)')
@@ -91,13 +109,14 @@ program.command('wrap <target>').description('Analyze a target and generate an i
     if (options.input && !['stdin', 'argument'].includes(options.input)) throw new Error('Input must be stdin or argument.');
     if (options.output && !['text', 'json', 'ndjson'].includes(options.output)) throw new Error('Output must be text, json or ndjson.');
     // Parse the raw manifest here: paths are resolved inside the generated package at runtime.
-    const manifest = options.manifest ? parseManifest(JSON.parse(await readFile(resolve(options.manifest), 'utf8'))) : undefined;
+    const manifest = options.manifest ? parseManifest(await readManifestDocument(resolve(options.manifest))) : undefined;
     print(await wrap(target, { out: options.out, ...(options.name ? { name: options.name } : {}),
       ...(options.type ? { type: options.type as Manifest['type'] } : {}), ...(args ? { args } : {}),
       ...(options.input ? { input: options.input } : {}), ...(options.output ? { output: options.output } : {}),
       ...(options.textPath ? { textPath: options.textPath } : {}), ...(options.model ? { model: options.model } : {}),
       ...(manifest ? { manifest, assetRoot: dirname(resolve(options.manifest)) } : {}),
       ...(options.openapi ? { openapi: true } : {}), ...(options.operation ? { operation: options.operation } : {}),
+      ...(options.openapiSha256 !== undefined ? {openapiSha256:options.openapiSha256} : {}),
       ...(options.promptField !== undefined ? { promptField: options.promptField } : {}), ...(options.replyPath !== undefined ? { replyPath: options.replyPath } : {}),
       ...(options.bind !== undefined ? { bindings: JSON.parse(options.bind) } : {}),
       ...(options.job !== undefined ? { job: JSON.parse(await readFile(resolve(options.job), 'utf8')) } : {}),
@@ -106,19 +125,42 @@ program.command('wrap <target>').description('Analyze a target and generate an i
     }));
   });
 program.command('verify <wrapper>').description('Check a generated wrapper; only --prompt calls its real backend')
+  .option('--bin <name>', 'Select a declared package command when the wrapper has multiple entries')
+  .option('--expect-agent <name>', 'Require this exact reported ACP agent name before opening a session')
+  .option('--record-sha256 <digest>', 'Check managed package files against a saved record digest before launching the wrapper')
   .option('--prompt <text>', 'Run a real prompt (may consume provider quota)')
   .option('--expect <text>', 'Require this substring in the real response')
   .option('--approve', 'Allow permission requests during this explicit verification')
   .option('--cwd <directory>', 'Task directory; defaults to an isolated temporary directory')
   .option('--timeout <ms>', 'Bound total verification time', value => z.coerce.number().int().min(100).max(3_600_000).parse(value))
-  .option('--report <path>', 'Write a verification receipt to this new file')
+  .option('--report <path>', 'Reserve a new report destination before starting verification')
   .action(async (directory, options) => {
-    const result = await verify(directory, { ...(options.prompt ? { prompt: options.prompt } : {}),
-      ...(options.expect ? { expect: options.expect } : {}), ...(options.cwd ? { cwd: options.cwd } : {}),
-      ...(options.timeout ? { timeoutMs: options.timeout } : {}), approve: Boolean(options.approve) });
-    if (options.report) await writeFile(resolve(options.report), `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    print(result); if (!result.ok) process.exitCode = 1;
+    const controller = new AbortController();
+    let signalExit: number | undefined;
+    const stop = (code: number) => { signalExit ??= code; controller.abort(); };
+    const interrupt = () => stop(130), terminate = () => stop(143);
+    process.once('SIGINT',interrupt); process.once('SIGTERM',terminate);
+    try {
+      const result = await verify(directory, { ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
+        ...(options.bin !== undefined ? { bin:options.bin } : {}),
+        ...(options.expectAgent !== undefined ? {expectAgent:options.expectAgent} : {}),
+        ...(options.report !== undefined ? {reportPath:options.report} : {}),
+        ...(options.recordSha256 !== undefined ? {recordSha256:options.recordSha256} : {}),
+        ...(options.expect !== undefined ? { expect: options.expect } : {}), ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.timeout ? { timeoutMs: options.timeout } : {}), approve: Boolean(options.approve), signal:controller.signal });
+      print(result); if (!result.ok) process.exitCode = result.errorKind === 'cancelled' ? signalExit ?? 1 : 1;
+    } finally { process.off('SIGINT',interrupt); process.off('SIGTERM',terminate); }
   });
+program.command('list-bins <wrapper>').description('List declared wrapper commands without loading their code')
+  .option('--limit <count>', 'Page size (1-200, default 50)', value => z.coerce.number().int().min(1).max(200).parse(value))
+  .option('--after <name>', 'Start after this command name in sorted order')
+  .action(async (directory,options) => print(await listPackageEntries(directory,options)));
+program.command('check-package <directory>').description('Compare a generated wrapper to its offline build record without running it')
+  .option('--record-sha256 <digest>', 'Require a previously saved digest of the wrapper build record')
+  .action(async (directory,options) => { const result = await checkWrapper(directory,options); print(result); if (!result.ok) process.exitCode = 1; });
+program.command('recover-report <report>').description('Recover a completed, unpublished verification report without running its task')
+  .requiredOption('--out <path>', 'New file for an independent verified copy')
+  .action(async (path,options) => print(await recoverVerificationReport(path,options.out)));
 program.command('serve <manifest>').description('Run an adapter as a stdio ACP agent; stdout is protocol-only')
   .option('--stdio', 'Use stdio transport (default)')
   .action(async path => { await serve(await readManifest(resolve(path))); });
@@ -176,11 +218,13 @@ program.command('call <url>').description('Call a network peer without requiring
   .requiredOption('--prompt <text>', 'Task to send')
   .option('--token-env <name>', 'Environment variable containing the peer token', 'EACP_TOKEN')
   .option('--approve', 'Authorize this explicit task and forwarded tool/peer permission requests')
+  .option('--expect-agent <name>', 'Require this exact reported name before reserving a remote task session')
   .option('--verbatim-peer-result', 'Require an actual peer call and return its observed result without a source-model rewrite')
   .option('--receipt <new-file>', 'Save a private status receipt before submitting the prompt; never overwrites')
   .option('--timeout <ms>', 'Task time limit', value => z.coerce.number().int().min(100).max(3_600_000).parse(value), 120_000)
   .action(async (url, options) => {
-    const result = await callRemote(peerSchema.parse({ id: 'remote', url, tokenEnv: options.tokenEnv }), {
+    const result = await callRemote(peerSchema.parse({ id: 'remote', url, tokenEnv: options.tokenEnv,
+      ...(options.expectAgent !== undefined ? {expectAgent:options.expectAgent} : {}) }), {
       prompt: options.prompt, signal: AbortSignal.timeout(options.timeout),
       ...(options.verbatimPeerResult ? { resultMode: 'passthrough' } : {}),
       ...(options.receipt ? { onReceipt: (receipt: TaskReceipt) => writeFile(resolve(options.receipt), JSON.stringify(receipt) + '\n', { flag: 'wx', mode: 0o600, flush: true }) } : {}),

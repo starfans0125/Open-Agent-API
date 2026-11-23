@@ -82,12 +82,14 @@
 
 ## 导入 EverythingACP 本地适配器
 
-Open Agent API 已内置 [EverythingACP 0.3.1](https://github.com/jiangxingfan1-coder/Open-Agent-API/tree/main/vendor/everything-acp)。它把原本不支持 ACP 的程序或服务包装为 ACP stdio 智能体，不替换原软件的模型，不安装原软件，也不自动开放网络端口。以下示例只需要本机 Git 和正在运行的网关：
+Open Agent API 已内置 [EverythingACP 0.4.0](https://github.com/jiangxingfan1-coder/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd)。它把原本不支持 ACP 的程序或服务包装为 ACP stdio 智能体，不替换原软件的模型，不安装原软件，也不自动开放网络端口。以下示例只需要本机 Git 和正在运行的网关：
 
 ```sh
 oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper
 oaa connect git-hash --client-file ./git-wrapper/oaa-client.json
 ```
+
+新托管描述文件还会固定生成时返回的 `record_sha256`。导入和启动前都会核对记录中的运行时、发布文件和随包资产；0.0.71 没有包记录的旧描述文件仍按原规则核对配方。用 `oaa acp check-package ./git-wrapper --record-sha256 摘要` 可离线核验，用 `oaa acp list-bins ./git-wrapper` 可查看入口，完整命令见 `oaa acp --help`。发现列表只核对描述文件、配方和记录摘要，不逐份扫描所有候选目录里的资产。
 
 按现有 Responses 接口调用 `agent/git-hash` 即可。也可以在原有的「执行机器」页选择生成目录；只导入不会启用或发布。内置描述文件校验生成配方的摘要，传给程序的任务文本不追加工作区说明。修改配方后需要重新生成；原程序和它的依赖仍由操作者管理。权限请求、取消和输出沿用现有 ACP 工作节点。取消已派发的程序，不等于回滚它可能已产生的副作用。
 

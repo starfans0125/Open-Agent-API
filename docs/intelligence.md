@@ -82,12 +82,14 @@ Instead of guessing model capability from marketing names, the gateway includes 
 
 ## Importing EverythingACP Wrappers
 
-Open Agent API includes [EverythingACP 0.3.1](https://github.com/jiangxingfan1-coder/Open-Agent-API/tree/main/vendor/everything-acp). It turns a non-ACP program or service into an ACP stdio agent; it does not replace its model, install the original software, or start a network listener. For example, with Git installed and a local gateway running:
+Open Agent API includes [EverythingACP 0.4.0](https://github.com/jiangxingfan1-coder/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd). It turns a non-ACP program or service into an ACP stdio agent; it does not replace its model, install the original software, or start a network listener. For example, with Git installed and a local gateway running:
 
 ```sh
 oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper
 oaa connect git-hash --client-file ./git-wrapper/oaa-client.json
 ```
+
+New managed descriptors also pin `record_sha256` from generation. Import and startup check the recorded runtime, distribution and packaged assets. Unrecorded 0.0.71 descriptors retain their original recipe-only check. Use `oaa acp check-package ./git-wrapper --record-sha256 DIGEST` for an offline integrity check, `oaa acp list-bins ./git-wrapper` to see launch commands, or `oaa acp --help` for the full CLI. Discovery only checks the descriptor and its pinned recipe and record; it does not scan every asset in every candidate folder.
 
 Use `agent/git-hash` through the normal Responses API. The operator can instead discover the output folder under **Execution machines**: import alone leaves the wrapper disabled. The bundled descriptor pins the generated recipe and passes the task text without appending workspace instructions. Changing that recipe requires a new wrapper; the executable and its own dependencies remain under the operator's control. Permissions, cancellation and output use the existing ACP worker. Cancelling an already dispatched program does not prove that its earlier effects were rolled back.
 

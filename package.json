@@ -1,6 +1,6 @@
 {
   "name": "open-agent-api",
-  "version": "0.0.71",
+  "version": "0.0.72",
   "private": true,
   "type": "module",
   "description": "A capability-aware agent runtime with a portable API and distributed workers",

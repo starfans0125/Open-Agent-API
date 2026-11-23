@@ -1,9 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import { httpUrlSchema, linksSchema, recipeFields } from './recipe-schema.js';
 import { jsonlFields } from './jsonl-schema.js';
 import { canonicalize, dotPathSchema, validateJson, validateTemplate, validateStringTemplate } from './syntax.js';
+import { readRegularJson } from './file-integrity.js';
 
 const command = z.string().min(1);
 const env = z.record(z.string(), z.string()).default({});
@@ -54,7 +55,7 @@ export const manifestSchema = z.discriminatedUnion('type', [
   }).strict(),
   z.object({ ...base, type: z.literal('pty'), command, args: z.array(z.string()).default([]), env,
     readyPattern: z.string().min(1), donePattern: z.string().min(1),
-    failurePattern: z.string().min(1).optional(), submit: z.string().default('\r'),
+    failurePattern: z.string().min(1).optional(), submit: z.string().default('\r'), inputEcho: z.enum(['auto', 'none']).default('auto'),
   }).strict(),
   z.object({ ...base, type: z.literal('browser'), url: httpUrl,
     inputSelector: z.string().min(1), responseSelector: z.string().min(1),
@@ -109,8 +110,15 @@ export function parseManifest(value: unknown): Manifest {
   return canonicalize(parsed);
 }
 
-export async function readManifest(path: string): Promise<Manifest> {
-  return manifestAt(JSON.parse(await readFile(path, 'utf8')), path);
+export const MANIFEST_FILE_BYTES = 32_000_000;
+
+export async function readManifestDocument(path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  return readRegularJson(await realpath(path),MANIFEST_FILE_BYTES,signal);
+}
+
+export async function readManifest(path: string, signal?: AbortSignal): Promise<Manifest> {
+  return manifestAt(await readManifestDocument(path,signal), path);
 }
 
 /** Resolve assets from the same bytes the embedding host has already authenticated. */

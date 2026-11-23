@@ -12,6 +12,7 @@ import { enterTrace, linkedSession } from './links.js';
 import { TRACE_KEY, RESULT_MODE_KEY, LINK_CAPABILITY_KEY } from './network/client.js';
 import { RECEIPT_KEY, type TaskReceiptBook } from './network/receipts.js';
 import { VERSION } from './version.js';
+import { BoundedText } from './bounded-text.js';
 
 export interface AgentOptions { workspaceRoot?: string; onCleanup?: (cleanup: Promise<void>) => void; receipts?: TaskReceiptBook }
 
@@ -134,7 +135,8 @@ export function createWrappingAgent(config: Exclude<Manifest, { type: 'acp' }>, 
       const pending = new AbortController(); state.pending = pending;
       const deadline = AbortSignal.timeout(config.timeoutMs);
       const signal = AbortSignal.any([pending.signal, state.controller.signal, ctx.signal, deadline]);
-      let answer = '', started = false;
+      const answer = new BoundedText(config.maxOutputBytes);
+      let started = false;
       try {
         const text = promptText(ctx.params.prompt);
         const trace = enterTrace(config.id, ctx.params._meta?.[TRACE_KEY], config.links?.maxHops ?? 8);
@@ -169,8 +171,7 @@ export function createWrappingAgent(config: Exclude<Manifest, { type: 'acp' }>, 
           ...(resultMode === 'passthrough' ? { resultMode } : {}),
           emit: async chunk => {
             throwIfAborted(signal);
-            if (Buffer.byteLength(answer) + Buffer.byteLength(chunk) > config.maxOutputBytes) throw new AdapterError('output_limit', 'Response exceeded maxOutputBytes.');
-            answer += chunk;
+            if (!answer.append(chunk)) throw new AdapterError('output_limit', 'Response exceeded maxOutputBytes.');
             await ctx.client.notify('session/update', { sessionId: ctx.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } } });
           },
           update: update => ctx.client.notify('session/update', { sessionId: ctx.params.sessionId, update }),
@@ -181,7 +182,7 @@ export function createWrappingAgent(config: Exclude<Manifest, { type: 'acp' }>, 
           if (deadline.aborted && !pending.signal.aborted) throw new AdapterError('timeout', 'Turn exceeded timeoutMs. Outcome may be incomplete; it was not retried.');
           return { stopReason: 'cancelled' };
         }
-        if (stopReason === 'end_turn') state.history.push({ role: 'user', content: text }, { role: 'assistant', content: answer });
+        if (stopReason === 'end_turn') state.history.push({ role: 'user', content: text }, { role: 'assistant', content: answer.text });
         return { stopReason };
       } catch (error) {
         if (receipt) {

@@ -3,9 +3,11 @@ Copyright 2026 The Open Agent API Authors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This distribution includes the project-owned EverythingACP 0.3.1 conversion
+This distribution includes the project-owned EverythingACP 0.4.0 conversion
 runtime, licensed under the same Apache License, Version 2.0. The integration
 and its modifications are documented in vendor/everything-acp/README.md.
+The optional upstream workbench includes Lucide icons; its original license
+is retained in vendor/everything-acp/web/lucide/LICENSE and the built runtime.
 
 This product includes software and metadata developed by third parties:
 
