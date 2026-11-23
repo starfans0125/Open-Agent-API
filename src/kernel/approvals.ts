@@ -4,7 +4,7 @@ import { terminal, visibleSubject } from '../core/contracts.js';
 import type { Approval } from '../store/store.js';
 import { findStepApproval, pendingWaiter } from '../store/approval-rows.js';
 import { confirmedApproval } from '../store/approval-evidence.js';
-import type { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { isActionBoundary, type PendingTerminalCommit } from '../store/terminal-publication.js';
 import type { UploadGuard } from '../store/file-writer.js';
 import { Fault, canonical, checkAbort, id } from '../core/util.js';
 import { ApprovalSuspension } from '../core/suspension.js';
@@ -90,7 +90,7 @@ export async function awaitApproval(
         try {
           checkAbort(signal);
           const issue = rt.store.terminalPublications.issue(run.id);
-          if (issue?.boundary === 'decision') {
+          if (issue && isActionBoundary(issue.boundary)) {
             if (waitingFor !== issue) {
               waitingFor = issue;
               clearTimeout(timer);
@@ -142,7 +142,12 @@ export async function awaitApproval(
     // An aborted native run expires pending actions in its cooperative terminal transaction.
     // Do not block on a second writer, or revive it while its cancellation is outstanding.
     const issue = rt.store.terminalPublications.issue(run.id);
-    if (!signal.aborted && issue?.boundary === 'decision' && (await issue.settlement) === 'stopped')
+    if (
+      !signal.aborted &&
+      issue &&
+      isActionBoundary(issue.boundary) &&
+      (await issue.settlement) === 'stopped'
+    )
       throw issue;
     if (!signal.aborted) {
       confirmAnswer();

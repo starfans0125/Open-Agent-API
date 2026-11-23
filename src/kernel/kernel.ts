@@ -185,11 +185,26 @@ export class Kernel {
   holdsProviderKey(runId: string): boolean {
     return this.byokKeys.has(runId);
   }
-  resolveClientTools(principal: Principal, results: clientTools.ClientResult[]) {
-    return clientTools.resolveClientResults(this.store, principal, results, {
-      authorize: (agent) => this.authorize(principal, agent, 'invoke'),
-      wake: (runId) => (this.admission.scheduleParked(runId), this.admission.pump()),
-    });
+  resolveClientTools(
+    principal: Principal,
+    results: clientTools.ClientResult[],
+    options?: Parameters<typeof clientTools.resolveClientResults>[4],
+  ) {
+    return clientTools.resolveClientResults(
+      this.store,
+      principal,
+      results,
+      {
+        authorize: (agent) => this.authorize(principal, agent, 'invoke'),
+        wake: (runId) => {
+          if (!this.closing) {
+            this.admission.scheduleParked(runId);
+            this.admission.pump();
+          }
+        },
+      },
+      options,
+    );
   }
   decide(
     principal: Principal,

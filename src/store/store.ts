@@ -16,6 +16,8 @@ import { LIMITS } from '../core/limits.js';
 import {
   modelTimelineHead,
   saveSummary,
+  summaryChange,
+  runSnapshot,
   writeStatus,
   summaryRow,
   type SummaryRow,
@@ -85,6 +87,8 @@ import { backupBeforeMigration } from './backup.js';
 import { GatewayLease, hasLiveLease } from './gateway-lease.js';
 import { beginRunWrite, tryBeginWrite, type RunWriteMode } from './write-lock.js';
 import { ApprovalDecisions } from './approval-decisions.js';
+import { ActionWrites } from './action-writes.js';
+import { CallerReturns } from './caller-returns.js';
 import { ProvisionalInputs } from './provisional-inputs.js';
 import { writeFileRecord } from './file-write.js';
 import { installUploadBudget, type UploadPolicy } from './upload-budget.js';
@@ -184,9 +188,7 @@ export class Store {
         this.notices.publish(batch.map((value) => ({ name: run.id, value })));
       },
     );
-    this.runCheckpoints = new RunCheckpoints(this, (next, events, checkpoint) =>
-      this.record(next, events, { final: checkpoint.final }, true, checkpoint),
-    );
+    this.runCheckpoints = new RunCheckpoints(this, this.recordCheckpoint);
     this.modelTurns = new ModelTurns(this.runCheckpoints);
     this.terminalPublications = new TerminalPublications(this, (issue) => {
       this.projections.delete(issue.runId);
@@ -249,7 +251,7 @@ export class Store {
             cursor,
             JSON.stringify(run.output),
           );
-          this.prepare('UPDATE runs SET payload=? WHERE id=?').run(this.snapshot(run), run.id);
+          this.prepare('UPDATE runs SET payload=? WHERE id=?').run(runSnapshot(run), run.id);
           saveSummary(this, run);
         }
       }
@@ -322,9 +324,6 @@ export class Store {
       CREATE INDEX IF NOT EXISTS summary_owner_subject_order ON run_summaries(owner,subject,ordinal);
       CREATE INDEX IF NOT EXISTS run_owner_subject_status ON runs(owner,subject,status);
       CREATE INDEX IF NOT EXISTS memory_scope_ns ON memories(owner,subject,namespace,updated_at DESC);`);
-  }
-  private snapshot(run: Run): string {
-    return JSON.stringify({ ...run, output: [] });
   }
   private remember(runId: string, projection: Projection): void {
     this.projections.delete(runId);
@@ -519,7 +518,7 @@ export class Store {
           return { run: this.run(found, run.owner, subject), created: false };
         }
       }
-      insertNewRun(this, run, this.snapshot(run), idem, fingerprint);
+      insertNewRun(this, run, runSnapshot(run), idem, fingerprint);
       saveSummary(this, run);
       let parentEvent: RunEvent | undefined;
       if (parentStart)
@@ -545,7 +544,7 @@ export class Store {
       this.notices.publish([
         ...(parentEvent ? [{ name: parentEvent.runId, value: parentEvent }] : []),
         ...(event ? [{ name: run.id, value: event }] : []),
-        { name: 'summary', value: this.summaryChange(run) },
+        { name: 'summary', value: summaryChange(run) },
       ]);
       return { run, created: true };
     } catch (e) {
@@ -980,8 +979,10 @@ export class Store {
     event: EventInput,
     artifactIds: string[] = [],
     usageDelta?: Run['usage'],
+    before?: () => void,
   ): void | Promise<void> {
     return this.stepWrite(run, step, () => {
+      before?.();
       validateStepCompletion(this, run, step, artifactIds, event);
       this.record(run, [event], { completion: { step, artifactIds, usageDelta } });
     });
@@ -1030,8 +1031,9 @@ export class Store {
     return this.outputWrites.append(run, events);
   }
   checkpointOutput(run: Run, events: EventInput[]) {
-    return this.runCheckpoints.sealOutput(run, events, this.outputWrites.fence(run.id));
+    return this.runCheckpoints.sealOutput(run, events, this.outputFence(run.id));
   }
+  readonly outputFence = (id: string) => this.outputWrites.fence(id);
   private record(
     run: Run,
     specs: EventInput[],
@@ -1091,7 +1093,7 @@ export class Store {
       this.notices.publish([
         ...batch.map((event) => ({ name: run.id, value: event })),
         // Delivered only after commit: summary/metrics read models never see provisional state.
-        { name: 'summary', value: this.summaryChange(result) },
+        { name: 'summary', value: summaryChange(result) },
         ...decisions.map((a) => ({ name: `approval:${a.id}`, value: a })),
         ...pending.map((value) => ({ name: WORKFLOW_EVENT_READY, value })),
       ]);
@@ -1120,8 +1122,9 @@ export class Store {
         this.prepare('UPDATE run_summaries SET agent_id=? WHERE run_id=?').run(run.agentId, run.id);
       }
       for (const spec of specs) events.push(this.insertEvent(run.id, spec, view.updatedAt));
+      if (checkpoint?.resolveActions) changed = checkpoint.resolveActions(view, events);
       checkpoint?.beforeSnapshot?.(view, events);
-      saved = this.snapshot(view);
+      saved = runSnapshot(view);
       writeStatus(this, view, saved);
       summary = saveSummary(this, view);
       if (final) {
@@ -1173,9 +1176,6 @@ export class Store {
       throw e;
     }
     publish();
-  }
-  private summaryChange(run: Run) {
-    return { owner: run.owner, runId: run.id, agentId: run.agentId, status: run.status };
   }
   allRuns(statuses?: RunStatus[]): Run[] {
     const where = statuses ? ` WHERE status IN (${statuses.map(() => '?').join(',')})` : '';
@@ -1325,7 +1325,11 @@ export class Store {
       this.notices.publish([...events.map((value) => ({ name: runId, value })), ...extra]);
     },
   };
-  readonly approvalDecisions = new ApprovalDecisions(this, this.journal);
+  private readonly recordCheckpoint = (run: Run, events: EventInput[], op: RunCheckpointCommit) =>
+    this.record(run, events, { final: op.final }, true, op);
+  readonly actionWrites = new ActionWrites(this);
+  readonly approvalDecisions = new ApprovalDecisions(this, this.journal, this.actionWrites);
+  readonly callerResults = new CallerReturns(this, this.actionWrites, this.recordCheckpoint);
   batchSteps(items: StepChange[]): void {
     batchStepRows(this, items, this.journal);
   }

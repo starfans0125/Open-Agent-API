@@ -8,6 +8,7 @@ type Evidence =
   | { start: StartCursor; event?: number }
   | { wake: StartCursor; event?: number; approved?: string }
   | { decision: StartCursor; event?: number; approved: string }
+  | { caller: StartCursor; event?: number; approved: string }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> };
@@ -60,12 +61,15 @@ export function sameParkedGeneration(
   saved: string,
   summary: string,
   origin: StartCursor,
+  allowToolDisable = false,
 ) {
+  const option = allowToolDisable ? ",'$.checkpoint.toolChoice'" : '';
   const sql =
     `SELECT 1 FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
     AND m.agent_id=r.agent_id AND m.status=r.status AND m.ordinal=r.rowid AND m.total_tokens=$tokens AND m.usage_known=$known
     WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status=$status
-    AND json_remove(r.payload,'$.updatedAt','$.checkpoint.bridge.delivered')=json_remove($saved,'$.updatedAt','$.checkpoint.bridge.delivered')
+    AND json_remove(r.payload,'$.updatedAt','$.checkpoint.bridge.delivered'${option})=json_remove($saved,'$.updatedAt','$.checkpoint.bridge.delivered'${option})
+    ${allowToolDisable ? "AND (json_extract(r.payload,'$.checkpoint.toolChoice') IS json_extract($saved,'$.checkpoint.toolChoice') OR json_extract(r.payload,'$.checkpoint.toolChoice.mode')='none')" : ''}
     AND json_remove(m.payload,'$.updated_at','$.waiting_on')=json_remove($summary,'$.updated_at','$.waiting_on')` +
     generation;
   const facts = {
@@ -112,32 +116,7 @@ export function checkpointProof(
   events: string,
   evidence: Evidence,
 ) {
-  const sql =
-    evidence === 'model'
-      ? modelProof
-      : 'decision' in evidence
-        ? (evidence.event === undefined
-            ? 'SELECT 1 AS pending_decision_confirmed'
-            : 'SELECT 1 AS decision_confirmed') +
-          startFacts +
-          ' AND ' +
-          decisionsMatch
-        : 'wake' in evidence
-          ? (evidence.event === undefined
-              ? 'SELECT 1 AS parked_confirmed'
-              : 'SELECT 1 AS wake_confirmed') +
-            startFacts +
-            ' AND ' +
-            decisionsMatch
-          : 'start' in evidence
-            ? (evidence.event === undefined
-                ? 'SELECT 1 AS queued_confirmed'
-                : 'SELECT 1 AS start_confirmed') + startFacts
-            : 'output' in evidence
-              ? outputProof
-              : 'step' in evidence
-                ? stepProof
-                : terminalProof;
+  let sql: string;
   const facts: Record<string, string | number> = {
     run: run.id,
     owner: run.owner,
@@ -150,16 +129,41 @@ export function checkpointProof(
     known: run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
     events,
   };
-  if (evidence !== 'model' && 'start' in evidence) {
-    Object.assign(facts, evidence.start, { session: run.sessionId, start: evidence.event ?? 0 });
-  }
-  if (evidence !== 'model' && ('wake' in evidence || 'decision' in evidence))
-    Object.assign(facts, 'wake' in evidence ? evidence.wake : evidence.decision, {
-      session: run.sessionId,
-      start: evidence.event ?? 0,
-      decisions: evidence.approved ?? '[]',
-    });
-  if (evidence === 'model' || 'start' in evidence || 'wake' in evidence || 'decision' in evidence)
+  if (
+    evidence === 'model' ||
+    'start' in evidence ||
+    'wake' in evidence ||
+    'decision' in evidence ||
+    'caller' in evidence
+  ) {
+    if (evidence === 'model') sql = modelProof;
+    else {
+      const registered = evidence.event !== undefined;
+      if ('start' in evidence) {
+        sql =
+          (registered ? 'SELECT 1 AS start_confirmed' : 'SELECT 1 AS queued_confirmed') +
+          startFacts;
+        Object.assign(facts, evidence.start);
+      } else {
+        let label: string;
+        if ('caller' in evidence) {
+          label = registered ? 'caller_results_confirmed' : 'pending_caller_confirmed';
+          Object.assign(facts, evidence.caller);
+        } else if ('decision' in evidence) {
+          label = registered ? 'decision_confirmed' : 'pending_decision_confirmed';
+          Object.assign(facts, evidence.decision);
+        } else {
+          label = registered ? 'wake_confirmed' : 'parked_confirmed';
+          Object.assign(facts, evidence.wake);
+        }
+        sql = 'SELECT 1 AS ' + label + startFacts + ' AND ' + decisionsMatch;
+        if (!registered && 'caller' in evidence)
+          sql += ' AND NOT EXISTS(SELECT 1 FROM events WHERE run_id=r.id AND id>$cursor)';
+        facts.decisions = evidence.approved ?? '[]';
+      }
+      facts.session = run.sessionId;
+      facts.start = evidence.event ?? 0;
+    }
     return (first?: number) =>
       first === undefined
         ? !!store.prepare(sql).get(facts)
@@ -170,14 +174,18 @@ export function checkpointProof(
       AND NOT EXISTS(SELECT 1 FROM events WHERE id>=$first)`,
             )
             .get({ ...facts, first });
+  }
   if ('step' in evidence) {
+    sql = stepProof;
     facts.step = evidence.step.id;
     facts.stepPayload = JSON.stringify(evidence.step);
     facts.artifacts = JSON.stringify(evidence.artifacts);
   } else if ('output' in evidence) {
+    sql = outputProof;
     const { cursor, base, baseline } = evidence.output;
     Object.assign(facts, { cursor, base, baseline });
   } else {
+    sql = terminalProof;
     facts.steps = JSON.stringify(evidence.steps.map((s) => [s.id, JSON.stringify(s)]));
     facts.approvals = JSON.stringify(evidence.approvals ? [...evidence.approvals] : []);
   }

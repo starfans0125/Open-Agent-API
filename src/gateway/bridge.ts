@@ -7,8 +7,10 @@ import { Fault } from '../core/util.js';
 import { nativeStepId } from '../kernel/native-turn.js';
 import type { Invocation } from '../kernel/invocation.js';
 import type { Kernel } from '../kernel/kernel.js';
+import { isUnknownCallerTarget } from '../kernel/client-tools.js';
+import type { UploadGuard } from '../store/file-writer.js';
 import type { Store } from '../store/store.js';
-import { pendingApprovals } from '../store/approval-rows.js';
+import { pendingApprovals, pendingWaiter } from '../store/approval-rows.js';
 import { chatObject, chatUsage, claudeMessageObject, responseObject } from './protocol.js';
 import { claudeDelta, claudeDeltaUsage, claudeMessage } from './claude.js';
 import { geminiResponseObject } from './uap.js';
@@ -55,15 +57,22 @@ export async function waitParkedOrTerminal(
   signal.addEventListener('abort', stop, { once: true });
   let onEvent: ((e: { type: string }) => void) | undefined;
   try {
-    const parked = new Promise<Run>((resolve) => {
+    const parked = new Promise<Run>((resolve, reject) => {
       const check = () => {
-        const run = store.run(runId);
-        if (
-          terminal(run.status) ||
-          (run.status === 'requires_action' && run.checkpoint.suspension?.kind === 'approval') ||
-          awaitingCallerInProcess(store, run)
-        )
-          resolve(run);
+        try {
+          store.terminalPublications.requireConfirmed(runId);
+          const run = store.run(runId);
+          if (
+            terminal(run.status) ||
+            (run.status === 'requires_action' &&
+              run.checkpoint.suspension?.kind === 'approval' &&
+              pendingWaiter(store, runId)) ||
+            awaitingCallerInProcess(store, run)
+          )
+            resolve(run);
+        } catch (error) {
+          reject(error);
+        }
       };
       onEvent = (e) => {
         if (handOffEvent(e.type)) check();
@@ -174,7 +183,8 @@ export function resumeBridged(
   store: Store,
   principal: Principal,
   invocation: Invocation,
-): { run: Run; cursor: number } | undefined {
+  grant?: UploadGuard,
+) {
   const results = invocation.client_results;
   if (!results?.length) return undefined;
   let prior: Run | undefined;
@@ -182,8 +192,9 @@ export function resumeBridged(
     const action = store.getApproval(results[0]!.call_id, principal.owner);
     prior = store.run(action.runId, principal.owner, visibleSubject(principal));
     kernel.authorize(principal, prior.agentId, 'invoke');
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (isUnknownCallerTarget(error)) return undefined;
+    throw error;
   }
   if (prior.metadata['oaa.tool_boundary']) {
     const boundary = invocation.metadata['oaa.tool_boundary'];
@@ -204,19 +215,13 @@ export function resumeBridged(
         409,
       );
   }
-  if (invocation.previous_response_id) {
-    try {
-      const runId = store.getApproval(results[0]!.call_id, principal.owner).runId;
-      if (runId !== invocation.previous_response_id) return undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  if (invocation.tool_choice?.mode === 'none' && prior.checkpoint.toolChoice?.mode !== 'none') {
-    prior.checkpoint.toolChoice = { mode: 'none' };
-    store.save(prior);
-  }
-  return kernel.resolveClientTools(principal, results);
+  if (invocation.previous_response_id && prior.id !== invocation.previous_response_id)
+    return undefined;
+  return kernel.resolveClientTools(principal, results, {
+    prior,
+    disableTools: invocation.tool_choice?.mode === 'none',
+    grant,
+  });
 }
 
 /** 停车的调用方调用（参数同时给 JSON 字符串与对象）。 */

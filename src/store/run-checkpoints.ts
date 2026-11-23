@@ -12,6 +12,8 @@ import {
 } from './checkpoint-proof.js';
 import { RecheckParked, type ParkedDecisions } from './parked-decisions.js';
 import { isWriteUnavailable } from './checkpoint.js';
+import { runSnapshot } from './run-snapshot.js';
+import type { Approval } from './approval-evidence.js';
 import type { FileWriter, UploadGuard } from './file-writer.js';
 import { isOutputEvent, type EventInput, type OutputCursor } from './output.js';
 import {
@@ -31,6 +33,7 @@ export type RunCheckpointCommit = {
   live: Run;
   final?: (view: Run) => EventInput;
   beforeSnapshot?: (view: Run, events: RunEvent[]) => void;
+  resolveActions?: (view: Run, events: RunEvent[]) => Approval[];
   commit: (view: Run, saved: string, summary: string, events: RunEvent[], publish: Publish) => void;
 };
 type RecordChange = (run: Run, events: EventInput[], op: RunCheckpointCommit) => void;
@@ -269,7 +272,7 @@ export class RunCheckpoints {
       frozenEvents: string | undefined;
     let receipt: PendingTerminalCommit | undefined;
     const freeze = () => {
-      frozen ??= JSON.stringify({ ...next, output: [] });
+      frozen ??= runSnapshot(next);
       frozenEvents ??= JSON.stringify(events);
     };
     const work = (): undefined => {
@@ -400,9 +403,7 @@ export class RunCheckpoints {
     const verify = (writerOwned: boolean) => {
       try {
         return (
-          store.db.isTransaction === writerOwned &&
-          !!witness?.() &&
-          JSON.stringify({ ...live, output: [] }) === written
+          store.db.isTransaction === writerOwned && !!witness?.() && runSnapshot(live) === written
         );
       } catch {
         return false;

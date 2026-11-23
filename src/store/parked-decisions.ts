@@ -10,6 +10,7 @@ import {
   type DecisionScope,
 } from './approval-evidence.js';
 import type { TerminalPublications } from './terminal-publication.js';
+import { verifyCallerReceipts, type CallerRow } from './caller-receipt.js';
 
 export type ParkedDecisions = {
   actions: Approval[];
@@ -32,6 +33,7 @@ export function parkedDecisions(
   if (!Array.isArray(ids) || new Set(ids).size !== ids.length) throw invalid();
   if (run.checkpoint.suspension?.kind === 'approval' && !ids.length) throw invalid();
   const actions: Approval[] = [],
+    callerRows: CallerRow[] = [],
     all: [string, string][] = [],
     approved: [string, string][] = [];
   let expires = run.checkpoint.deadlineAt ?? Infinity;
@@ -52,8 +54,20 @@ export function parkedDecisions(
         throw invalid();
       }
       const a = parsed.action;
-      if (!validDecision(run, a, parsed.receipt, row as Parameters<typeof validDecision>[3]))
-        throw store.terminalPublications.detachedRun(run.id, 'decision');
+      if (parsed.callerReceipt !== undefined) callerRows.push({ ...parsed, raw });
+      if (
+        !validDecision(
+          run,
+          a,
+          parsed.receipt,
+          row as Parameters<typeof validDecision>[3],
+          parsed.callerReceipt,
+        )
+      )
+        throw store.terminalPublications.detachedRun(
+          run.id,
+          parsed.callerReceipt || a.kind === 'client_tool' ? 'caller' : 'decision',
+        );
       if (
         !a ||
         a.id !== ids[i] ||
@@ -71,6 +85,7 @@ export function parkedDecisions(
       if (a.status === 'pending') expires = Math.min(expires, a.expiresAt);
     }
   }
+  verifyCallerReceipts(store, run, callerRows);
   const wake = run.checkpoint.suspension?.wake;
   if (wake !== undefined) {
     if (

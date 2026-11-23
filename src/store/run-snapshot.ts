@@ -4,6 +4,13 @@ import { sourcesOf, transitionFault } from '../core/run-status.js';
 import { inputPreview } from './inspection.js';
 import { waitingOn } from './waiting.js';
 type Db = { prepare(sql: string): StatementSync };
+export const runSnapshot = (run: Run) => JSON.stringify({ ...run, output: [] });
+export const summaryChange = (run: Run) => ({
+  owner: run.owner,
+  runId: run.id,
+  agentId: run.agentId,
+  status: run.status,
+});
 /** One run as the activity pulse reads it; ordinal is its fixed insertion order. */
 export type SummaryRow = {
   id: string;

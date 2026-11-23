@@ -160,6 +160,7 @@ Responses（`/v1/compat/responses`）与 Gemini（`tools[].functionDeclarations`
 - 只有 `messages` **末尾连续的** `role: "tool"` 消息算本次回传的结果；更早的历史照旧压平成文本。
 - 续接凭据就是 `tool_call_id`。网关要求它属于同一 owner、同一数据分区（或 owner 级可见的密钥）、对该智能体有 `invoke` 权限，且全部属于同一个运行；任何一条不满足（不认识、过期、属于别人）都当作新请求处理，不影响原运行，也不会透露这个 ID 是否存在。
 - 同一批结果重复回传（网络重试）不会改写已写入的结果，会接到同一个运行上。
+- 只有包含新结果的有效回传才能把原运行改为 `tool_choice: "none"`。无效批次和只读重试都不会更改选项或输出位置。存储暂时不能确认回传时，请按原运行 ID 检查，不要重新执行调用方工具。
 - 流式（`stream: true`）：停车时依次发出角色帧（之前没发过时，`content: null`）、每个调用一帧 `tool_calls` 增量（`index` 从 0 起）、`finish_reason: "tool_calls"` 收尾帧、（请求了 `include_usage` 时）用量帧与 `[DONE]`；续接后的流从上次之后开始，不重放之前的文本。
 - 模型给出的参数不符合调用方的 schema 时，这次调用不会交给调用方，而是把 `{"error":"invalid_arguments","detail":...}` 作为工具结果交回模型，让它改了再调。这与已发布工具的参数错误（`invalid_tool_arguments`，运行直接失败）不同：调用方的 schema 不受发布者控制。
 - 名字：须匹配 `^[a-zA-Z0-9_-]{1,64}$`；内部别名把 `-` 换成 `_`，首字符不是字母时加 `t_`，对外一律用原名。与已发布的工具、工作流、委托、`execute_graph` 或另一个调用方工具冲突报 `client_tool_conflict`；已发布工具加调用方工具超过 100 个报 `client_tools_too_many`；schema 无法编译报 `invalid_client_tool`。这些都在任何执行之前检查。调用方工具不能出现在 `execute_graph` 与工作流里。

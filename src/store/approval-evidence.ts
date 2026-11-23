@@ -20,7 +20,20 @@ export type DecisionScope = Pick<
   checkpoint: Pick<Run['checkpoint'], 'approvalAuthority'>;
 };
 type Receipt = { attempt: string; event: number; digest: string };
-type Stored = Approval & { decisionReceipt?: Receipt };
+export type CallerReceipt = {
+  outputCursor: number;
+  base: number;
+  baselineDigest: string;
+  attempt: string;
+  first: number;
+  last: number;
+  count: number;
+  cursor: number;
+  delivered: number;
+  none: boolean;
+  digest: string;
+};
+type Stored = Approval & { decisionReceipt?: Receipt; callerReceipt?: CallerReceipt };
 type Audit = {
   audit_id: unknown;
   audit_time: unknown;
@@ -32,8 +45,8 @@ export const decisionAuditColumns =
 export const decisionAuditJoin = `LEFT JOIN events e ON e.run_id=a.run_id AND e.id=CASE WHEN json_valid(a.payload) THEN json_extract(a.payload,'$.decisionReceipt.event') END`;
 
 export function decodedApproval(raw: string) {
-  const { decisionReceipt, ...action } = JSON.parse(raw) as Stored;
-  return { action, receipt: decisionReceipt };
+  const { decisionReceipt, callerReceipt, ...action } = JSON.parse(raw) as Stored;
+  return { action, receipt: decisionReceipt, callerReceipt };
 }
 export const publicApproval = (raw: unknown): Approval => decodedApproval(String(raw)).action;
 function fingerprint(
@@ -43,6 +56,7 @@ function fingerprint(
   event: number,
   time: number,
   audit: string,
+  caller?: CallerReceipt,
 ) {
   return sha(
     JSON.stringify([
@@ -59,6 +73,7 @@ function fingerprint(
       event,
       time,
       audit,
+      ...(caller ? [caller] : []),
     ]),
   );
 }
@@ -67,13 +82,26 @@ export function sealDecision(
   action: Approval,
   attempt: string,
   event: RunEvent,
+  caller?: CallerReceipt,
 ) {
   const receipt: Receipt = {
     attempt,
     event: event.id,
-    digest: fingerprint(run, action, attempt, event.id, event.time, JSON.stringify(event.data)),
+    digest: fingerprint(
+      run,
+      action,
+      attempt,
+      event.id,
+      event.time,
+      JSON.stringify(event.data),
+      caller,
+    ),
   };
-  return JSON.stringify({ ...action, decisionReceipt: receipt });
+  return JSON.stringify({
+    ...action,
+    decisionReceipt: receipt,
+    ...(caller ? { callerReceipt: caller } : {}),
+  });
 }
 /** Legacy actions have no receipt. New manual decisions bind the exact decision and its audit to the originating run. */
 export function validDecision(
@@ -81,11 +109,17 @@ export function validDecision(
   action: Approval,
   receipt: Receipt | undefined,
   row: Audit,
+  caller?: CallerReceipt,
 ) {
-  if (receipt === undefined) return true;
+  if (receipt === undefined) return caller === undefined;
   return (
     !!receipt &&
-    /^decision_[a-f0-9]{32}$/.test(receipt.attempt) &&
+    (caller
+      ? action.kind === 'client_tool' &&
+        action.status === 'approved' &&
+        /^return_[a-f0-9]{32}$/.test(receipt.attempt) &&
+        receipt.attempt === caller.attempt
+      : action.kind !== 'client_tool' && /^decision_[a-f0-9]{32}$/.test(receipt.attempt)) &&
     ['approved', 'denied'].includes(action.status) &&
     action.runId === run.id &&
     action.owner === run.owner &&
@@ -95,7 +129,15 @@ export function validDecision(
     typeof row.audit_time === 'number' &&
     typeof row.audit_payload === 'string' &&
     receipt.digest ===
-      fingerprint(run, action, receipt.attempt, receipt.event, row.audit_time, row.audit_payload)
+      fingerprint(
+        run,
+        action,
+        receipt.attempt,
+        receipt.event,
+        row.audit_time,
+        row.audit_payload,
+        caller,
+      )
   );
 }
 export function confirmedApproval(
@@ -105,7 +147,7 @@ export function confirmedApproval(
 ) {
   const row = store
     .prepare(
-      `SELECT a.payload,${decisionAuditColumns} FROM approvals a JOIN runs r ON r.id=a.run_id AND r.owner=a.owner ${decisionAuditJoin}
+      `SELECT a.payload,${decisionAuditColumns},json_extract(r.payload,'$.checkpoint.bridge.delivered') AS delivered,json_extract(r.payload,'$.checkpoint.toolChoice.mode') AS choice FROM approvals a JOIN runs r ON r.id=a.run_id AND r.owner=a.owner ${decisionAuditJoin}
     WHERE a.id=? AND a.run_id=? AND a.owner=? AND r.subject=? AND r.agent_id=? AND r.session_id=?
     AND r.status IN ('queued','in_progress','requires_action') AND json_extract(r.payload,'$.digest')=?
     AND json_extract(r.payload,'$.createdAt')=? AND json_extract(r.payload,'$.checkpoint.approvalAuthority') IS ?`,
@@ -122,12 +164,16 @@ export function confirmedApproval(
       run.checkpoint.approvalAuthority ?? null,
     );
   if (!row) return;
-  const { action, receipt } = decodedApproval(String(row.payload));
+  const { action, receipt, callerReceipt: caller } = decodedApproval(String(row.payload));
   if (
     action.id === id &&
     action.owner === run.owner &&
     action.runId === run.id &&
-    validDecision(run, action, receipt, row as Audit)
+    validDecision(run, action, receipt, row as Audit, caller) &&
+    (!caller ||
+      (typeof row.delivered === 'number' &&
+        row.delivered >= caller.delivered &&
+        (!caller.none || row.choice === 'none')))
   )
     return { action, source: String(row.payload) };
   return;

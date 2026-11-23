@@ -173,9 +173,9 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
       if (!external || !run.checkpoint.bridge) return { error: 'Caller tools are not bridged.' };
       // 中继报告智能体放弃了仍在等待的调用：结束那次等待，不登记新调用。
       if (event.data.abandoned === true) {
-        return writer.control(event.data, (details) => {
+        return writer.control(event.data, async (details) => {
           checkAbort(controller.signal);
-          abandonCallerTool(rt.store, run, details.relay_call_id);
+          await abandonCallerTool(rt.store, run, details.relay_call_id, controller.signal);
           return {};
         });
       }

@@ -68,7 +68,7 @@ export function registerProtocolRoutes(app: FastifyInstance, deps: ProtocolRoute
     // 流式请求先占事件流名额，超限时不创建运行。
     const release = invocation.stream ? streamSlots(store).acquire(req.principal) : undefined;
     let run: Run;
-    let resumed: ReturnType<typeof resumeBridged>;
+    let resumed: Awaited<ReturnType<typeof resumeBridged>>;
     try {
       invocation = applyConnectionDefaults(req, store, invocation);
       const publication = store.bundle(
@@ -92,7 +92,16 @@ export function registerProtocolRoutes(app: FastifyInstance, deps: ProtocolRoute
           requestGrant(auth, req, reply),
           deps.coldReads,
         );
-      resumed = resumeBridged(kernel, store, req.principal, invocation);
+      if (invocation.client_results?.length) {
+        const attempt = resumeBridged(
+          kernel,
+          store,
+          req.principal,
+          invocation,
+          requestGrant(auth, req, reply),
+        );
+        resumed = attempt instanceof Promise ? await attempt : attempt;
+      }
       const trace = parseTraceHeaders(req.headers as Record<string, unknown>);
       run =
         resumed?.run ??

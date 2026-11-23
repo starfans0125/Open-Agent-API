@@ -9,7 +9,7 @@ import {
   type WakeProof,
 } from '../store/run-checkpoints.js';
 import type { Store } from '../store/store.js';
-import { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { PendingTerminalCommit, isActionBoundary } from '../store/terminal-publication.js';
 
 type Hooks = {
   closing(): boolean;
@@ -88,7 +88,7 @@ export class ParkedWakes {
     const fail = (error: unknown) => {
       if (
         this.hooks.closing() ||
-        (error instanceof PendingTerminalCommit && !(w.cancel && error.boundary === 'decision'))
+        (error instanceof PendingTerminalCommit && !(w.cancel && isActionBoundary(error.boundary)))
       ) {
         this.end(w, error);
         return;
@@ -154,7 +154,7 @@ export class ParkedWakes {
         } catch (error) {
           if (error instanceof PendingTerminalCommit) {
             w.cancel?.reject(error);
-            if (error.boundary !== 'terminal' && error.boundary !== 'decision') throw error;
+            if (error.boundary !== 'terminal' && !isActionBoundary(error.boundary)) throw error;
             const state = await error.settlement;
             if (state === 'committed' && error.boundary === 'terminal') break;
             if (state === 'stopped') throw error;

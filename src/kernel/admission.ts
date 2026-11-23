@@ -6,7 +6,7 @@ import type { AgentBundle, Run } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import type { Store } from '../store/store.js';
 import { WebhookCaptureUnavailable, isWriteUnavailable } from '../store/checkpoint.js';
-import { PendingTerminalCommit } from '../store/terminal-publication.js';
+import { PendingTerminalCommit, isActionBoundary } from '../store/terminal-publication.js';
 import { parkedDecisions } from '../store/parked-decisions.js';
 import { ParkedWakes } from './parked-wakes.js';
 import type { NodeHub } from '../fabric/network.js';
@@ -310,7 +310,7 @@ export class Admission {
     );
   }
   scheduleParked(runId: string): boolean {
-    if (this.rt.store.approvalDecisions.has(runId)) return false;
+    if (this.rt.store.actionWrites.has(runId)) return false;
     if (this.rt.closing() || this.tasks.has(runId) || !this.parked.has(runId)) return true;
     if (this.retrying.get(runId) || this.wakes.has(runId)) return false;
     try {
@@ -325,7 +325,7 @@ export class Admission {
         void error.settlement.then((state) => {
           this.retrying.delete(runId);
           if (
-            (state === 'absent' || (state === 'committed' && error.boundary === 'decision')) &&
+            (state === 'absent' || (state === 'committed' && isActionBoundary(error.boundary))) &&
             !this.rt.closing() &&
             this.parked.has(runId)
           ) {

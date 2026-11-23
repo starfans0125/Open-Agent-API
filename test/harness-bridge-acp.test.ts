@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import { existsSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -11,6 +12,7 @@ import { advertisedExecution } from '../src/fabric/network.js';
 import { workPlacement } from '../src/fabric/placement.js';
 import { conversionProfile } from '../src/engines/conformance.js';
 import { GATEWAY_FEATURES } from '../src/gateway/server.js';
+import { abandonCallerTool } from '../src/kernel/client-tools.js';
 import { makeBundle, builtin } from '../src/lang/bundle.js';
 import type { WorkEvent } from '../src/core/contracts.js';
 import { sha } from '../src/core/util.js';
@@ -124,6 +126,201 @@ const frames = (body: string) =>
       const data = f.slice(6);
       return data === '[DONE]' ? '[DONE]' : JSON.parse(data);
     });
+
+for (const outcome of ['confirm', 'cancel', 'changed-sibling'] as const)
+  test(
+    'acp bridge: a live relay only receives the complete confirmed return: ' + outcome,
+    async (t) => {
+      const s = await acpSetup({ approvalTimeoutMs: 60000 });
+      t.after(() => s.cleanup());
+      const messages = [user(script([[edit(), lint]]))];
+      const first = await chat(s, { messages });
+      assert.equal(first.statusCode, 200, first.body);
+      const id = String(first.headers['x-run-id']),
+        message = first.json().choices[0].message;
+      const calls = message.tool_calls as { id: string; function: { name: string } }[];
+      assert.equal(calls.length, 2);
+      const db = s.store.db,
+        exec = db.exec.bind(db),
+        prepare = s.store.prepare.bind(s.store);
+      let armed = false,
+        lost = false,
+        readable = false;
+      const io = () =>
+        Object.assign(Error('fixture: missing caller COMMIT acknowledgement'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      db.function('return_seen', () => {
+        if (!lost) armed = true;
+        return 1;
+      });
+      db.exec(
+        "CREATE TEMP TRIGGER return_ack AFTER INSERT ON events WHEN NEW.type='approval.resolved' AND json_extract(NEW.payload,'$.kind')='client_tool' BEGIN SELECT return_seen(); END",
+      );
+      t.mock.method(db, 'exec', (sql: string) => {
+        exec(sql);
+        if (armed && sql === 'COMMIT') {
+          armed = false;
+          lost = true;
+          throw io();
+        }
+      });
+      t.mock.method(s.store, 'prepare', (sql: string) => {
+        if (lost && !readable && sql.startsWith('SELECT 1 AS caller_results_confirmed')) throw io();
+        return prepare(sql);
+      });
+      const reply = await chat(s, {
+        messages: [
+          ...messages,
+          message,
+          ...calls.map((c) => toolMessage(c.id, 'return:' + c.function.name)),
+        ],
+        tool_choice: 'none',
+      });
+      assert.equal(reply.statusCode, 409, reply.body);
+      assert.equal(reply.json().error.run_id, id);
+      for (const call of calls)
+        s.store.events.emit('approval:' + call.id, s.store.getApproval(call.id, 'owner'));
+      await new Promise((resolve) => setImmediate(resolve));
+      const completed = () =>
+        s.store
+          .history(id)
+          .filter((e) => e.type === 'tool.completed' && e.data.node_id === 'caller');
+      assert.equal(completed().length, 0);
+      if (outcome === 'cancel')
+        assert.equal((await s.request('POST', '/v1/responses/' + id + '/cancel')).statusCode, 409);
+      if (outcome === 'changed-sibling')
+        s.store.events.once('approval:' + calls[0]!.id, () => {
+          db.prepare(
+            "UPDATE approvals SET payload=json_set(payload,'$.response.output','changed') WHERE id=?",
+          ).run(calls[1]!.id);
+        });
+      readable = true;
+      await waitFor(() => !s.store.actionWrites.has(id));
+      if (outcome === 'changed-sibling') {
+        await assert.rejects(s.kernel.wait(id, false, AbortSignal.timeout(8000)), {
+          code: 'effect_outcome_unknown',
+        });
+        assert.equal(completed().length, 0);
+        return;
+      }
+      const end = await s.kernel.wait(id, false, AbortSignal.timeout(8000));
+      if (outcome === 'cancel') {
+        assert.equal(end.status, 'interrupted');
+        assert.equal(completed().length, 0);
+      } else {
+        assert.equal(end.status, 'completed');
+        assert.equal(completed().length, 2);
+        assert.equal(end.checkpoint.toolChoice?.mode, 'none');
+        assert.match(end.output.at(-1)!.text, /edit-file=return:edit-file/);
+        assert.match(end.output.at(-1)!.text, /lint=return:lint/);
+      }
+      await assertClean(s, id);
+    },
+  );
+
+test('acp bridge: an expiring return does not block the gateway or deliver a late result', async (t) => {
+  const s = await acpSetup({ approvalTimeoutMs: 60000 });
+  t.after(() => s.cleanup());
+  const base = await s.listen(),
+    messages = [user(script([[edit()]]))];
+  const first = await chat(s, { messages }),
+    id = String(first.headers['x-run-id']),
+    reply = first.json().choices[0].message;
+  const action = s.store.approvals(id)[0]!,
+    other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+  try {
+    other.exec('BEGIN IMMEDIATE');
+    const ret = chat(s, { messages: [...messages, reply, toolMessage(action.id, 'too late')] });
+    await waitFor(() => s.store.actionWrites.has(id));
+    const now = Date.now,
+      offset = action.expiresAt - now() + 1;
+    t.mock.method(Date, 'now', () => now() + offset);
+    s.store.events.emit('approval:' + action.id, action);
+    assert.equal((await ret).statusCode, 409);
+    const health = await fetch(base + '/health', { signal: AbortSignal.timeout(2000) });
+    assert.equal(health.status, 200);
+    await health.text();
+    assert.ok(other.isTransaction);
+    assert.equal(s.store.getApproval(action.id, 'owner').status, 'pending');
+    other.exec('ROLLBACK');
+    const final = await s.kernel.wait(id, false, AbortSignal.timeout(8000));
+    assert.deepEqual([final.status, final.error?.code], ['failed', 'client_tool_timeout']);
+    assert.equal(s.store.getApproval(action.id, 'owner').status, 'expired');
+    assert.equal(
+      s.store
+        .history(id)
+        .filter((e) => e.type === 'tool.failed' && e.data.step_id === action.stepId).length,
+      1,
+    );
+    assert.equal(s.store.history(id).filter((e) => e.type === 'approval.resolved').length, 0);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+    other.close();
+  }
+});
+
+for (const first of ['return', 'abandon'] as const)
+  test(
+    'acp bridge: a contended abandonment cannot overwrite a caller return (' + first + ' first)',
+    async (t) => {
+      const s = await acpSetup({ approvalTimeoutMs: 60000 });
+      t.after(() => s.cleanup());
+      const base = await s.listen(),
+        opening = await chat(s, { messages: [user(script([[edit()]]))] }),
+        id = String(opening.headers['x-run-id']);
+      const run = s.store.run(id),
+        action = s.store.approvals(id)[0]!,
+        db = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+      const ctl = new AbortController(),
+        p = s.auth.authenticate('Bearer ' + token);
+      const abandon = () =>
+        abandonCallerTool(s.store, run, action.detail.relay_call_id, ctl.signal);
+      const submit = () =>
+        Promise.resolve(
+          s.kernel.resolveClientTools(p, [{ call_id: action.id, output: 'winner' }]),
+        ).then(
+          () => undefined,
+          (err: unknown) => err as { code: string },
+        );
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        const a = first === 'abandon' ? abandon() : undefined,
+          ret = submit(),
+          b = a ?? abandon();
+        const health = await fetch(base + '/health', { signal: AbortSignal.timeout(2000) });
+        assert.equal(health.status, 200);
+        await health.text();
+        assert.equal(s.store.getApproval(action.id, 'owner').status, 'pending');
+        assert.ok(db.isTransaction);
+        db.exec('ROLLBACK');
+        const result = await ret;
+        await b;
+        const end = await s.kernel.wait(id, false, AbortSignal.timeout(8000)),
+          saved = s.store.getApproval(action.id, 'owner');
+        if (first === 'return') {
+          assert.equal(result, undefined);
+          assert.equal(saved.response?.output, 'winner');
+          assert.match(end.output.at(-1)!.text, /winner/);
+        } else {
+          assert.equal(result?.code, 'invalid_continuation');
+          assert.equal(saved.status, 'expired');
+          assert.equal(saved.response?.abandoned, true);
+        }
+        assert.equal(
+          s.store
+            .history(id)
+            .filter((e) => e.type === 'approval.resolved' && e.data.kind === 'client_tool').length,
+          first === 'return' ? 1 : 0,
+        );
+      } finally {
+        ctl.abort();
+        if (db.isTransaction) db.exec('ROLLBACK');
+        db.close();
+      }
+    },
+  );
 
 test('acp bridge: a single call becomes tool_calls; the reply reaches the agent over MCP', async () => {
   const s = await acpSetup();

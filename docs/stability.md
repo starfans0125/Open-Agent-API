@@ -341,6 +341,16 @@ continues without another vote. A proven rollback leaves the action pending; the
 does not cast a vote in the background. New manual decisions also verify their audit
 before use after a restart; legacy decisions without a receipt retain their existing behavior.
 
+A caller-tool return is a separate transaction: it saves all new outputs, their
+`approval.resolved` events, the delivery cursor and any requested tool disablement
+together. A replay attaches to the original run without overwriting accepted bytes.
+On a lost acknowledgement, the gateway checks the original batch before waking a
+parked run or delivering results to a live native adapter. While inconclusive, the
+API returns `effect_outcome_unknown` with the run ID; the inspector shows
+`caller_results_confirmed: false`. A proven rollback permits resending the existing
+outputs, not re-executing the caller's tools. This is a guarantee about gateway
+storage and delivery, not about how often an external caller performs its own work.
+
 Kernel model turns use the same writer queue. Before sending, the gateway records the
 attempt and verifies that the durable run and the request handed to the worker still
 match. Cancellation while waiting prevents that send. Once a valid answer is ready

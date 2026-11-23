@@ -10,6 +10,7 @@ import { cursor, streamEvents } from './compat-stream.js';
 import { outputPage } from '../store/inspection.js';
 import { observeAuthorization, revalidateObservation } from './streams.js';
 import { requestGrant } from './request-grant.js';
+import { isActionBoundary } from '../store/terminal-publication.js';
 import { etagMatches } from './overview.js';
 import { streamSlots } from './stream-slots.js';
 import { buildTimeline } from './timeline.js';
@@ -18,6 +19,7 @@ import { runImageSummary } from './image-summary.js';
 import { Fault, faultOf } from '../core/util.js';
 
 const confirmationFlag = {
+  caller: 'caller_results_confirmed',
   decision: 'approval_decision_confirmed',
   wake: 'approval_wake_confirmed',
   start: 'run_start_confirmed',
@@ -151,7 +153,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
   app.get('/v1/runs/:id/actions', async (req) => {
     const run = ownedIdentity(req);
     const issue = store.terminalPublications.issue(run.id);
-    if (issue?.boundary === 'decision') throw issue;
+    if (issue && isActionBoundary(issue.boundary)) throw issue;
     const q = actionsQuery.parse(req.query);
     return store.actionPage(run.id, run.owner, q.offset, q.limit);
   });
@@ -160,7 +162,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     const action = store.getApproval((req.params as { action: string }).action, run.owner);
     if (action.runId !== run.id) throw new Fault('approval_not_found', 'Approval not found.', 404);
     const issue = store.terminalPublications.issue(run.id);
-    if (issue?.boundary === 'decision') throw issue;
+    if (issue && isActionBoundary(issue.boundary)) throw issue;
     reply.header('Content-Disposition', 'attachment; filename="approval.json"');
     return reply.type('application/json').send(JSON.stringify(action));
   });

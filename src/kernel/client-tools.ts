@@ -21,15 +21,15 @@ import type {
 } from '../core/contracts.js';
 import { capabilitySchema, terminal, visibleSubject } from '../core/contracts.js';
 import { JsonSchemas } from '../core/schemas.js';
-import {
-  findStepApproval,
-  pendingApprovalIds,
-  pendingApprovals,
-  pendingWaiter,
-} from '../store/approval-rows.js';
+import { findStepApproval, pendingApprovalIds, pendingApprovals } from '../store/approval-rows.js';
 import { ApprovalSuspension } from '../core/suspension.js';
 import { Fault, boundedJson, checkAbort, id } from '../core/util.js';
 import type { Approval, Store } from '../store/store.js';
+import type { ClientResult } from '../store/caller-returns.js';
+import type { UploadGuard } from '../store/file-writer.js';
+import { runActionScope } from '../store/action-writes.js';
+import { isActionBoundary, PendingTerminalCommit } from '../store/terminal-publication.js';
+import { callerAction, completeCallerStep, failCallerWait } from './caller-handoff.js';
 import { assertClientToolsSupported, requestedClientToolsMode } from './harness.js';
 import type { Invocation } from './invocation.js';
 import { stepIdFor } from './run-state.js';
@@ -192,7 +192,8 @@ export function clientToolCall(
   run: Run,
   call: ToolCall,
   timeoutMs: number,
-): { value: unknown } | undefined {
+  signal: AbortSignal,
+): { value: unknown } | Promise<{ value: unknown }> | undefined {
   const tool = run.checkpoint.bridge?.tools.find((t) => clientToolAlias(t.name) === call.name);
   if (!tool) return undefined;
   const stepId = stepIdFor(run.id, run.checkpoint.turn, call.id);
@@ -200,15 +201,9 @@ export function clientToolCall(
   if (step?.status === 'completed') return { value: new CallerOutput(step.result?.value) };
   const action = findStepApproval(store, run.id, stepId, (a) => a.kind === 'client_tool');
   if (action?.status === 'approved' && step) {
-    const value = action.response?.output;
-    step.status = 'completed';
-    step.result = { value };
-    delete step.error;
-    store.step(step, {
-      type: 'tool.completed',
-      data: { step_id: stepId, node_id: 'caller', artifacts: [] },
-    });
-    return { value: new CallerOutput(value) };
+    return completeCallerStep(store, run, action, signal, false).then((r) => ({
+      value: new CallerOutput(r.value),
+    }));
   }
   if (action?.status === 'pending' && Date.now() < action.expiresAt)
     throw new ApprovalSuspension([action.id]);
@@ -252,6 +247,14 @@ function announceAwaiting(store: Store, runId: string): void {
   setImmediate(() => {
     awaitingScheduled.delete(runId);
     try {
+      const issue = store.terminalPublications.issue(runId);
+      if (issue) {
+        if (isActionBoundary(issue.boundary))
+          void issue.settlement.then((state) => {
+            if (state !== 'stopped') announceAwaiting(store, runId);
+          });
+        return;
+      }
       if (terminal(store.run(runId).status)) return;
       const ids = pendingApprovalIds(store, runId, 'client_tool');
       if (ids.length) store.emit(runId, 'run.awaiting_caller', { approval_ids: ids });
@@ -313,73 +316,65 @@ export async function awaitCallerTool(
   };
   store.openApproval(run, approval);
   announceAwaiting(store, run.id);
-  return await new Promise<CallerToolAnswer>((resolve, reject) => {
+  let completed: string | undefined;
+  const result = await new Promise<CallerToolAnswer>((resolve, reject) => {
     let settled = false;
+    let waiting: PendingTerminalCommit | undefined;
     const cleanup = () => {
       clearTimeout(timer);
       store.events.off(`approval:${approval.id}`, check);
       signal.removeEventListener('abort', check);
     };
-    const finish = (
-      status: 'completed' | 'failed',
-      value?: unknown,
-      code: 'client_tool_timeout' | 'client_tool_abandoned' = 'client_tool_timeout',
-    ) => {
-      // 续接时 `resolveClientResults` 推进了已落盘的 delivered：带回进程内的运行对象。
-      const stored = store.run(run.id).checkpoint.bridge;
-      if (run.checkpoint.bridge && stored)
-        run.checkpoint.bridge.delivered = Math.max(
-          run.checkpoint.bridge.delivered,
-          stored.delivered,
-        );
-      const step = store.getStep(stepId);
-      if (step) {
-        step.status = status;
-        if (status === 'completed') step.result = { value };
-        else step.error = code;
-        store.step(
-          step,
-          status === 'completed'
-            ? {
-                type: 'tool.completed',
-                data: { step_id: stepId, node_id: 'caller', artifacts: [] },
-              }
-            : {
-                type: 'tool.failed',
-                data: { step_id: stepId, code, uncertain: false },
-              },
-        );
-      }
-      if (!terminal(run.status)) {
-        run.status = pendingWaiter(store, run.id) ? 'requires_action' : 'in_progress';
-        store.save(run);
-      }
-    };
     const check = () => {
       if (settled) return;
       try {
         checkAbort(signal);
-        const current = store.getApproval(approval.id, run.owner);
+        const issue = store.terminalPublications.issue(run.id);
+        if (issue && isActionBoundary(issue.boundary)) {
+          if (waiting !== issue) {
+            waiting = issue;
+            clearTimeout(timer);
+            void issue.settlement.then((state) => {
+              if (settled) return;
+              if (state === 'stopped') {
+                settled = true;
+                cleanup();
+                reject(issue);
+              } else check();
+            });
+          }
+          return;
+        }
+        if (issue) throw issue;
+        const { action: current } = callerAction(store, run, approval);
         if (current.status === 'pending' && Date.now() < approval.expiresAt) return arm();
         settled = true;
         cleanup();
         if (current.status === 'approved') {
-          const output = String(current.response?.output ?? '');
-          finish('completed', output);
-          resolve({ output });
+          void completeCallerStep(store, run, current, signal, true).then((r) => {
+            completed = r.raw;
+            resolve({ output: String(r.value ?? '') });
+          }, reject);
           return;
         }
-        if (current.status === 'expired' && current.response?.abandoned === true) {
-          finish('failed', undefined, 'client_tool_abandoned');
-          resolve({ error: 'The agent abandoned this caller tool call.' });
-          return;
-        }
-        if (current.status === 'pending') {
-          current.status = 'expired';
-          store.approval(current);
-        }
-        finish('failed');
-        reject(timeoutFault());
+        const retry = () => {
+          settled = false;
+          store.events.on('approval:' + approval.id, check);
+          signal.addEventListener('abort', check, { once: true });
+          check();
+        };
+        void failCallerWait(store, run, approval, signal).then(
+          (outcome) => {
+            if (outcome === 'retry') retry();
+            else if (outcome === 'abandoned')
+              resolve({ error: 'The agent abandoned this caller tool call.' });
+            else reject(timeoutFault());
+          },
+          (error) => {
+            if (error instanceof PendingTerminalCommit && isActionBoundary(error.boundary)) retry();
+            else reject(error);
+          },
+        );
       } catch (error) {
         settled = true;
         cleanup();
@@ -396,6 +391,10 @@ export async function awaitCallerTool(
     signal.addEventListener('abort', check, { once: true });
     check();
   });
+  checkAbort(signal);
+  if (completed !== undefined && callerAction(store, run, approval).raw !== completed)
+    throw store.terminalPublications.detachedRun(run.id, 'caller');
+  return result;
 }
 
 /**
@@ -403,15 +402,51 @@ export async function awaitCallerTool(
  * `abandoned`，`awaitCallerTool` 的等待随之以 `client_tool_abandoned` 结束这一步，运行继续。
  * 找不到（已回传、已过期或不是这个运行的调用）时什么也不做。
  */
-export function abandonCallerTool(store: Store, run: Run, relayCallId: unknown): void {
+export async function abandonCallerTool(
+  store: Store,
+  run: Run,
+  relayCallId: unknown,
+  signal: AbortSignal,
+): Promise<void> {
   if (typeof relayCallId !== 'string' || !relayCallId) return;
   const action = pendingApprovals(store, run.id, 'client_tool').find(
     (a) => a.detail.relay_call_id === relayCallId.slice(0, 160),
   );
   if (!action) return;
-  action.status = 'expired';
-  action.response = { abandoned: true };
-  store.approval(action);
+  const guard = store.runCheckpoints.guard(run, signal);
+  for (;;) {
+    try {
+      const wait = store.fileWriter.prepare(run.owner, guard, () => {
+        guard();
+        const current = callerAction(store, run, action).action;
+        if (current.status !== 'pending') {
+          store.db.exec('ROLLBACK');
+          return;
+        }
+        const saved = store.run(run.id, run.owner, run.subject);
+        if (runActionScope(saved) !== runActionScope(run))
+          throw store.terminalPublications.detachedRun(run.id, 'caller');
+        store.checkpointActions(
+          saved,
+          [{ ...current, status: 'expired', response: { abandoned: true } }],
+          [],
+          undefined,
+          undefined,
+          undefined,
+          'owned',
+        );
+      });
+      if (wait) await wait;
+      return;
+    } catch (error) {
+      if (
+        !(error instanceof PendingTerminalCommit) ||
+        !isActionBoundary(error.boundary) ||
+        (await error.settlement) === 'stopped'
+      )
+        throw error;
+    }
+  }
 }
 
 /** Apply the same decision policy while parked and immediately before a resumed dispatch. */
@@ -437,51 +472,39 @@ export function parkedFailure(actions: Approval[], now: number): [string, string
  * 待办已不是 pending（调用方重试了同一次请求）时不改写结果，返回同一个运行与当初的游标。
  * 写入了新结果时经 `hooks.wake` 唤醒停车的运行（沿用「批准后重新入场」）。
  */
-export type ClientResult = { call_id: string; output: string };
+export type { ClientResult } from '../store/caller-returns.js';
 export function resolveClientResults(
   store: Store,
   principal: Principal,
   results: ClientResult[],
-  hooks: { authorize: (agentId: string) => void; wake: (runId: string) => void },
-): { run: Run; cursor: number } | undefined {
+  hooks: { authorize: (agentId: string) => void; wake: (id: string) => void },
+  options: { disableTools?: boolean; grant?: UploadGuard; prior?: Run } = {},
+) {
   if (!results.length || new Set(results.map((r) => r.call_id)).size !== results.length) return;
   let run: Run;
-  const actions: Approval[] = [];
   try {
-    for (const r of results) actions.push(store.getApproval(r.call_id, principal.owner));
-    const runId = actions[0]!.runId;
-    if (actions.some((a) => a.runId !== runId || a.kind !== 'client_tool')) return;
-    run = store.run(runId, principal.owner, visibleSubject(principal));
+    const id = options.prior?.id ?? store.getApproval(results[0]!.call_id, principal.owner).runId;
+    run = store.run(id, principal.owner, visibleSubject(principal));
     hooks.authorize(run.agentId);
-  } catch {
-    return;
+  } catch (error) {
+    if (isUnknownCallerTarget(error)) return;
+    throw error;
   }
-  if (actions.some((a) => a.status !== 'pending' && a.status !== 'approved')) return;
-  const pending = actions.filter((a) => a.status === 'pending');
-  if (!pending.length)
-    return { run, cursor: Math.min(...actions.map((a) => Number(a.response?.cursor ?? 0))) };
-  if (
-    terminal(run.status) ||
-    run.status !== 'requires_action' ||
-    pending.some((a) => Date.now() >= a.expiresAt)
-  )
-    return;
-  // 宁可重复交付，不可丢失：停车时不推进 delivered，到续接时才推进到停车那一刻的输出条数。
-  if (run.checkpoint.bridge) {
-    run.checkpoint.bridge.delivered = run.output.length;
-  }
-  const before = store.lastEventId(run.id);
-  const outputs = new Map(results.map((r) => [r.call_id, r.output]));
-  const events = pending.map((a) => {
-    a.status = 'approved';
-    a.response = { output: outputs.get(a.id)!, cursor: before };
-    return {
-      type: 'approval.resolved' as const,
-      data: { approval_id: a.id, decision: 'approve', actor: principal.name, kind: 'client_tool' },
-    };
-  });
-  store.checkpointActions(run, pending, events);
-  const cursor = store.lastEventId(run.id);
-  hooks.wake(run.id);
-  return { run: store.run(run.id), cursor };
+  if (options.prior && runActionScope(options.prior) !== runActionScope(run))
+    throw store.terminalPublications.detachedRun(run.id, 'caller');
+  return store.callerResults.submit(
+    run,
+    results,
+    principal.name,
+    options.disableTools === true,
+    () => hooks.wake(run.id),
+    options.grant,
+  );
+}
+/** Unrecognized or invisible call IDs can fall back to ordinary protocol parsing. A storage fault cannot. */
+export function isUnknownCallerTarget(error: unknown) {
+  return (
+    error instanceof Fault &&
+    ['approval_not_found', 'run_not_found', 'scope_denied'].includes(error.code)
+  );
 }

@@ -11,7 +11,9 @@ import { alignSummaryScope } from './run-snapshot.js';
 import type { Approval } from './approval-rows.js';
 
 type Outcome = 'committed' | 'absent' | 'stopped';
-export type CheckpointBoundary = 'model' | 'output' | 'start' | 'wake' | 'decision';
+export type CheckpointBoundary = 'model' | 'output' | 'start' | 'wake' | 'decision' | 'caller';
+export const isActionBoundary = (boundary: PendingTerminalCommit['boundary'] | undefined) =>
+  boundary === 'decision' || boundary === 'caller';
 export const terminalNotice = (id: string) => 'terminal-unconfirmed:' + id;
 export class PendingTerminalCommit extends UnconfirmedRunCommit {
   constructor(

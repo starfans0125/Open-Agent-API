@@ -116,8 +116,14 @@ export async function callStep(
   signal: AbortSignal,
   slice: ExecutionSlice,
 ): Promise<unknown> {
-  const client = clientTools.clientToolCall(rt.store, run, call, rt.limits.approvalTimeoutMs);
-  if (client) return client.value;
+  const client = clientTools.clientToolCall(
+    rt.store,
+    run,
+    call,
+    rt.limits.approvalTimeoutMs,
+    signal,
+  );
+  if (client) return (await client).value;
   if (
     run.metadata['oaa.tool_boundary'] === 'client' ||
     run.metadata['oaa.tools_disabled'] === 'true'
