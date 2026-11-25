@@ -6,7 +6,34 @@ import { AGENT_LIMITS } from '../core/limits.js';
 
 const OUTPUT_LIMIT = AGENT_LIMITS.outputTextChars;
 const BATCH = 1024;
-type Target = { id: string; index: number };
+type Target = { id: string; index: number; needsOpening: boolean };
+
+function openOutput(target: Target): EventInput[] {
+  return [
+    {
+      type: 'response.output_item.added',
+      data: {
+        output_index: target.index,
+        item: {
+          id: target.id,
+          type: 'message',
+          role: 'assistant',
+          status: 'in_progress',
+          content: [],
+        },
+      },
+    },
+    {
+      type: 'response.content_part.added',
+      data: {
+        item_id: target.id,
+        output_index: target.index,
+        content_index: 0,
+        part: { type: 'output_text', text: '', annotations: [], logprobs: [] },
+      },
+    },
+  ];
+}
 
 /**
  * 一次运行的文本输出写入器。
@@ -62,36 +89,8 @@ export class RunTextSink {
     if (!delta || this.holding || this.failure || this.aborted()) return;
     if (!this.canBuffer(delta.length)) return;
     this.accepted += delta.length;
-    if (!this.sink) {
-      const next = (this.sink = { id: id('msg'), index: this.nextIndex++ });
-      this.pending.push(delta);
-      this.enqueue(() =>
-        this.store.recordOutput(this.run, [
-          {
-            type: 'response.output_item.added',
-            data: {
-              output_index: next.index,
-              item: {
-                id: next.id,
-                type: 'message',
-                role: 'assistant',
-                status: 'in_progress',
-                content: [],
-              },
-            },
-          },
-          {
-            type: 'response.content_part.added',
-            data: {
-              item_id: next.id,
-              output_index: next.index,
-              content_index: 0,
-              part: { type: 'output_text', text: '', annotations: [], logprobs: [] },
-            },
-          },
-        ]),
-      );
-    } else this.pending.push(delta);
+    this.sink ??= { id: id('msg'), index: this.nextIndex++, needsOpening: true };
+    this.pending.push(delta);
     this.schedule();
   }
   canBuffer(chars: number) {
@@ -102,10 +101,13 @@ export class RunTextSink {
   private schedule() {
     if (this.pending.length && !this.scheduled && !this.tail && !this.failure) {
       this.scheduled = true;
-      setImmediate(() => {
+      const flush = () => {
         this.scheduled = false;
         this.flush();
-      });
+      };
+      // Open with the text already received in this turn, without waiting for another chunk.
+      if (this.sink?.needsOpening) queueMicrotask(flush);
+      else setImmediate(flush);
     }
   }
   private enqueue(write: () => void | Promise<void>): void | Promise<void> {
@@ -182,11 +184,12 @@ export class RunTextSink {
   private writeDeltas(target: Target, deltas: string[]) {
     let offset = 0;
     const next = (): void | Promise<void> => {
-      const part = deltas.slice(offset, offset + BATCH);
+      const events = target.needsOpening ? openOutput(target) : [];
+      const part = deltas.slice(offset, offset + BATCH - events.length);
       offset += part.length;
-      const wait = this.store.recordOutput(
-        this.run,
-        part.map((delta) => ({
+      target.needsOpening = false;
+      for (const delta of part)
+        events.push({
           type: 'response.output_text.delta',
           data: {
             item_id: target.id,
@@ -195,8 +198,8 @@ export class RunTextSink {
             delta,
             logprobs: [],
           },
-        })),
-      );
+        });
+      const wait = this.store.recordOutput(this.run, events);
       if (offset === deltas.length) return wait;
       // One writer turn cannot monopolize the loop with the entire buffered response.
       const more = () => new Promise<void>((resolve) => setImmediate(resolve)).then(next);
@@ -294,7 +297,7 @@ export class RunTextSink {
     if (previous?.text === text)
       return previous.status === 'completed' ? [] : finishOutput(previous, index, 'completed');
     if (previous && !previous.text && previous.status !== 'completed')
-      this.sink = { id: previous.id, index };
+      this.sink = { id: previous.id, index, needsOpening: false };
     this.hold(false);
     this.emit(text);
     return this.finish('completed');

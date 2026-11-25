@@ -121,6 +121,8 @@ npm run soak -- --minutes 30 --concurrency 8 --retention-minutes 5 [--dir DIR] [
 
 构建后运行 `node dist/bench/accounting-settlement.js --runs 1024 --concurrency 8`，可以在临时数据库和进程内的付费短任务模拟中测量结算成本。它分别报告结算总耗时、从首次写入触发器到释放保存点的耗时（不含等锁时间）和显式存储读取次数，并核对账本、配额与模型调用次数。
 
+`node dist/bench/output-checkpoints.js --runs 512` 分别测量流式输出的开项、正文和封口写入。开项可以和已收到的首段正文一起落盘，但不合并或重排对外事件。压测报告持锁时间以及从第一次尝试落盘到首条增量确认的间隔，不包含模型提供方或网络延迟。
+
 通过 HTTP 创建运行时（包括媒体任务和工作流草稿），网关异步等写锁，不让整个事件循环停下来。等待时间不超过连接超时和 5 秒中的较短者。
 等待队列先进先出，每个 owner 最多 8 个请求，全网关最多 64 个；请求体另按每个 owner 32 MiB、全网关 64 MiB 限制。
 超时或排满返回 `503 admission_busy` 和 `Retry-After: 1`，不创建任务或预占用量。已有结果的幂等重放不等写锁。

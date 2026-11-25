@@ -259,6 +259,11 @@ settlement using in-process short-task fixtures and a temporary database. It rep
 settlement time, the interval from the first write trigger to savepoint release (not time waiting
 for the lock), and explicit store reads. Each trial checks the ledger, quota and model call count.
 
+`node dist/bench/output-checkpoints.js --runs 512` measures streamed output writes separately:
+opening, text and sealing. The opening and already-received first text can share one transaction
+without merging or reordering public frames. The benchmark reports lock time and the interval
+from the first persistence attempt to the first durable delta, not provider or network latency.
+
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
 whichever is shorter. One FIFO admits at most eight waiting requests per owner and 64 in total;

@@ -434,7 +434,7 @@ test('reentrant observers cannot reorder a committed event batch or cause cursor
   }
 });
 
-test('the kernel stops generation when a delta cannot be persisted and never reports success', async () => {
+test('a failed first delta leaves no empty output item and never reports success', async () => {
   const s = await setup(
     new FixtureModel(() => ({ text: 'This text must not escape a failed write.' })),
   );
@@ -449,13 +449,24 @@ test('the kernel stops generation when a delta cannot be persisted and never rep
       stream: true,
     });
     assert.equal(response.statusCode, 200);
+    const frames = response.body
+      .split('\n')
+      .filter((line) => line.startsWith('data: {'))
+      .map((line) => JSON.parse(line.slice(6)));
+    assert.ok(
+      !frames.some(
+        (frame) => frame.type === 'response.output_item.added' && frame.item?.type === 'message',
+      ),
+    );
     assert.ok(!response.body.includes('response.output_text.delta'));
     assert.ok(!response.body.includes('response.completed'));
     const run = s.store.allRuns()[0]!;
     assert.equal(run.status, 'failed');
     assert.equal(run.error?.code, 'persistence_failed');
-    assert.equal(run.output[0]?.text, '');
-    assert.equal(run.output[0]?.status, 'incomplete');
+    assert.deepEqual(run.output, []);
+    assert.ok(
+      !s.store.history(run.id).some((event) => event.type === 'response.output_item.added'),
+    );
   } finally {
     await s.cleanup();
   }

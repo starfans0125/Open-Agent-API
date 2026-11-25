@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RunEvent } from '../src/core/contracts.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { RunTextSink } from '../src/kernel/text-sink.js';
@@ -79,13 +80,26 @@ for (const mode of ['commit', 'rollback', 'unreadable', 'delayed-rollback', 'can
   });
 
 const message = 'four durable stream chunks only!';
+const firstChunk = message.slice(0, 8);
 const storageError = () =>
   Object.assign(Error('fixture: output acknowledgement not available'), {
     code: 'ERR_SQLITE_ERROR',
     errcode: 10,
   });
-async function fixture(t: TestContext) {
-  const s = await setup(new FixtureModel(() => ({ text: message }))),
+async function fixture(t: TestContext, splitFirst = false, following?: Promise<void>) {
+  const driver = new FixtureModel(() => ({ text: message }));
+  if (splitFirst) {
+    const call = driver.call.bind(driver);
+    t.mock.method(driver, 'call', async (...args: Parameters<typeof call>) => {
+      const [agent, messages, signal, delta, controls] = args;
+      const result = await call(agent, messages, signal, () => {}, controls);
+      delta(firstChunk);
+      await (following ?? nextTurn());
+      for (const chunk of message.slice(firstChunk.length).match(/.{1,8}/gs) ?? []) delta(chunk);
+      return result;
+    });
+  }
+  const s = await setup(driver),
     base = await s.listen();
   t.after(() => s.cleanup());
   s.store.publish('owner', makeBundle(agent()));
@@ -127,7 +141,8 @@ for (const kind of ['response.output_item.added', 'response.output_text.delta'] 
     'shutdown',
   ] as const)
     test('stream append ' + kind + ' after lost COMMIT: ' + mode, async (t) => {
-      const { s, post, observed, runId, key } = await fixture(t);
+      const later = kind === 'response.output_text.delta';
+      const { s, post, observed, runId, key } = await fixture(t, later);
       const db = s.store.db,
         exec = db.exec.bind(db),
         prepare = s.store.prepare.bind(s.store);
@@ -139,7 +154,9 @@ for (const kind of ['response.output_item.added', 'response.output_text.delta'] 
         return 1;
       });
       db.exec(
-        `CREATE TEMP TRIGGER watch_output AFTER INSERT ON events WHEN NEW.type='${kind}' BEGIN SELECT watch_output(); END`,
+        `CREATE TEMP TRIGGER watch_output AFTER INSERT ON events WHEN NEW.type='${kind}'
+          ${later ? 'AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=NEW.run_id AND e.type=NEW.type AND e.id<NEW.id)' : ''}
+          BEGIN SELECT watch_output(); END`,
       );
       t.mock.method(db, 'exec', (sql: string) => {
         if (sql === 'COMMIT' && armed) {
@@ -173,7 +190,14 @@ for (const kind of ['response.output_item.added', 'response.output_text.delta'] 
           false,
         );
         assert.equal(s.auth.keyUsage(key).activeRuns, 1);
-        assert.ok(!observed.some((e) => e.type === kind));
+        assert.deepEqual(
+          observed.filter((e) => e.type === 'response.output_text.delta').map((e) => e.data.delta),
+          later ? [firstChunk] : [],
+        );
+        assert.equal(
+          observed.some((e) => e.type === 'response.output_item.added'),
+          later,
+        );
         if (mode === 'shutdown' || mode === 'conflict') {
           await s.kernel.close();
           assert.equal(s.store.run(id).status, 'in_progress');
@@ -214,7 +238,8 @@ for (const kind of ['response.output_item.added', 'response.output_text.delta'] 
   test(
     'accepted text waits for the writer without blocking health or cancellation: ' + kind,
     async (t) => {
-      const { s, base, post, runId } = await fixture(t),
+      const later = kind === 'response.output_text.delta';
+      const { s, base, post, runId } = await fixture(t, later),
         other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
       const append = s.store.recordOutput.bind(s.store);
       let held = false,
@@ -243,7 +268,13 @@ for (const kind of ['response.output_item.added', 'response.output_text.delta'] 
         await waitFor(() => signal?.aborted === true);
         assert.ok(other.isTransaction);
         assert.ok(!s.store.db.isTransaction);
-        assert.ok(!s.store.history(runId()).some((e) => e.type === kind));
+        assert.deepEqual(
+          s.store
+            .history(runId())
+            .filter((e) => e.type === 'response.output_text.delta')
+            .map((e) => e.data.delta),
+          later ? [firstChunk] : [],
+        );
         other.exec('ROLLBACK');
         assert.equal((await (await posted).json()).status, 'cancelled');
         assert.equal((await cancel).json().status, 'cancelled');
@@ -330,6 +361,62 @@ test('a trigger that silently changes inserted text cannot deliver it as the int
   assert.equal(s.store.run(runId()).error?.code, 'persistence_failed');
   assert.ok(!observed.some((e) => e.type === 'response.output_text.delta'));
   assert.ok(!s.store.history(runId()).some((e) => e.type === 'response.output_text.delta'));
+  assert.ok(!s.store.history(runId()).some((e) => e.type === 'response.output_item.added'));
+});
+
+test('the first text reaches SSE before the producer continues, and reconnect replays only the rest', async (t) => {
+  const following = Promise.withResolvers<void>();
+  const { s, base, post, runId, observed } = await fixture(t, true, following.promise);
+  const response = await post(true);
+  const reader = response.body!.getReader();
+  try {
+    const decoder = new TextDecoder();
+    let wire = '';
+    while (!wire.includes('event: response.output_text.delta\n')) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false, wire);
+      wire += decoder.decode(chunk.value, { stream: true });
+    }
+    const first = observed.find((e) => e.type === 'response.output_text.delta');
+    assert.ok(first);
+    assert.equal(first.data.delta, firstChunk);
+    const open = observed.filter(
+      (e) => e.type === 'response.output_item.added' || e.type === 'response.content_part.added',
+    );
+    assert.deepEqual(
+      open.map((e) => e.type),
+      ['response.output_item.added', 'response.content_part.added'],
+    );
+    assert.ok(open.every((e) => e.id < first.id));
+    const page = await s.request('GET', `/v1/runs/${runId()}/output`);
+    assert.equal(page.statusCode, 200, page.body);
+    assert.equal(page.json().text, firstChunk);
+    assert.equal(page.json().done, false);
+    await reader.cancel();
+    const reattached = await fetch(base + `/v1/runs/${runId()}/events`, {
+      headers: { authorization: 'Bearer ' + token, 'last-event-id': String(first.id) },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(reattached.status, 200);
+    following.resolve();
+    const resumed = (await reattached.text())
+      .split('\n')
+      .filter((line) => line.startsWith('data: '))
+      .map((line) => JSON.parse(line.slice(6)) as RunEvent);
+    assert.ok(resumed.length && resumed.every((e) => e.id > first.id));
+    assert.equal(
+      resumed
+        .filter((e) => e.type === 'response.output_text.delta')
+        .map((e) => e.data.delta)
+        .join(''),
+      message.slice(firstChunk.length),
+    );
+    assert.equal(resumed.at(-1)?.type, 'response.completed');
+    assert.equal(s.driver.calls, 1);
+  } finally {
+    following.resolve();
+    await reader.cancel();
+  }
 });
 
 test('stalled control frames are bounded without dropping already accepted text', async (t) => {
