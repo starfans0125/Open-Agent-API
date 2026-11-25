@@ -23,6 +23,7 @@ import {
   type SummaryRow,
 } from './run-snapshot.js';
 import { readRun } from './run-read.js';
+import { readReplayPage } from './event-history.js';
 import { installRunStateIndexes, runPendingActions, runStepCounts } from './run-state-rows.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
@@ -1248,6 +1249,9 @@ export class Store {
       }
     }
     return this.history(runId, after, limit);
+  }
+  replayHistory(runId: string, after: number, limit: number, maxBytes: number) {
+    return readReplayPage(this, runId, after, limit, maxBytes);
   }
   history(runId: string, after = 0, limit = 1000): RunEvent[] {
     return (

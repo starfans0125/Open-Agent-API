@@ -270,6 +270,13 @@ output cursor, and reconnects over loopback SSE after a middle delta. No model s
 Add `--profile-pagination` to separate the in-process cursor walk and prefix calculation
 from the full HTTP pagination measurement.
 
+`node dist/bench/slow-sse-replay.js --clients 8` restarts the fixture gateway, then pauses eight
+loopback SSE consumers during cold replay and probes `/health` from a separate worker. It
+reports stored event bytes per replay page and the Node response queue separately, not process
+RSS or the operating system's TCP buffers. Replay pages are bounded by stored payload bytes;
+an oversized legal event stands alone in its page. After backpressure clears, replay continues
+after the last event queued on that connection. Reconnecting clients use the last complete ID they received.
+
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
 whichever is shorter. One FIFO admits at most eight waiting requests per owner and 64 in total;

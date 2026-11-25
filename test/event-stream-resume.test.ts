@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import type { Run, RunEvent } from '../src/core/contracts.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
 import { makeBundle } from '../src/lang/bundle.js';
-import { setup, agent, FixtureModel, principal, token } from './helpers.js';
+import { setup, agent, FixtureModel, principal, token, secondToken } from './helpers.js';
 
 type Injected = {
   stream(): NodeJS.ReadableStream & { destroy(): void };
@@ -166,6 +166,82 @@ test('a large run streams completely through the Responses replay and plain (non
     const plain = await s.request('GET', `/v1/runs/${run.id}/events`);
     assert.equal(plain.statusCode, 200);
     assert.match(plain.body.slice(-2_500_000), /event: response\.completed/);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('native replay reads bounded pages without a full run snapshot or dropping oversized events', async (t) => {
+  const { s, run, text } = await bigRun(150_000);
+  const budget = 256 * 1024;
+  try {
+    const all = s.store.history(run.id, 0, 100_000);
+    const cursor = all.filter((e) => e.type === 'response.output_text.delta').at(-251)!.id;
+    const expected = all.filter((e) => e.id > cursor);
+    const received: number[] = [];
+    let oversized = 0;
+    let after = cursor;
+    for (;;) {
+      const { events, more } = s.store.replayHistory(run.id, after, 500, budget);
+      const bytes = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e.data)), 0);
+      if (bytes > budget) {
+        oversized++;
+        assert.equal(events.length, 1);
+      }
+      for (const e of events) {
+        assert.ok(e.id > after);
+        after = e.id;
+        received.push(e.id);
+      }
+      if (!more) break;
+      assert.ok(events.length > 0);
+    }
+    assert.ok(oversized >= 4);
+    assert.deepEqual(
+      received,
+      expected.map((e) => e.id),
+    );
+
+    const noSnapshot = t.mock.method(s.store, 'run', () => {
+      throw new Error('Native replay tried to read the complete run');
+    });
+    try {
+      const result = await read(s, `/v1/runs/${run.id}/events`, {
+        'last-event-id': String(cursor),
+      });
+      assert.ok(result.ended);
+      const replay = frames(result.text).frames;
+      assert.deepEqual(
+        replay.map((e) => Number(e.id)),
+        received,
+      );
+      const final = (JSON.parse(replay.at(-1)!.data) as RunEvent).data.response as {
+        output: { content: { text: string }[] }[];
+      };
+      assert.equal(final.output[0]!.content[0]!.text, text);
+      assert.equal(noSnapshot.mock.callCount(), 0);
+      const foreign = await s.request('GET', `/v1/runs/${run.id}/events`, undefined, secondToken);
+      assert.equal(foreign.statusCode, 404);
+    } finally {
+      noSnapshot.mock.restore();
+    }
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('a replay storage error closes the stream without publishing a terminal event', async (t) => {
+  const { s, run } = await bigRun(10);
+  try {
+    t.mock.method(s.store, 'replayHistory', () => {
+      throw new Error('Private storage failure details');
+    });
+    const r = await read(s, `/v1/runs/${run.id}/events`, {});
+    assert.equal(r.status, 200);
+    assert.ok(r.ended);
+    assert.match(r.text, /event: error/);
+    assert.match(r.text, /persistence_failed/);
+    assert.doesNotMatch(r.text, /Private storage failure details|response.completed/);
   } finally {
     await s.cleanup();
   }

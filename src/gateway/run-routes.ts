@@ -283,9 +283,9 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     };
   });
   app.get('/v1/runs/:id/events', async (req, reply) => {
-    const run = ownedRun(req);
+    const run = ownedIdentity(req);
     const after = cursor(req);
-    streamEvents(req, reply, store, auth, run.id, after, 'native', false, run);
+    streamEvents(req, reply, store, auth, run.id, after, 'native');
   });
   app.post('/v1/responses/:id/cancel', async (req) =>
     responseObject(await kernel.cancel(req.principal, (req.params as { id: string }).id)),

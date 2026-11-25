@@ -7,6 +7,7 @@ import { terminal, type Run, type RunEvent, type Usage } from '../core/contracts
 import { chatUsage, responseObject } from './protocol.js';
 import { claudeDelta, claudeDeltaUsage, claudeMessage } from './claude.js';
 import { openEventStream } from './streams.js';
+import { attachRunReplay } from './run-replay.js';
 import { streamSlots } from './stream-slots.js';
 import { sseRequested } from './compat-errors.js';
 import * as progress from './progress-stream.js';
@@ -87,7 +88,12 @@ export function streamEvents(
     mode === 'uap-sse';
   const initial = needsInitial ? (initialRun ?? store.run(runId)) : initialRun;
   if (options.progressDefaults) progress.rememberProgressDefaults(store, options.progressDefaults);
-  const locale = progress.progressFor(store, req, initial ?? store.run(runId), mode);
+  const locale = progress.progressFor(
+    store,
+    req,
+    mode === 'responses' ? (initial ?? store.run(runId)) : initial,
+    mode,
+  );
   const lines = locale ? new progress.ProgressLines(locale) : undefined;
   const reasoning =
     mode === 'responses' && lines ? new progress.ResponsesReasoning(runId) : undefined;
@@ -523,48 +529,14 @@ export function streamEvents(
       close();
     }
   };
-  // 补发与追赶：积压超过高水位时等客户端读走再继续，事件从已提交的
-  // 历史按游标重读，所以等待期间到达的实时事件不会排在内存里，也不会乱序或遗漏。没有积压
-  // 时实时事件照旧同步写出，常规大小的运行线上字节不变。
-  let catchingUp = false;
-  let behind = false;
-  const pump = async () => {
-    if (catchingUp) {
-      behind = true;
-      return;
-    }
-    catchingUp = true;
-    try {
-      do {
-        behind = false;
-        for (;;) {
-          if (stream.closed) return;
-          const events = store.recentHistory(runId, last, REPLAY_BATCH);
-          for (const e of events) {
-            if (
-              stream.backlog() > REPLAY_HIGH_WATER &&
-              !(await stream.drained(REPLAY_HIGH_WATER, REPLAY_STALL_MS))
-            )
-              return;
-            onEvent(e);
-          }
-          if (events.length < REPLAY_BATCH) break;
-        }
-      } while (behind && !stream.closed);
-    } finally {
-      catchingUp = false;
-    }
+  const replayError = (error: unknown) => {
+    if (!stream.closed)
+      onUnconfirmed(
+        error instanceof Fault
+          ? error
+          : new Fault('persistence_failed', 'The stored event stream could not be read.', 500),
+      );
   };
-  const live = (e: RunEvent) => {
-    if (stream.closed || e.id <= last) return;
-    if (!catchingUp && stream.backlog() <= REPLAY_HIGH_WATER) onEvent(e);
-    else void pump();
-  };
-  store.events.on(runId, live);
-  stream.onClose(() => {
-    store.events.off(runId, live);
-  });
-  void pump().then(() => afterReplay());
   const afterReplay = () => {
     // 续接时外部智能体已经在等别的调用（晚到的并行调用，通知在游标之前）：立即交给调用方。
     if (
@@ -577,11 +549,17 @@ export function streamEvents(
       onEvent({ id: last + 1, runId, type: 'run.awaiting_caller', time: Date.now(), data: {} });
       last = cursorAt;
     }
-    if (!stream.closed && !seenTerminal && terminal(store.run(runId).status)) close();
+    if (
+      !stream.closed &&
+      !seenTerminal &&
+      terminal(store.runIdentity(runId, req.principal.owner).status)
+    )
+      close();
   };
+  attachRunReplay(store, runId, stream, {
+    cursor: () => last,
+    event: onEvent,
+    ready: afterReplay,
+    error: replayError,
+  });
 }
-
-/** 补发一批读多少条事件；积压超过高水位就等客户端读走；多久一个字节都没读走算慢客户端。 */
-const REPLAY_BATCH = 500;
-const REPLAY_HIGH_WATER = 1024 * 1024;
-const REPLAY_STALL_MS = 30_000;

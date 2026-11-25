@@ -126,6 +126,8 @@ npm run soak -- --minutes 30 --concurrency 8 --retention-minutes 5 [--dir DIR] [
 接近输出上限的压测可运行 `node dist/bench/large-output.js --chars 990000 --chunk-chars 512`。它用混合 Unicode 和 JSON 转义字符的模拟文本测量各写入阶段，遍历输出游标，并通过本机 SSE 从正文中段重连校验，不调用模型服务。
 加上 `--profile-pagination` 可以分别测量进程内游标遍历、前缀截断计算和完整 HTTP 分页。
 
+`node dist/bench/slow-sse-replay.js --clients 8` 会重启模拟网关，让八条本机 SSE 连接在冷缓存重放期间暂停读取，并由独立线程探测 `/health`。它分别报告历史页的已存载荷字节数和 Node 响应队列，不等同于进程 RSS 或操作系统 TCP 缓冲。历史页按载荷字节分批，合法的大事件独占一页。背压消退后从该连接最后入写队列的事件 ID 继续；客户端重连仍以自己最后完整收到的事件 ID 为准。
+
 通过 HTTP 创建运行时（包括媒体任务和工作流草稿），网关异步等写锁，不让整个事件循环停下来。等待时间不超过连接超时和 5 秒中的较短者。
 等待队列先进先出，每个 owner 最多 8 个请求，全网关最多 64 个；请求体另按每个 owner 32 MiB、全网关 64 MiB 限制。
 超时或排满返回 `503 admission_busy` 和 `Retry-After: 1`，不创建任务或预占用量。已有结果的幂等重放不等写锁。
