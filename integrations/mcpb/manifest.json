@@ -1,0 +1,49 @@
+{
+  "manifest_version": "0.3",
+  "name": "open-agent-api-mcp",
+  "display_name": "Open Agent API",
+  "version": "0.0.65",
+  "description": "Connect local MCP clients to agents published on a self-hosted Open Agent API gateway.",
+  "author": {
+    "name": "Open Agent API contributors",
+    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API.git"
+  },
+  "documentation": "https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md",
+  "support": "https://github.com/jiangxingfan1-coder/Open-Agent-API/issues",
+  "license": "Apache-2.0",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.mjs",
+        "${user_config.gateway_url}",
+        "${user_config.token_file}"
+      ]
+    }
+  },
+  "tools_generated": true,
+  "compatibility": {
+    "runtimes": { "node": ">=24.18.0 <27" }
+  },
+  "user_config": {
+    "gateway_url": {
+      "type": "string",
+      "title": "Gateway origin",
+      "description": "Your Open Agent API gateway origin, without /v1.",
+      "required": true,
+      "default": "http://127.0.0.1:8787"
+    },
+    "token_file": {
+      "type": "file",
+      "title": "Gateway token file",
+      "description": "Select a local file containing a scoped gateway key. Use read scope for discovery and grant invoke only when needed.",
+      "required": true
+    }
+  }
+}

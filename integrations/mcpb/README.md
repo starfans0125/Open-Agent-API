@@ -20,6 +20,16 @@ Both inputs are required. "No environment variables declared" does **not** mean 
 
 ## Maintainer check
 
+The repository now builds the separate `0.0.65` MCPB candidate from [`entry.ts`](entry.ts) and [`manifest.json`](manifest.json). On macOS or Linux, with Node 24.18 or newer within the repository's supported range and `zip`/`unzip` installed:
+
+```sh
+npm ci --include=optional --ignore-scripts
+npm run package:mcpb -- /existing/directory/open-agent-api-mcp-0.0.65.mcpb
+npm run verify:mcpb
+```
+
+The package command will not overwrite an existing file. The verification command builds twice in the same environment and compares the bytes. It then starts the extracted entry point over stdio against a disposable loopback gateway to check discovery and invocation denial with a scoped reader key. It does not test an MCP client installer, upload the package, or modify the Registry.
+
 [`server.json`](server.json) is the reviewed Registry metadata for the published bundle bytes, not a Registry update receipt. The short description and setup link are discoverable in ordinary catalogs. The publisher metadata describes the required inputs; it does not add launch arguments on top of `manifest.json`.
 
 On a machine with Node and `unzip`, regenerate the record from the exact release asset and compare it with the tracked record:

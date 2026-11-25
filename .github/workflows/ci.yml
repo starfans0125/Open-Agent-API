@@ -29,6 +29,18 @@ jobs:
         run: npm --prefix integrations/deepseek-harness test
       - run: npm run verify
 
+  mcpb:
+    name: build and smoke-test MCPB
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.18.0'
+      - run: npm ci --include=optional --ignore-scripts
+      - run: npm run verify:mcpb
+
   # Windows：测试里大量用到 POSIX 专用写法（chmod 出来的带 shebang 的假可执行文件、/bin/sh、
   # 权限位、SIGTERM/SIGKILL 等），完整测试在 Windows 上必然失败。这里先跑类型检查、格式检查与
   # 和 Windows 打包相关的测试；完整的 Windows 兼容是另一项工作（清单见 docs/releasing.md）。
