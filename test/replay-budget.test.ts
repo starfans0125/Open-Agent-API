@@ -81,6 +81,38 @@ test('gateway pressure interrupts an idle lease, but cannot account those bytes 
   assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
 });
 
+test('a just-displaced caller cannot take the last available budget before a new reader', async () => {
+  const budget = new ReplayBudget({
+    gateway: 16,
+    subject: 8,
+    waiters: 8,
+    waitMs: 1000,
+    pressureMs: 20,
+    retryMs: 180,
+  });
+  const stopped = Promise.withResolvers<void>();
+  const old = await budget.reserve('paused', 8, signal, {
+    stalledSince: () => 0,
+    disconnect: () => stopped.resolve(),
+  });
+  const other = await budget.reserve('other stalled', 8, signal);
+  const first = budget.reserve('first reader', 8, signal);
+  await wait(stopped.promise);
+  old();
+  (await first)();
+  const again = budget.reserve('paused', 8, signal);
+  assert.notEqual(typeof again, 'function');
+  assert.deepEqual(budget.usage(), { bytes: 8, waiting: 1 });
+  const ready = budget.reserve('later reader', 8, signal);
+  assert.equal(typeof ready, 'function');
+  (await ready)();
+  assert.deepEqual(budget.usage(), { bytes: 8, waiting: 1 });
+  // Expiration alone wakes the retry even if no writer completes in the meantime.
+  (await wait(Promise.resolve(again)))();
+  other();
+  assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
+});
+
 for (const sameSubject of [true, false])
   test(`no pressure eviction for ${sameSubject ? 'only a caller cap' : 'a progressing writer'}`, async () => {
     const budget = new ReplayBudget({

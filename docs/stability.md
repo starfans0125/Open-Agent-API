@@ -308,6 +308,12 @@ can disconnect a replay transport whose write queue has made no progress for at 
 transport closes. A caller-only quota wait never triggers this; progressing responses keep
 their leases. Reconnect from the last complete event ID after a disconnect.
 `node dist/bench/replay-pressure.js` exercises this case with five paused keys and a fast reader.
+For two seconds after a pressure-displaced transport closes, the same caller can reconnect
+immediately when the gateway is idle or when its replay would leave room for another ordinary
+frame. Otherwise it waits without materializing the page and cannot trigger another pressure
+reclaim while deferred. The hard byte budgets are unchanged.
+`node dist/bench/replay-pressure.js --mixed` runs waves of fast readers with immediate cursor
+retries by the displaced readers and reports the reconnect count.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,

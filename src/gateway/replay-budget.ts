@@ -7,6 +7,7 @@ type Limits = {
   waiters: number;
   waitMs: number;
   pressureMs?: number;
+  retryMs?: number;
 };
 type PressureSource = { stalledSince: () => number | undefined; disconnect: () => void };
 type Active = { bytes: number; since: number; source: PressureSource };
@@ -37,8 +38,10 @@ export class ReplayBudget {
   private readonly heldBySubject = new Map<string, number>();
   private readonly queues = new Map<string, Waiter[]>();
   private readonly active = new Set<Active>();
+  private readonly recentStalls = new Map<string, number>();
   private waiting = 0;
-  private pressureTimer?: NodeJS.Timeout;
+  private wakeTimer?: NodeJS.Timeout;
+  private wakeAt = Infinity;
   private reclaiming?: Active;
 
   constructor(private readonly limits: Limits = DEFAULT_LIMITS) {}
@@ -54,14 +57,18 @@ export class ReplayBudget {
     source?: PressureSource,
   ): Release | Promise<Release> {
     checkAbort(signal);
-    if (!this.queues.has(subject) && this.fits(subject, bytes))
-      return this.take(subject, bytes, source);
+    if (!this.queues.has(subject) && this.fits(subject, bytes)) {
+      const release = this.take(subject, bytes, source);
+      if (this.waiting) this.scheduleWake();
+      return release;
+    }
     if (this.waiting >= this.limits.waiters) throw busy();
     return new Promise((resolve, reject) => {
       const cancel = (error: unknown) => {
         this.remove(subject, waiter);
         reject(error);
         this.dispatch();
+        this.scheduleWake();
       };
       const abort = () => cancel(abortError());
       const timeout = setTimeout(() => cancel(busy()), this.limits.waitMs);
@@ -80,13 +87,17 @@ export class ReplayBudget {
       else this.queues.set(subject, [waiter]);
       this.waiting++;
       signal.addEventListener('abort', abort, { once: true });
-      this.schedulePressure();
+      this.scheduleWake();
     });
   }
 
   private fits(subject: string, bytes: number) {
     // A legitimate singleton can exceed a budget, but cannot share that budget with another frame.
-    return this.fitsSubject(subject, bytes) && this.fitsGateway(bytes);
+    return (
+      this.fitsSubject(subject, bytes) &&
+      this.fitsGateway(bytes) &&
+      this.coolingUntil(subject, bytes) === undefined
+    );
   }
   private fitsSubject(subject: string, bytes: number) {
     const owned = this.heldBySubject.get(subject) ?? 0;
@@ -94,6 +105,24 @@ export class ReplayBudget {
   }
   private fitsGateway(bytes: number, held = this.held) {
     return held === 0 || held + bytes <= this.limits.gateway;
+  }
+  private coolingUntil(subject: string, bytes: number, now = performance.now()) {
+    const until = this.recentStalls.get(subject);
+    if (until === undefined) return undefined;
+    if (until <= now) {
+      this.recentStalls.delete(subject);
+      return undefined;
+    }
+    // Keep room for a new ordinary frame only after observed pressure and only near capacity.
+    const headroom = Math.min(this.limits.subject, this.limits.gateway);
+    if (this.held && this.held + bytes + headroom > this.limits.gateway) return until;
+    return undefined;
+  }
+  private rememberStall(subject: string) {
+    this.recentStalls.delete(subject);
+    this.recentStalls.set(subject, performance.now() + (this.limits.retryMs ?? 2000));
+    if (this.recentStalls.size > DEFAULT_LIMITS.waiters)
+      this.recentStalls.delete(this.recentStalls.keys().next().value!);
   }
 
   private take(subject: string, bytes: number, source?: PressureSource): Release {
@@ -107,11 +136,15 @@ export class ReplayBudget {
       released = true;
       this.held -= bytes;
       if (active) this.active.delete(active);
-      if (this.reclaiming === active) this.reclaiming = undefined;
+      if (active && this.reclaiming === active) {
+        this.reclaiming = undefined;
+        this.rememberStall(subject);
+      }
       const remaining = this.heldBySubject.get(subject)! - bytes;
       if (remaining) this.heldBySubject.set(subject, remaining);
       else this.heldBySubject.delete(subject);
       this.dispatch();
+      this.scheduleWake();
     };
   }
 
@@ -140,34 +173,54 @@ export class ReplayBudget {
       }
       if (!granted) break;
     }
-    this.schedulePressure();
   }
 
   private gatewayWaiter() {
     for (const [subject, queue] of this.queues) {
       const first = queue[0]!;
-      if (this.fitsSubject(subject, first.bytes) && !this.fitsGateway(first.bytes)) return first;
+      if (
+        this.fitsSubject(subject, first.bytes) &&
+        !this.fitsGateway(first.bytes) &&
+        this.coolingUntil(subject, first.bytes) === undefined
+      )
+        return first;
     }
     return undefined;
   }
 
-  private schedulePressure() {
-    if (this.reclaiming || !this.active.size || !this.gatewayWaiter()) {
-      clearTimeout(this.pressureTimer);
-      this.pressureTimer = undefined;
+  private scheduleWake() {
+    const now = performance.now();
+    const pressure = this.limits.pressureMs ?? 1500;
+    let at =
+      !this.reclaiming && this.active.size && this.gatewayWaiter()
+        ? now + Math.min(100, pressure)
+        : Infinity;
+    for (const [subject, queue] of this.queues) {
+      const bytes = queue[0]!.bytes;
+      const cooled = this.coolingUntil(subject, bytes, now);
+      if (cooled !== undefined) at = Math.min(at, cooled);
+      else if (this.fitsSubject(subject, bytes) && this.fitsGateway(bytes)) at = now;
+    }
+    if (!Number.isFinite(at)) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+      this.wakeAt = Infinity;
       return;
     }
-    if (this.pressureTimer) return;
-    const delay = this.limits.pressureMs ?? 1500;
-    this.pressureTimer = setTimeout(
+    if (this.wakeTimer && this.wakeAt <= at) return;
+    clearTimeout(this.wakeTimer);
+    this.wakeAt = at;
+    this.wakeTimer = setTimeout(
       () => {
-        this.pressureTimer = undefined;
+        this.wakeTimer = undefined;
+        this.wakeAt = Infinity;
+        this.dispatch();
         const waiting = this.gatewayWaiter();
-        if (waiting && performance.now() - waiting.since >= delay)
-          this.reclaimStalled(waiting, delay);
-        this.schedulePressure();
+        if (!this.reclaiming && waiting && performance.now() - waiting.since >= pressure)
+          this.reclaimStalled(waiting, pressure);
+        this.scheduleWake();
       },
-      Math.min(100, delay),
+      Math.max(1, Math.ceil(at - now)),
     ).unref();
   }
 
