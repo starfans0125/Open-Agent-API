@@ -9,6 +9,7 @@ import { Fault } from '../core/util.js';
 import type { Store } from '../store/store.js';
 
 export type KeyUsageView = { usedTokens: number; usedRuns: number; activeRuns: number };
+type CountedRun = { keyId: string; tokens: number; receipt: string | null };
 
 export class KeyUsage {
   private usageCache = new Map<string, { usedTokens: number; usedRuns: number }>();
@@ -126,26 +127,44 @@ export class KeyUsage {
     owner: string,
     runId: string,
     totalTokens: number,
-    settlement?: string,
+    settlement?: { id: string; previous: CountedRun | null },
   ): () => void {
     const release = () => {
       this.activeByKey.get(keyId)?.delete(runId);
     };
     const total = Math.max(0, Math.floor(totalTokens));
-    const row = this.store
-      .prepare('SELECT key_id,tokens FROM api_key_run_tokens WHERE run_id=?')
-      .get(runId);
-    if (row && row.key_id !== keyId)
+    const previous = settlement
+      ? settlement.previous
+      : (this.store
+          .prepare(
+            'SELECT key_id AS keyId,tokens,settlement AS receipt FROM api_key_run_tokens WHERE run_id=?',
+          )
+          .get(runId) as CountedRun | undefined);
+    if (previous && previous.keyId !== keyId)
       throw new Fault('persistence_failed', 'Run usage belongs to a different key.', 500);
-    const counted = Number(row?.tokens ?? 0);
+    const counted = previous?.tokens ?? 0;
     const delta = total - counted;
-    if (delta > 0 || settlement)
-      this.store
-        .prepare(
-          `INSERT INTO api_key_run_tokens(run_id,key_id,tokens,settlement) VALUES(?,?,?,?)
-           ON CONFLICT(run_id) DO UPDATE SET tokens=excluded.tokens,settlement=excluded.settlement`,
-        )
-        .run(runId, keyId, Math.max(total, counted), settlement ?? null);
+    if (delta > 0 || settlement) {
+      // A terminal settlement already read this row under the same savepoint.
+      // Require that exact prior token record rather than fetching it again.
+      const tokens = Math.max(total, counted);
+      const receipt = settlement?.id ?? null;
+      const changed = previous
+        ? this.store
+            .prepare(
+              `UPDATE api_key_run_tokens SET tokens=?,settlement=?
+               WHERE run_id=? AND key_id=? AND tokens=? AND settlement IS ?`,
+            )
+            .run(tokens, receipt, runId, keyId, previous.tokens, previous.receipt)
+        : this.store
+            .prepare(
+              `INSERT INTO api_key_run_tokens(run_id,key_id,tokens,settlement) VALUES(?,?,?,?)
+               ON CONFLICT(run_id) DO NOTHING`,
+            )
+            .run(runId, keyId, tokens, receipt);
+      if (!changed.changes)
+        throw new Fault('persistence_failed', 'Run usage changed before settlement.', 500);
+    }
     if (delta <= 0) return release;
     const totals = this.store
       .prepare(

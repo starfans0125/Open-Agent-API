@@ -14,15 +14,25 @@ const pendingTerminal = `SELECT p.*,s.status,s.total_tokens,CAST(p.rowid AS TEXT
   JOIN run_summaries s ON s.run_id=p.run_id AND s.owner=p.owner
   WHERE s.status IN ('completed','failed','cancelled','incomplete','interrupted')`;
 
+type AccountingWitness = {
+  pendingOwner: string | null;
+  pendingKey: string | null;
+  tokenKey: string | null;
+  countedTokens: number | null;
+  tokenReceipt: string | null;
+  usageOwner: string | null;
+  usedRuns: number | null;
+  usedTokens: number | null;
+};
 type Settlement = {
   keyId: string;
   owner: string;
   run: string;
   total: number;
   status: RunStatus;
-  pending: string | null;
-  prior: string | null;
-  tokens: string;
+  prior: AccountingWitness;
+  receipt: string;
+  countedTokens: number;
   minimumRuns: number;
   minimumTokens: number;
 };
@@ -96,31 +106,43 @@ export class KeyAccounting {
   private witness(run: string, keyId: string) {
     return this.store
       .prepare(
-        `SELECT
-         (SELECT json_array(owner,key_id) FROM api_key_pending_runs WHERE run_id=$run) AS pending,
-         (SELECT json_array(key_id,tokens,settlement) FROM api_key_run_tokens WHERE run_id=$run) AS tokens,
-         (SELECT json_array(owner,used_runs,used_tokens) FROM api_key_usage WHERE key_id=$keyId) AS usage`,
+        `SELECT p.owner AS pendingOwner,p.key_id AS pendingKey,t.key_id AS tokenKey,
+          t.tokens AS countedTokens,t.settlement AS tokenReceipt,
+          u.owner AS usageOwner,u.used_runs AS usedRuns,u.used_tokens AS usedTokens
+         FROM (SELECT 1)
+         LEFT JOIN api_key_pending_runs p ON p.run_id=$run
+         LEFT JOIN api_key_run_tokens t ON t.run_id=$run
+         LEFT JOIN api_key_usage u ON u.key_id=$keyId`,
       )
-      .get({ run, keyId }) as {
-      pending: string | null;
-      tokens: string | null;
-      usage: string | null;
-    };
+      .get({ run, keyId }) as AccountingWitness;
   }
   private inspect(ticket: Settlement): 'committed' | 'absent' | 'unknown' {
     try {
       if (this.store.db.isTransaction) return 'unknown';
       const current = this.witness(ticket.run, ticket.keyId);
-      if (current.pending === null && current.tokens === ticket.tokens) {
-        const [owner, runs, tokens] = current.usage
-          ? (JSON.parse(current.usage) as [string, number, number])
-          : [ticket.owner, 0, 0];
+      if (
+        current.pendingKey === null &&
+        current.tokenKey === ticket.keyId &&
+        current.countedTokens === ticket.countedTokens &&
+        current.tokenReceipt === ticket.receipt
+      ) {
+        const owner = current.usageOwner ?? ticket.owner;
+        const runs = current.usedRuns ?? 0;
+        const tokens = current.usedTokens ?? 0;
         if (owner !== ticket.owner || runs < ticket.minimumRuns || tokens < ticket.minimumTokens)
           return 'unknown';
         this.usage.confirmSettlement(ticket.keyId, ticket.run, runs, tokens);
         return 'committed';
       }
-      if (current.pending === ticket.pending && current.tokens === ticket.prior) return 'absent';
+      const { prior } = ticket;
+      if (
+        current.pendingOwner === prior.pendingOwner &&
+        current.pendingKey === prior.pendingKey &&
+        current.tokenKey === prior.tokenKey &&
+        current.countedTokens === prior.countedTokens &&
+        current.tokenReceipt === prior.tokenReceipt
+      )
+        return 'absent';
     } catch {
       // Read failure is neither a commit nor a rollback.
     }
@@ -140,34 +162,39 @@ export class KeyAccounting {
         const usage = Math.max(0, Math.floor(total));
         const receipt = done && outermost ? randomUUID() : undefined;
         const old = receipt ? this.witness(run, keyId) : undefined;
-        if (old?.pending && old.pending !== JSON.stringify([owner, keyId]))
+        if (old?.pendingKey != null && (old.pendingKey !== keyId || old.pendingOwner !== owner))
           throw new Fault('persistence_failed', 'Run accounting belongs to a different key.', 500);
-        const beforeUsage = old?.usage
-          ? (JSON.parse(old.usage) as [string, number, number])
-          : undefined;
-        if (beforeUsage && beforeUsage[0] !== owner)
+        if (old?.usageOwner != null && old.usageOwner !== owner)
           throw new Fault('persistence_failed', 'Key usage belongs to a different owner.', 500);
+        const previous =
+          old?.tokenKey != null
+            ? { keyId: old.tokenKey, tokens: old.countedTokens!, receipt: old.tokenReceipt }
+            : null;
         if (done && this.accounts.has(keyId)) this.platform()?.settleRun(run, status, usage);
-        const update = this.usage.stageFinish(keyId, owner, run, total, receipt);
+        const update = this.usage.stageFinish(
+          keyId,
+          owner,
+          run,
+          total,
+          receipt ? { id: receipt, previous } : undefined,
+        );
         if (done) {
           this.store
             .prepare('DELETE FROM api_key_pending_runs WHERE run_id=? AND owner=? AND key_id=?')
             .run(run, owner, keyId);
           if (receipt && old) {
-            const previous = old.tokens
-              ? (JSON.parse(old.tokens) as [string, number, string | null])
-              : undefined;
+            const counted = previous?.tokens ?? 0;
             ticket = {
               keyId,
               owner,
               run,
               total,
               status,
-              pending: old.pending,
-              prior: old.tokens,
-              tokens: JSON.stringify([keyId, Math.max(usage, previous?.[1] ?? 0), receipt]),
-              minimumRuns: beforeUsage?.[1] ?? 0,
-              minimumTokens: (beforeUsage?.[2] ?? 0) + Math.max(0, usage - (previous?.[1] ?? 0)),
+              prior: old,
+              receipt,
+              countedTokens: Math.max(usage, counted),
+              minimumRuns: old.usedRuns ?? 0,
+              minimumTokens: (old.usedTokens ?? 0) + Math.max(0, usage - counted),
             };
           }
         }
@@ -177,7 +204,7 @@ export class KeyAccounting {
       if (!ticket || this.store.db.isTransaction || !isWriteUnavailable(error)) throw error;
       const seen = this.inspect(ticket);
       if (seen === 'committed') return;
-      if (seen === 'absent' && ticket.pending !== null) throw error;
+      if (seen === 'absent' && ticket.prior.pendingKey !== null) throw error;
       const issue = new UnconfirmedRunCommit(run);
       this.held.set(keyId, { ...ticket, issue });
       this.store.accountingReadbacks.add(run);
@@ -193,7 +220,7 @@ export class KeyAccounting {
         const seen = this.inspect(ticket);
         this.held.delete(key);
         if (seen === 'unknown') this.held.set(key, ticket);
-        else if (seen === 'absent' && ticket.pending === null) {
+        else if (seen === 'absent' && ticket.prior.pendingKey === null) {
           try {
             this.settle(key, ticket.owner, ticket.run, ticket.total, ticket.status);
           } catch {

@@ -254,6 +254,11 @@ facts with `terminal_commit_confirmed: false`. The live gateway rechecks without
 the outcome or settling unconfirmed usage. A missing event alone does not prove rollback:
 its [SQLite AUTOINCREMENT](https://www.sqlite.org/autoinc.html) allocation may already be durable.
 
+After building, `node dist/bench/accounting-settlement.js --runs 1024 --concurrency 8` measures paid
+settlement using in-process short-task fixtures and a temporary database. It reports total
+settlement time, the interval from the first write trigger to savepoint release (not time waiting
+for the lock), and explicit store reads. Each trial checks the ledger, quota and model call count.
+
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
 whichever is shorter. One FIFO admits at most eight waiting requests per owner and 64 in total;

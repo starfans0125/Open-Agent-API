@@ -180,7 +180,7 @@ for (const mode of [
         });
       });
       t.mock.method(s.store, 'prepare', (sql: string) => {
-        if (lost && !readable && sql.includes('AS pending,') && sql.includes('tokens,settlement'))
+        if (lost && !readable && sql.includes('t.settlement AS tokenReceipt'))
           throw new Error('fixture cannot read accounting witness');
         return prepare(sql);
       });
@@ -243,6 +243,56 @@ for (const mode of [
       await s.cleanup();
     }
   });
+
+test('settlement rolls back a token row change after reading its witness', async () => {
+  const s = await setup(undefined, { platform: { owner: 'owner', registration: 'open' } });
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const platform = s.platform!;
+    platform.putListing({ agentId: 'agent/test', price: { perRun: 1, per1kTokens: 0.2 } });
+    const account = await platform.createAccount({
+      email: 'changed-witness@example.test',
+      password: 'test-password',
+      credits: 10,
+    });
+    const key = platform.createKey(account.id, 'test');
+    const keyId = s.auth.authenticate('Bearer ' + key.token).keyId!;
+    const db = s.store.db;
+    let changed = false;
+    db.function('changed_token_witness', () => {
+      changed = true;
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER replace_token_witness AFTER UPDATE ON platform_ledger
+      WHEN NEW.kind='run' AND NEW.status='completed'
+      BEGIN INSERT INTO api_key_run_tokens(run_id,key_id,tokens,settlement)
+        SELECT NEW.run_id,key_id,100,'different-settlement'
+        FROM api_key_pending_runs WHERE run_id=NEW.run_id;
+        SELECT changed_token_witness();
+      END`);
+    const response = await s.request(
+      'POST',
+      '/v1/responses',
+      { model: 'agent/test', input: 'fixture' },
+      key.token,
+    );
+    assert.equal(response.statusCode, 200, response.body);
+    await waitFor(() => changed);
+    const run = response.json().id as string;
+    const tokens = db.prepare('SELECT tokens FROM api_key_run_tokens WHERE run_id=?');
+    assert.equal(tokens.get(run), undefined);
+    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
+    assert.equal(platform.account(account.id).balance, 9);
+    db.exec('DROP TRIGGER replace_token_witness');
+    s.auth.accounting.recover();
+    assert.equal(tokens.get(run)?.tokens, 15);
+    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 15, activeRuns: 0 });
+    assert.equal(platform.account(account.id).balance, 8.997);
+    assert.equal(s.driver.calls, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
 
 test('accounting recovery moves past a full page of unconfirmed checkpoints', async () => {
   const s = await setup();
