@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { appendFile, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { capabilitySchema, type ToolBinding, type RunEvent } from '../src/core/contracts.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
@@ -557,6 +559,81 @@ test('partial approvals do not create duplicate approvals, repeat writes, or spi
     await s.cleanup();
   }
 });
+
+for (const reopen of [false, true]) {
+  test(`one approval cannot dispatch a second identical write (reopen=${reopen})`, async () => {
+    const args = { target: 'approved.txt', text: 'one write\n' };
+    const model = new FixtureModel(() => ({
+      calls: ['first', 'second'].map((id) => ({ id, name: 'guarded', arguments: { ...args } })),
+    }));
+    const s = await setup(model, { maxActiveRuns: 1, approvalTimeoutMs: 60_000 });
+    let replacement: Awaited<ReturnType<typeof createGateway>> | undefined;
+    try {
+      const target = path.join(s.dir, 'approved.txt');
+      const binding = installTool(s, 'guarded', true, async (input) => {
+        assert.deepEqual(input, args);
+        await appendFile(target, args.text, { mode: 0o600 });
+        return { value: 'recorded' };
+      });
+      s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [binding] })));
+      const run = submit(s);
+      await parked(s, run.id);
+      const actions = s.store.approvals(run.id);
+      assert.equal(actions.length, 2);
+      const [first, second] = [actions[0]!, actions[1]!];
+      assert.deepEqual(first.detail, second.detail);
+      assert.notEqual(first.stepId, second.stepId);
+      assert.notEqual(first.id, second.id);
+      await assert.rejects(readFile(target), { code: 'ENOENT' });
+      s.kernel.decide(principal, run.id, first.id, 'approve');
+      await waitFor(
+        () =>
+          s.store.run(run.id).checkpoint.suspension?.approvalIds.length === 1 &&
+          s.store
+            .steps(run.id)
+            .some((step) => step.id === first.stepId && step.status === 'completed'),
+      );
+      assert.equal(await readFile(target, 'utf8'), args.text);
+
+      if (reopen) {
+        await s.app.close();
+        replacement = await createGateway(
+          s.config,
+          new WorkerRuntime(s.runtime.config, s.runtime.handlers, new Map([['fixture', model]])),
+        );
+        assert.equal(replacement.store.run(run.id).status, 'interrupted');
+        assert.equal(replacement.store.getApproval(second.id, 'owner').status, 'expired');
+        replacement.kernel.resume(principal, run.id);
+        await waitFor(
+          () => replacement!.store.run(run.id).checkpoint.suspension?.kind === 'approval',
+        );
+      }
+      const current = replacement ?? s;
+      const pending = current.store.approvals(run.id).filter((a) => a.status === 'pending');
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]!.stepId, second.stepId);
+      if (reopen) assert.notEqual(pending[0]!.id, second.id);
+      assert.throws(() => current.kernel.decide(principal, run.id, first.id, 'approve'), {
+        code: 'stale_approval',
+      });
+      current.kernel.decide(principal, run.id, pending[0]!.id, 'deny');
+      const final = await current.kernel.wait(run.id);
+      assert.equal(final.status, 'failed');
+      assert.equal(final.error?.code, 'permission_denied');
+      assert.equal(await readFile(target, 'utf8'), args.text);
+      assert.equal(
+        current.store
+          .steps(run.id)
+          .filter((step) => step.status === 'completed' && step.name === 'guarded').length,
+        1,
+      );
+      assert.equal(model.calls, 1);
+    } finally {
+      await replacement?.app.close();
+      await s.cleanup();
+    }
+  });
+}
 
 test('approval decisions arriving before the parking checkpoint are not lost', async () => {
   let writes = 0;
