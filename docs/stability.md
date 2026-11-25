@@ -336,8 +336,12 @@ retries by the displaced readers and reports the reconnect count.
 Queue estimates read only the queued run IDs, owners and agent IDs in chunks of up to 256.
 An overview shares that read across its queued rows. Estimates include the global order but
 positions count only this owner, and a missing or no-longer-queued row does not block inspection.
+The fallback uses the same lower median, weighting shared sample arrays by occurrence instead
+of expanding them. A bounded rank scan covers large sets of distinct durations.
 `node dist/bench/queue-view.js` measures the status and overview routes with two fixture owners
-and a blocked slot, without a live model.
+and a blocked slot, without a live model. Use
+`node --expose-gc dist/bench/queue-estimate-scale.js --mode distinct` to measure the pure
+estimator on a large queue of unique durations; `--mode shared` measures repeated samples.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,

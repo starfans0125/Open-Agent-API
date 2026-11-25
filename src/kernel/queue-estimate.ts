@@ -6,7 +6,7 @@
  * a "free at" time: running work frees its slot after its expected *residual* time (empirical mean
  * residual life: given it has run `elapsed`, how much longer did comparable runs take?), and every
  * run queued ahead takes the earliest free slot for its own agent's typical occupancy. The target
- * starts when it pops the earliest slot. O(k log m) for k runs ahead and m slots.
+ * starts when it pops the earliest slot. The simulation uses a heap and caps its detailed horizon.
  *
  * Pure and deterministic: callers pass duration samples; nothing here reads clocks or storage.
  */
@@ -26,9 +26,11 @@ export type EstimateInput = {
 const OVERDUE_FLOOR_MS = 250;
 /** Beyond this many runs ahead the remainder is extrapolated instead of simulated one by one. */
 const SIMULATE_LIMIT = 1024;
+const MAX_DURATION_BUCKETS = 4096;
+const RADIX_BINS = 1 << 16;
 
-const sorted = (sample: Sample) =>
-  [...sample].filter((d) => Number.isFinite(d) && d >= 0).sort((a, b) => a - b);
+const validDuration = (d: number) => Number.isFinite(d) && d >= 0;
+const sorted = (sample: Sample) => [...sample].filter(validDuration).sort((a, b) => a - b);
 
 export function median(sample: Sample): number | null {
   const s = sorted(sample);
@@ -48,6 +50,67 @@ export function residual(sample: Sample, elapsed: number): number | null {
     }
   if (longer) return sum / longer;
   return Math.max(OVERDUE_FLOOR_MS, s[(s.length - 1) >> 1]! * 0.25);
+}
+
+/** Select an exact rank with bounded scratch space when distinct durations are numerous. */
+function radixMedian(groups: ReadonlyMap<Sample, number>, rank: number): number {
+  const bins = new Float64Array(RADIX_BINS);
+  const bits = new DataView(new ArrayBuffer(8));
+  let high = 0;
+  let low = 0;
+  // The bit order of non-negative finite doubles is numeric order. Narrow the
+  // winning prefix by 16 bits per scan; normalize -0 to the same bucket as 0.
+  for (let pass = 0; pass < 4; pass++) {
+    bins.fill(0);
+    for (const [sample, weight] of groups) {
+      for (const duration of sample) {
+        if (!validDuration(duration)) continue;
+        bits.setFloat64(0, duration === 0 ? 0 : duration);
+        const h = bits.getUint32(0);
+        if (pass === 1 && h >>> 16 !== high) continue;
+        if (pass >= 2 && h !== high) continue;
+        const word = pass < 2 ? h : bits.getUint32(4);
+        if (pass === 3 && word >>> 16 !== low) continue;
+        const bucket = pass % 2 === 0 ? word >>> 16 : word & (RADIX_BINS - 1);
+        bins[bucket] = bins[bucket]! + weight;
+      }
+    }
+    let bucket = 0;
+    while (rank >= bins[bucket]!) rank -= bins[bucket++]!;
+    if (pass < 2) high = ((high << 16) | bucket) >>> 0;
+    else low = ((low << 16) | bucket) >>> 0;
+  }
+  bits.setUint32(0, high);
+  bits.setUint32(4, low);
+  return bits.getFloat64(0);
+}
+
+function fallbackMedian(input: EstimateInput): number | null {
+  const groups = new Map<Sample, number>();
+  const add = (sample: Sample) => {
+    if (sample.length) groups.set(sample, (groups.get(sample) ?? 0) + 1);
+  };
+  for (const { sample } of input.active) add(sample);
+  for (const sample of input.ahead) add(sample);
+  let buckets: Map<number, number> | undefined = new Map();
+  let count = 0;
+  for (const [sample, weight] of groups) {
+    for (const duration of sample) {
+      if (!validDuration(duration)) continue;
+      count += weight;
+      if (!buckets) continue;
+      buckets.set(duration, (buckets.get(duration) ?? 0) + weight);
+      if (buckets.size > MAX_DURATION_BUCKETS) buckets = undefined;
+    }
+  }
+  if (!count) return null;
+  let rank = Math.floor((count - 1) / 2);
+  if (!buckets) return radixMedian(groups, rank);
+  for (const duration of [...buckets.keys()].sort((a, b) => a - b)) {
+    rank -= buckets.get(duration)!;
+    if (rank < 0) return duration;
+  }
+  return null;
 }
 
 /** Binary min-heap of slot "free at" times. */
@@ -94,30 +157,40 @@ export function estimateStart(input: EstimateInput): number | null {
   const slots = Math.max(1, Math.floor(input.slots));
   // A free slot nobody ahead will take: the target starts now, whatever the evidence.
   if (input.ahead.length < slots - Math.min(slots, input.active.length)) return 0;
-  const known = [...input.active.map((a) => a.sample), ...input.ahead].flat();
-  const fallback = median(known);
-  const typical = (sample: Sample) => median(sample) ?? fallback;
+  let fallback: number | null | undefined;
+  const globalMedian = () => {
+    if (fallback === undefined) fallback = fallbackMedian(input);
+    return fallback;
+  };
   const free = new Slots();
   const holding = input.active.slice(0, slots);
   for (const run of holding) {
-    const left =
-      residual(run.sample, run.elapsed) ??
-      (fallback === null ? null : residual([fallback], run.elapsed));
+    let left = residual(run.sample, run.elapsed);
+    if (left === null) {
+      const duration = globalMedian();
+      if (duration === null) return null;
+      left = residual([duration], run.elapsed);
+    }
     if (left === null) return null;
     free.push(left);
   }
   for (let i = holding.length; i < slots; i++) free.push(0);
-  const simulated = input.ahead.slice(0, SIMULATE_LIMIT);
-  for (const sample of simulated) {
-    const duration = typical(sample);
+  const simulated = Math.min(input.ahead.length, SIMULATE_LIMIT);
+  const medians = new Map<Sample, number | null>();
+  for (let i = 0; i < simulated; i++) {
+    const sample = input.ahead[i]!;
+    let typical = medians.get(sample);
+    if (typical === undefined) medians.set(sample, (typical = median(sample)));
+    const duration = typical ?? globalMedian();
     if (duration === null) return null;
     free.push(free.pop() + duration);
   }
   let start = free.pop();
-  const rest = input.ahead.length - simulated.length;
+  const rest = input.ahead.length - simulated;
   if (rest > 0) {
-    if (fallback === null) return null;
-    start += (rest * fallback) / slots;
+    const duration = globalMedian();
+    if (duration === null) return null;
+    start += (rest * duration) / slots;
   }
   return Math.max(0, Math.round(start));
 }

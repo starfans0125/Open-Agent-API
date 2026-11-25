@@ -60,3 +60,32 @@ test('estimates never decrease with queue position', () => {
     previous = start;
   }
 });
+
+test('repeated references retain their frequency in the fallback median', () => {
+  const unknown = Object.freeze([NaN, Infinity, -6]);
+  const fast = Object.freeze([200, 100, NaN, -1]);
+  const slow = Object.freeze([10_000, 20_000, 30_000, 40_000, 50_000]);
+  const ahead = [
+    ...Array.from({ length: 1024 }, () => unknown),
+    ...Array.from({ length: 100 }, () => fast),
+    ...Array.from({ length: 10 }, () => slow),
+  ];
+  assert.equal(median(ahead.flat()), 200);
+  assert.equal(estimateStart({ slots: 1, active: [], ahead }), ahead.length * 200);
+});
+
+test('large sets of distinct durations use the exact lower median without quantization', () => {
+  const unknown = Object.freeze([NaN, Infinity, -6]);
+  const spread = Object.freeze([
+    -0,
+    Number.MIN_VALUE,
+    ...Array.from({ length: 5000 }, (_, i) => (5000 - i) / 31),
+    Number.MAX_VALUE,
+    NaN,
+  ]);
+  const ahead = [...Array.from({ length: 1024 }, () => unknown), spread, spread];
+  const expected = median(ahead.flat());
+  assert.equal(expected, 2500 / 31);
+  const start = Array.from({ length: 1024 }, () => expected!).reduce((a, b) => a + b, 0);
+  assert.equal(estimateStart({ slots: 1, active: [], ahead }), Math.round(start + 2 * expected!));
+});
