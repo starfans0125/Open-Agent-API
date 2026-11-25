@@ -19,7 +19,7 @@
  * - blobs are removed after their rows are committed; a crash in between leaves orphan blobs,
  *   which the next prune sweeps.
  */
-import { lstat, opendir, readdir, rm, stat } from 'node:fs/promises';
+import { lstat, opendir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Fault, sha } from '../core/util.js';
@@ -398,18 +398,20 @@ async function executePrune(
 /** Blobs left behind by an interrupted prune (row gone, file still on disk). */
 async function sweepOrphanBlobs(db: DatabaseSync, root: string, cutoff: number): Promise<void> {
   const dir = path.join(root, 'files');
-  const names = await readdir(dir).catch(() => [] as string[]);
   const known = db.prepare('SELECT 1 FROM files WHERE id=?');
   const pending = hasTable(db, 'oaa_inline_inputs')
     ? db.prepare('SELECT 1 FROM oaa_inline_inputs WHERE file_id=?')
     : undefined;
   const protectedBlob = (name: string) =>
     known.get(name) || pending?.get(name) || isStagingArtifact(db, name);
-  for (const name of names) {
+  const entries = await opendir(dir, { bufferSize: 128 }).catch(() => undefined);
+  if (!entries) return;
+  for await (const { name } of entries) {
     if (protectedBlob(name)) continue;
-    const info = await stat(path.join(dir, name)).catch(() => undefined);
+    const file = path.join(dir, name);
+    const info = await stat(file).catch(() => undefined);
     if (info?.isFile() && info.mtimeMs < cutoff && !protectedBlob(name))
-      await rm(path.join(dir, name), { force: true });
+      await rm(file, { force: true });
   }
 }
 

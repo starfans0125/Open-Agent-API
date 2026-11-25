@@ -561,8 +561,10 @@ Live deletion checks current age, scope, ancestry and readbacks inside each
 `BEGIN IMMEDIATE` transaction and yields between windows. A run that becomes eligible
 after its window was visited is picked up on a later sweep. Dry runs use the same windows
 without taking the writer lock. Blobs
-are removed after their rows commit; a crash in between leaves orphaned blobs, which the next
-prune removes. On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
+are removed after their rows commit; a crash in between leaves orphaned blobs. A global prune
+walks the directory with a bounded read buffer instead of collecting all names and rechecks
+catalog rows, pending input claims and active writers before removing an old blob.
+On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
 growing at the size of the retained window instead of shrinking.
 
 A nonempty deletion batch writes a receipt in the same transaction. If the commit acknowledgement
@@ -577,6 +579,8 @@ sweep checks references again instead of trusting its cache.
 
 `node dist/bench/prune-candidates.js` measures candidate-query time on a temporary database
 with a large retained prefix ahead of expired rows. It does not invoke a model.
+`node --expose-gc dist/bench/prune-orphan-sweep.js` measures the global directory sweep
+and retained heap at its first catalog lookup on a temporary directory.
 
 ## 5. Known limits
 
