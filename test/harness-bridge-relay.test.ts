@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { AcpTimings } from '../src/engines/acp.js';
@@ -86,11 +88,17 @@ test('mcp-relay: a waiting tools/call with a progressToken receives progress not
 test('mcp-relay: a worker disconnect settles pending calls without rewriting completed results', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-relay-disconnect-'));
   const hold = Promise.withResolvers<Record<string, unknown>>();
+  const abandonAck = Promise.withResolvers<Record<string, unknown>>();
   const seen: string[] = [];
+  const abandoned: string[] = [];
   const relay = await openCallerRelay(
     dir,
     [{ name: 'echo', parameters: { type: 'object' } }],
     async (event) => {
+      if (event.data.abandoned) {
+        abandoned.push(String(event.data.relay_call_id));
+        return await abandonAck.promise;
+      }
       const arguments_ = event.data.arguments as { value?: string };
       const value = String(arguments_.value);
       seen.push(value);
@@ -117,7 +125,13 @@ test('mcp-relay: a worker disconnect settles pending calls without rewriting com
       ),
     );
     await waitFor(() => progress.size === 2 && seen.length === 3);
-    await relay.close();
+    let finished = false;
+    const closing = relay.close().then(() => (finished = true));
+    await waitFor(() => abandoned.length === 2);
+    assert.equal(new Set(abandoned).size, 2);
+    assert.equal(finished, false, 'relay close waits for pending abandonment acknowledgements');
+    abandonAck.resolve({});
+    await closing;
 
     for (const settled of await pending) {
       if (settled.status === 'fulfilled') {
@@ -131,8 +145,66 @@ test('mcp-relay: a worker disconnect settles pending calls without rewriting com
     assert.deepEqual(seen.sort(), ['completed', 'one', 'two']);
   } finally {
     hold.resolve({ output: 'late' });
+    abandonAck.resolve({});
     await client.close().catch(() => {});
     await relay.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-relay drops a cancelled request before its write batch without dropping its sibling', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-relay-cancel-queue-'));
+  const seen: unknown[] = [];
+  const relay = await openCallerRelay(
+    dir,
+    [{ name: 'echo', parameters: { type: 'object' } }],
+    async ({ data }) => {
+      seen.push(data.arguments);
+      return { output: 'sibling' };
+    },
+  );
+  const child = spawn(relay.server.command, relay.server.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const exited = new Promise<number | null>((resolve) => child.once('close', resolve));
+  child.stderr.resume();
+  const received: { id?: number; result?: { content?: unknown } }[] = [];
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', (line) => received.push(JSON.parse(line)));
+  const send = (...messages: Record<string, unknown>[]) =>
+    child.stdin.write(
+      messages.map((msg) => JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n').join(''),
+    );
+  try {
+    send({
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'fixture', version: '1' },
+      },
+    });
+    await waitFor(() => received.some((msg) => msg.id === 1 && msg.result !== undefined));
+    send(
+      { method: 'notifications/initialized' },
+      { id: 2, method: 'tools/call', params: { name: 'echo', arguments: { value: 'cancelled' } } },
+      { method: 'notifications/cancelled', params: { requestId: 2 } },
+      { id: 3, method: 'tools/call', params: { name: 'echo', arguments: { value: 'sibling' } } },
+    );
+    await waitFor(() => received.some((msg) => msg.id === 3));
+    assert.deepEqual(seen, [{ value: 'sibling' }]);
+    assert.deepEqual(received.find((msg) => msg.id === 3)?.result?.content, [
+      { type: 'text', text: 'sibling' },
+    ]);
+    assert.equal(
+      received.some((msg) => msg.id === 2),
+      false,
+    );
+    child.stdin.end();
+    assert.equal(await exited, 0);
+  } finally {
+    lines.close();
+    await relay.close();
+    await exited;
     await rm(dir, { recursive: true, force: true });
   }
 });

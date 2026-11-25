@@ -7,13 +7,13 @@
  * 返回。不监听任何网络端口；套接字与令牌文件在 0700 的私有目录里，权限 0600。
  *
  * 线上格式：换行分隔的 JSON，单条不超过 `AGENT_IO_LIMITS.frameBytes`。
- *   中继 → 执行机器：`{type:'hello', token}`、`{type:'call', id, name, arguments}`
+ *   中继 → 执行机器：`{type:'hello', token}`、`{type:'call', id, name, arguments}`、`{type:'cancel', id}`
  *   执行机器 → 中继：`{type:'tools', tools:[{name, description, inputSchema}]}`、
  *                    `{type:'result', id, output}` 或 `{type:'result', id, error}`
  *
- * 套接字在调用仍在等待时断开（智能体关掉了 MCP 服务，或它的请求超时后重启了服务），对每个
- * 仍在等待的调用再发一次 `emit({ type: 'client_tool', data: { abandoned: true, relay_call_id } })`，
- * 内核据此把该调用以 `client_tool_abandoned` 结束，不必挂到超时。回合结束时的 `close()` 不算放弃。
+ * 单次请求取消或套接字断开时，对受影响的等待调用发一次
+ * `emit({ type: 'client_tool', data: { abandoned: true, relay_call_id } })`，
+ * 内核据此把该调用以 `client_tool_abandoned` 结束，不必挂到超时。关闭中继也会清理残留等待项。
  */
 import net from 'node:net';
 import { mkdir, mkdtemp, rm, writeFile, chmod } from 'node:fs/promises';
@@ -104,25 +104,36 @@ export async function openCallerRelay(
   const token = randomBytes(32).toString('hex');
   await writeFile(tokenPath, token, { mode: 0o600, flag: 'wx' });
   const listed = relayTools(tools);
-  const connections = new Set<net.Socket>();
+  const connections = new Map<net.Socket, () => void>();
+  const abandoning = new Set<Promise<void>>();
   let claimed = false;
   let closed = false;
 
   const server = net.createServer((socket) => {
-    connections.add(socket);
-    socket.once('close', () => connections.delete(socket));
     socket.on('error', () => {});
     let authenticated = false;
-    // 这个连接上仍在等待结果的调用（relay_call_id）。
-    const waiting = new Set<string>();
+    const waiting = new Map<number, string>();
+    const abandon = (callId: number) => {
+      const relayCallId = waiting.get(callId);
+      if (!relayCallId) return;
+      waiting.delete(callId);
+      const settled = emit({
+        type: 'client_tool',
+        data: { abandoned: true, relay_call_id: relayCallId },
+      }).then(
+        () => {},
+        () => {},
+      );
+      abandoning.add(settled);
+      void settled.then(() => abandoning.delete(settled));
+    };
+    const abandonWaiting = () => {
+      for (const callId of waiting.keys()) abandon(callId);
+    };
+    connections.set(socket, abandonWaiting);
     socket.once('close', () => {
-      if (closed) return;
-      for (const relayCallId of waiting)
-        void emit({
-          type: 'client_tool',
-          data: { abandoned: true, relay_call_id: relayCallId },
-        }).catch(() => {});
-      waiting.clear();
+      connections.delete(socket);
+      abandonWaiting();
     });
     const send = (value: Record<string, unknown>) => {
       if (!socket.destroyed) socket.write(JSON.stringify(value) + '\n');
@@ -160,24 +171,26 @@ export async function openCallerRelay(
         send({ type: 'tools', tools: listed });
         return;
       }
-      if (message.type !== 'call') return;
       const callId = message.id;
+      if (typeof callId !== 'number' || !Number.isSafeInteger(callId) || callId < 1) return;
+      if (message.type === 'cancel') return abandon(callId);
+      if (message.type !== 'call' || waiting.has(callId)) return;
       const args = message.arguments ?? {};
       if (Buffer.byteLength(JSON.stringify(args)) > CALLER_RELAY_PAYLOAD_BYTES) {
         reply(callId, { error: 'The tool arguments are too large.' });
         return;
       }
       const relayCallId = id('relay');
-      waiting.add(relayCallId);
+      waiting.set(callId, relayCallId);
+      const complete = (answer: Record<string, unknown> | void) => {
+        if (waiting.get(callId) !== relayCallId) return;
+        waiting.delete(callId);
+        reply(callId, answer);
+      };
       emit({
         type: 'client_tool',
         data: { name: String(message.name ?? ''), arguments: args, relay_call_id: relayCallId },
-      })
-        .then(
-          (answer) => reply(callId, answer),
-          () => reply(callId, { error: 'The caller tool call ended without a result.' }),
-        )
-        .finally(() => waiting.delete(relayCallId));
+      }).then(complete, () => complete({ error: 'The caller tool call ended without a result.' }));
     });
   });
   try {
@@ -205,8 +218,12 @@ export async function openCallerRelay(
     close: async () => {
       if (closed) return;
       closed = true;
-      for (const socket of connections) socket.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const [socket, abandonWaiting] of connections) {
+        abandonWaiting();
+        socket.destroy();
+      }
+      const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.all([stopped, ...abandoning]);
       await rm(dir, { recursive: true, force: true });
     },
   };

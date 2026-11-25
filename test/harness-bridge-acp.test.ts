@@ -38,7 +38,7 @@ const LINT = {
   type: 'function',
   function: { name: 'lint', parameters: { type: 'object', properties: {} } },
 };
-type Call = { name: string; arguments?: Record<string, unknown> };
+type Call = { name: string; arguments?: Record<string, unknown>; cancelWhenFile?: string };
 const script = (groups: Call[][], extra: Record<string, unknown> = {}) =>
   `Do the task.\nSCRIPT:${JSON.stringify({ groups, ...extra })}`;
 const user = (content: string) => ({ role: 'user', content });
@@ -321,6 +321,83 @@ for (const first of ['return', 'abandon'] as const)
       }
     },
   );
+
+test('acp bridge: a single cancellation arriving before durable opening keeps the sibling live', async (t) => {
+  const s = await acpSetup();
+  t.after(() => s.cleanup());
+  const cancelFile = path.join(s.dir, 'cancel-one');
+  const releaseOpen = Promise.withResolvers<void>();
+  let beforeOpen = false,
+    cancelSeen = false;
+  const open = s.store.openApproval.bind(s.store);
+  t.mock.method(s.store, 'openApproval', (...args: Parameters<typeof open>) => {
+    if ((args[1].detail.arguments as { path?: string } | undefined)?.path !== 'cancel.ts')
+      return open(...args);
+    beforeOpen = true;
+    return releaseOpen.promise.then(() => open(...args));
+  });
+  const execute = s.runtime.execute.bind(s.runtime);
+  t.mock.method(s.runtime, 'execute', (...[work, signal, emit]: Parameters<typeof execute>) =>
+    execute(work, signal, (event) => {
+      if (event.type === 'client_tool' && event.data.abandoned === true) cancelSeen = true;
+      return emit(event);
+    }),
+  );
+  const messages = [
+    user(script([[{ ...edit('cancel.ts'), cancelWhenFile: cancelFile }, edit('keep.ts')]])),
+  ];
+  const first = chat(s, { messages });
+  try {
+    await waitFor(() => beforeOpen);
+    const response = await first;
+    assert.equal(response.statusCode, 200, response.body);
+    const id = String(response.headers['x-run-id']);
+    assert.equal(s.store.approvals(id).length, 1);
+    await writeFile(cancelFile, '');
+    await waitFor(() => cancelSeen);
+    assert.equal(
+      s.store.approvals(id).length,
+      1,
+      'cancel arrived before the first call was recorded',
+    );
+    releaseOpen.resolve();
+
+    const actionPath = (a: ReturnType<typeof s.store.approvals>[number]) =>
+      (a.detail.arguments as { path: string }).path;
+    const action = (path: string) => s.store.approvals(id).find((a) => actionPath(a) === path);
+    const cancelledStep = () =>
+      s.store.steps(id).find((step) => step.id === action('cancel.ts')?.stepId);
+    await waitFor(
+      () =>
+        action('cancel.ts')?.status === 'expired' &&
+        cancelledStep()?.error === 'client_tool_abandoned',
+    );
+    assert.equal(action('cancel.ts')?.response?.abandoned, true);
+    const sibling = action('keep.ts')!;
+    assert.equal(sibling.status, 'pending');
+    const end = await chat(s, {
+      messages: [
+        ...messages,
+        assistantCalls([sibling]),
+        toolMessage(sibling.id, 'sibling finished'),
+      ],
+    });
+    assert.equal(end.statusCode, 200, end.body);
+    assert.equal(end.headers['x-run-id'], id);
+    assert.match(
+      end.json().choices[0].message.content,
+      /edit-file=ERROR\(cancelled\); edit-file=sibling finished/,
+    );
+    assert.equal(
+      (await fixtureLog(s, id)).filter((line) => line.startsWith('relay-pid:')).length,
+      1,
+    );
+    await assertClean(s, id);
+  } finally {
+    releaseOpen.resolve();
+    await first;
+  }
+});
 
 test('acp bridge: a single call becomes tool_calls; the reply reaches the agent over MCP', async () => {
   const s = await acpSetup();

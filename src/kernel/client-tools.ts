@@ -266,6 +266,50 @@ function announceAwaiting(store: Store, runId: string): void {
 }
 
 export type CallerToolAnswer = { output: string } | { error: string };
+const agentAbandoned = 'The agent abandoned this caller tool call.';
+const relayId = (value: unknown) =>
+  typeof value === 'string' && value ? value.slice(0, 160) : undefined;
+
+type CallerOpening = { cancelled: boolean; ready: Promise<void>; registered: () => void };
+
+/** A cancel can arrive while output or the durable action opening is still queued. */
+export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
+  const opening = new Map<string, CallerOpening>();
+  return {
+    async track<T>(rawId: unknown, start: (scope?: CallerOpening) => T): Promise<Awaited<T>> {
+      const key = relayId(rawId);
+      if (!key) return await start();
+      if (opening.has(key))
+        throw new Fault('invalid_protocol', 'Duplicate caller relay call ID.', 502);
+      const ready = Promise.withResolvers<void>();
+      const scope: CallerOpening = {
+        cancelled: false,
+        ready: ready.promise,
+        registered: () => {
+          if (opening.get(key) === scope) opening.delete(key);
+          ready.resolve();
+        },
+      };
+      opening.set(key, scope);
+      try {
+        return await start(scope);
+      } finally {
+        scope.registered();
+      }
+    },
+    cancel(rawId: unknown) {
+      const key = relayId(rawId);
+      const scope = key ? opening.get(key) : undefined;
+      if (scope) scope.cancelled = true;
+      return async () => {
+        if (scope) await scope.ready;
+        checkAbort(signal);
+        await abandonCallerTool(store, run, key, signal);
+        return {};
+      };
+    },
+  };
+}
 /**
  * 外部智能体（经 MCP 中继）调用了调用方工具：校验后登记步骤与 `client_tool` 待办，运行进入
  * `requires_action`，在进程内等待调用方回传（内层进程保持存活）。名字不在登记的工具里、参数
@@ -276,8 +320,10 @@ export async function awaitCallerTool(
   run: Run,
   data: Record<string, unknown>,
   signal: AbortSignal,
+  opening?: CallerOpening,
 ): Promise<CallerToolAnswer> {
   checkAbort(signal);
+  if (opening?.cancelled) return { error: agentAbandoned };
   const store = rt.store;
   const name = typeof data.name === 'string' ? data.name : '';
   const tool = run.checkpoint.bridge?.tools.find((t) => t.name === name);
@@ -287,10 +333,7 @@ export async function awaitCallerTool(
     return { error: 'invalid_arguments: arguments must be an object.' };
   if (!schemas.validate(tool.parameters, args))
     return { error: `invalid_arguments: ${schemas.errorsText()}` };
-  const callId =
-    typeof data.relay_call_id === 'string' && data.relay_call_id
-      ? data.relay_call_id.slice(0, 160)
-      : id('relay');
+  const callId = relayId(data.relay_call_id) ?? id('relay');
   const stepId = stepIdFor(run.id, run.checkpoint.turn, callId);
   const arguments_ = args as Record<string, unknown>;
   const approval: Approval = {
@@ -313,8 +356,9 @@ export async function awaitCallerTool(
     arguments: arguments_,
   });
   if (opened) await opened;
+  opening?.registered();
   checkAbort(signal);
-  announceAwaiting(store, run.id);
+  if (!opening?.cancelled) announceAwaiting(store, run.id);
   let completed: string | undefined;
   const result = await new Promise<CallerToolAnswer>((resolve, reject) => {
     let settled = false;
@@ -365,8 +409,7 @@ export async function awaitCallerTool(
         void failCallerWait(store, run, approval, signal).then(
           (outcome) => {
             if (outcome === 'retry') retry();
-            else if (outcome === 'abandoned')
-              resolve({ error: 'The agent abandoned this caller tool call.' });
+            else if (outcome === 'abandoned') resolve({ error: agentAbandoned });
             else reject(timeoutFault());
           },
           (error) => {

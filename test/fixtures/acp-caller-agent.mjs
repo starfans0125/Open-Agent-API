@@ -7,7 +7,7 @@
 // permission (session/request_permission) once per call, as real agents do before running an MCP
 // tool, and skips the call when it is not allowed. Observations go to .acp-caller.log in the
 // working directory.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -147,9 +147,28 @@ async function prompt(id, params) {
             if (answer?.outcome?.optionId !== 'allow')
               return { isError: true, content: [{ type: 'text', text: 'not permitted' }] };
           }
-          return client.callTool({ name: call.name, arguments: call.arguments ?? {} }, undefined, {
-            timeout: 600_000,
-          });
+          const controller = new AbortController();
+          const timer = call.cancelWhenFile
+            ? setInterval(() => {
+                if (existsSync(call.cancelWhenFile))
+                  controller.abort(new Error('fixture cancelled one call'));
+              }, 10)
+            : undefined;
+          try {
+            return await client.callTool(
+              { name: call.name, arguments: call.arguments ?? {} },
+              undefined,
+              {
+                timeout: 600_000,
+                signal: controller.signal,
+              },
+            );
+          } catch (error) {
+            if (!controller.signal.aborted) throw error;
+            return { isError: true, content: [{ type: 'text', text: 'cancelled' }] };
+          } finally {
+            clearInterval(timer);
+          }
         }),
       );
       answers.forEach((answer, i) => {

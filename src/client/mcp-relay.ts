@@ -26,6 +26,7 @@ import { PRODUCT_VERSION } from '../core/version.js';
 
 const log = (line: string) => process.stderr.write(`oaa mcp-relay: ${line}\n`);
 const connectionLost = 'The relay lost its connection to the worker.';
+const cancelled = 'The agent abandoned this caller tool call.';
 export const RELAY_PROGRESS_INTERVAL_MS = 15_000;
 const progressInterval = (value?: string) => {
   const n = Number(value ?? process.env.OAA_MCP_RELAY_PROGRESS_MS);
@@ -46,9 +47,13 @@ export async function runMcpRelay(
   let seq = 0;
   const waiting = new Map<
     number,
-    { resolve: (answer: Record<string, unknown>) => void; timer?: NodeJS.Timeout }
+    {
+      resolve: (answer: Record<string, unknown>) => void;
+      timer?: NodeJS.Timeout;
+      removeAbort: () => void;
+    }
   >();
-  let outgoing: string[] = [];
+  const outgoing = new Map<number, string>();
   let batchTimer: NodeJS.Timeout | undefined;
   let onTools!: (tools: Tool[]) => void;
   const listed = new Promise<Tool[]>((resolve) => (onTools = resolve));
@@ -60,6 +65,7 @@ export async function runMcpRelay(
     if (!pending) return;
     waiting.delete(id);
     if (pending.timer) clearInterval(pending.timer);
+    pending.removeAbort();
     pending.resolve(answer);
   };
   const finish = (code: number) => {
@@ -67,7 +73,7 @@ export async function runMcpRelay(
     closed = true;
     clearTimeout(batchTimer);
     batchTimer = undefined;
-    outgoing = [];
+    outgoing.clear();
     for (const id of waiting.keys()) settle(id, { error: connectionLost });
     done.resolve(code);
   };
@@ -96,19 +102,21 @@ export async function runMcpRelay(
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   // Calls that arrive together leave in one write, so the worker announces them together.
-  const forward = (line: string) => {
+  const forward = (id: number, line: string) => {
     if (!batchTimer)
       batchTimer = setTimeout(() => {
         batchTimer = undefined;
-        const batch = outgoing.join('');
-        outgoing = [];
+        const batch = [...outgoing.values()].join('');
+        outgoing.clear();
         if (!closed && !socket.destroyed) socket.write(batch);
       }, 5);
-    outgoing.push(line);
+    outgoing.set(id, line);
   };
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     if (closed || socket.destroyed)
       return { content: [{ type: 'text' as const, text: connectionLost }], isError: true };
+    if (extra.signal.aborted)
+      return { content: [{ type: 'text' as const, text: cancelled }], isError: true };
     const callId = ++seq;
     const line =
       JSON.stringify({
@@ -137,8 +145,24 @@ export async function runMcpRelay(
       timer.unref();
     }
     const answer = await new Promise<Record<string, unknown>>((resolve) => {
-      waiting.set(callId, { resolve, timer });
-      forward(line);
+      const cancel = () => {
+        if (!waiting.has(callId)) return;
+        const queued = outgoing.delete(callId);
+        if (queued && !outgoing.size) {
+          clearTimeout(batchTimer);
+          batchTimer = undefined;
+        }
+        settle(callId, { error: cancelled });
+        if (!queued && !closed && !socket.destroyed)
+          socket.write(JSON.stringify({ type: 'cancel', id: callId }) + '\n');
+      };
+      waiting.set(callId, {
+        resolve,
+        timer,
+        removeAbort: () => extra.signal.removeEventListener('abort', cancel),
+      });
+      extra.signal.addEventListener('abort', cancel, { once: true });
+      forward(callId, line);
     });
     return typeof answer.output === 'string'
       ? { content: [{ type: 'text' as const, text: answer.output }] }

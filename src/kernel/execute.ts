@@ -32,7 +32,7 @@ import type { KernelRuntime } from './runtime.js';
 import type { ExecutionSlice } from './types.js';
 import { checkExecution } from './submission.js';
 import { autoApprove, awaitApproval } from './approvals.js';
-import { abandonCallerTool, awaitCallerTool, parkedFailure } from './client-tools.js';
+import { awaitCallerTool, callerToolIntake, parkedFailure } from './client-tools.js';
 import { parkedDecisions } from '../store/parked-decisions.js';
 import { nativeStepId } from './native-turn.js';
 import { runAgentPass } from './agent-pass.js';
@@ -118,6 +118,7 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
   if (forcedExternalChoice) writer.hold(true);
   // 外部智能体调用了调用方工具：之前的文本已作为一条输出消息结束，结束时不再整段补发。
   let callerSplit = false;
+  const callerIntake = callerToolIntake(rt.store, run, controller.signal);
   const emit = async (event: WorkEvent): Promise<Record<string, unknown> | void> => {
     if (event.type !== 'text') checkAbort(controller.signal);
     if (event.type === 'text') {
@@ -172,14 +173,8 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
       });
     } else if (event.type === 'client_tool') {
       if (!external || !run.checkpoint.bridge) return { error: 'Caller tools are not bridged.' };
-      // 中继报告智能体放弃了仍在等待的调用：结束那次等待，不登记新调用。
-      if (event.data.abandoned === true) {
-        return writer.control(event.data, async (details) => {
-          checkAbort(controller.signal);
-          await abandonCallerTool(rt.store, run, details.relay_call_id, controller.signal);
-          return {};
-        });
-      }
+      if (event.data.abandoned === true)
+        return writer.control(event.data, callerIntake.cancel(event.data.relay_call_id));
       if (forcedExternalChoice && !forcedChoiceMet) {
         const calledName = typeof event.data.name === 'string' ? event.data.name : '';
         const known = run.checkpoint.bridge!.tools.some((t) => t.name === calledName);
@@ -195,25 +190,27 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
         }
       }
       // 调用前的文本结束成一条输出消息：续接后的新文本开出新消息，`delivered` 按条推进。
-      return writer.control(
-        event.data,
-        async (details) => {
-          checkAbort(controller.signal);
-          callerSplit ||= run.output.length > 0;
-          if (activeApprovals++ === 0) approvalStart = Date.now();
-          try {
-            return await awaitCallerTool(rt, run, details, controller.signal);
-          } catch (error) {
-            if (!controller.signal.aborted) {
-              eventError ??= faultOf(error);
-              controller.abort();
+      return callerIntake.track(event.data.relay_call_id, (opening) =>
+        writer.control(
+          event.data,
+          async (details) => {
+            checkAbort(controller.signal);
+            callerSplit ||= run.output.length > 0;
+            if (activeApprovals++ === 0) approvalStart = Date.now();
+            try {
+              return await awaitCallerTool(rt, run, details, controller.signal, opening);
+            } catch (error) {
+              if (!controller.signal.aborted) {
+                eventError ??= faultOf(error);
+                controller.abort();
+              }
+              throw error;
+            } finally {
+              if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
             }
-            throw error;
-          } finally {
-            if (--activeApprovals === 0) nativeApprovalMs += Date.now() - approvalStart;
-          }
-        },
-        (events) => rt.store.checkpointOutput(run, events),
+          },
+          (events) => rt.store.checkpointOutput(run, events),
+        ),
       );
     } else {
       return writer.control(event.data, (details) => {
