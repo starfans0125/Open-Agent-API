@@ -137,10 +137,13 @@ export async function restrictToOwner(
 ): Promise<boolean> {
   if (platform !== 'win32') return false;
   const user = currentUser();
-  if (!user) return false;
+  const system = process.env.SystemRoot;
+  if (!user || !system || !path.isAbsolute(system)) return false;
+  // Discovery may deliberately set PATH to only the installed agents. Never resolve an ACL tool there.
+  const utility = path.join(system, 'System32', 'icacls.exe');
   return await new Promise<boolean>((resolve) => {
     try {
-      execFile('icacls', icaclsArgs(file, user), { windowsHide: true, timeout: 5000 }, (error) =>
+      execFile(utility, icaclsArgs(file, user), { windowsHide: true, timeout: 5000 }, (error) =>
         resolve(!error),
       );
     } catch {

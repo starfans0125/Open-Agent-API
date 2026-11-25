@@ -54,3 +54,5 @@ jobs:
       - run: npm run format:check
       - run: npm run build
       - run: node --import ./dist/test/setup-locale.js --test --test-concurrency=1 dist/test/release-plan.test.js dist/test/claude-sdk.test.js dist/test/profile-init.test.js dist/test/profile-update.test.js
+      - name: Verify profile edits with an agent-only PATH
+        run: node --import ./dist/test/setup-locale.js --test --test-concurrency=1 --test-name-pattern="oaa doctor --write|一键启用已安装的智能体" dist/test/acp.test.js dist/test/handoff.test.js

@@ -100,6 +100,23 @@ test('competing CLI processes cannot both publish from one revision', async (t) 
 });
 
 test(
+  'Windows profile writes do not depend on the agent-discovery PATH',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const { dir, file } = await profile(t);
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+    env.PATH = dir;
+    const result = await exec(process.execPath, [fixture, 'write', file, changed], {
+      env,
+      timeout: 30000,
+    });
+    assert.equal(result.stdout.trim(), 'published');
+    assert.equal(await readFile(file, 'utf8'), changed);
+  },
+);
+
+test(
   'a lost rename acknowledgement is accepted only after publication',
   { skip: process.platform === 'win32' },
   async (t) => {
