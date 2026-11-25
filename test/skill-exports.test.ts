@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -7,6 +11,8 @@ import { makeBundle } from '../src/lang/bundle.js';
 import { createMcpBridge } from '../src/client/mcp.js';
 import { GatewayClient } from '../src/client/client.js';
 import { sha } from '../src/core/util.js';
+import { Store } from '../src/store/store.js';
+import { readSkillFile, readSkillManifest } from '../src/store/skill-exports.js';
 import { agent, principal, secondToken, setup } from './helpers.js';
 
 const agentId = 'agent/skill-fixture';
@@ -184,5 +190,140 @@ test('MCP skill resources preserve exact bytes and recheck authorization on ever
     await mcp.close();
     await bridge?.close();
     await s.cleanup();
+  }
+});
+
+test('indexed skill reads never load a full bundle and reject corrupted bytes', async () => {
+  const s = await setup();
+  try {
+    const first = bundle('Indexed.', [attachment]);
+    const large = makeBundle(first.agent, [
+      ...first.files,
+      file('private/large.bin', Buffer.alloc(7 * 1024 * 1024, 120)),
+    ]);
+    s.store.publish('owner', large);
+    s.store.bundle = () => assert.fail('Skill reads must not load the full bundle');
+    assert.equal((await s.request('GET', endpoint())).json().files.length, 2);
+    const url = endpoint(large.digest, attachment);
+    assert.deepEqual((await s.request('GET', url)).rawPayload, binary);
+    const stored = s.store.db
+      .prepare('SELECT count(*) AS n, sum(length(content)) AS bytes FROM agent_skill_bytes')
+      .get();
+    assert.equal(stored?.n, 2);
+    assert.equal(stored?.bytes, Buffer.byteLength(doc('Indexed.')) + binary.length);
+    s.store.db
+      .prepare('UPDATE agent_skill_bytes SET content=? WHERE sha256=?')
+      .run(Buffer.alloc(binary.length), sha(binary));
+    assert.equal((await s.request('GET', url)).statusCode, 500);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('publication and its skill index roll back together; republishing an old digest rebuilds it', async () => {
+  const s = await setup();
+  try {
+    const first = bundle('First version.', [attachment]);
+    const second = bundle('Second version.', []);
+    s.store.publish('owner', first);
+    assert.throws(
+      () =>
+        s.store.publish('owner', second, () => {
+          throw new Error('fixture: metadata write failed');
+        }),
+      /metadata write failed/,
+    );
+    assert.equal((await s.request('GET', endpoint())).json().agent_version, first.digest);
+    assert.deepEqual(
+      (await s.request('GET', endpoint(first.digest, attachment))).rawPayload,
+      binary,
+    );
+    assert.equal((await s.request('GET', endpoint(second.digest, 'SKILL.md'))).statusCode, 404);
+    assert.throws(() => s.store.publish('second', first), { code: 'bundle_owner_conflict' });
+
+    s.store.publish('owner', second);
+    assert.equal(
+      s.store.db
+        .prepare('SELECT count(*) AS n FROM agent_skill_bytes WHERE digest=?')
+        .get(first.digest)?.n,
+      0,
+    );
+    assert.equal((await s.request('GET', endpoint(first.digest, attachment))).statusCode, 404);
+    s.store.publish('owner', first);
+    assert.deepEqual(
+      (await s.request('GET', endpoint(first.digest, attachment))).rawPayload,
+      binary,
+    );
+    assert.equal((await s.request('GET', endpoint(second.digest))).statusCode, 404);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('startup backfills current v4 publications and catches alias changes from older writers', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-skill-index-'));
+  const old = bundle('Older version.', [attachment]);
+  const current = bundle('Version active on upgrade.', []);
+  const disabled = bundle('Version written by older gateway later.');
+  const query = { owner: 'owner', agent: agentId, skill: name };
+  function olderPublish(...bundles: ReturnType<typeof bundle>[]) {
+    const db = new DatabaseSync(path.join(dir, 'state.sqlite'));
+    try {
+      for (const b of bundles) {
+        db.prepare('INSERT INTO bundles VALUES(?,?,?,?,?)').run(
+          b.digest,
+          'owner',
+          b.agent.id,
+          JSON.stringify(b),
+          1,
+        );
+        db.prepare(
+          'INSERT INTO agents VALUES(?,?,?) ON CONFLICT(owner,id) DO UPDATE SET digest=excluded.digest',
+        ).run('owner', b.agent.id, b.digest);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    const fresh = new Store(dir);
+    fresh.db.exec(
+      'DROP TABLE agent_skill_files; DROP TABLE agent_skill_bytes; DROP TABLE agent_skill_index',
+    );
+    fresh.close();
+    olderPublish(old, current);
+    const upgraded = new Store(dir);
+    try {
+      assert.equal(upgraded.db.prepare('PRAGMA user_version').get()?.user_version, 4);
+      assert.equal(readSkillManifest(upgraded, query).agent_version, current.digest);
+      assert.equal(
+        readSkillFile(upgraded, {
+          ...query,
+          agent_version: current.digest,
+          file: 'SKILL.md',
+        }).toString(),
+        doc('Version active on upgrade.'),
+      );
+      assert.throws(() => readSkillManifest(upgraded, { ...query, agent_version: old.digest }), {
+        code: 'agent_not_found',
+      });
+      assert.equal(upgraded.db.prepare('SELECT count(*) AS n FROM agent_skill_bytes').get()?.n, 1);
+    } finally {
+      upgraded.close();
+    }
+    olderPublish(disabled);
+    const restarted = new Store(dir);
+    try {
+      assert.throws(() => readSkillManifest(restarted, query), { code: 'skill_export_not_found' });
+      assert.equal(restarted.db.prepare('SELECT count(*) AS n FROM agent_skill_bytes').get()?.n, 0);
+      assert.equal(
+        restarted.db.prepare('SELECT digest FROM agent_skill_index').get()?.digest,
+        disabled.digest,
+      );
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

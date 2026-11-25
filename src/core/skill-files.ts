@@ -27,3 +27,15 @@ export const skillDeclarationSchema = (name: z.ZodString) =>
         .optional(),
     })
     .strict();
+
+export function skillExportPaths(skill: {
+  path: string;
+  exportFiles?: readonly string[] | undefined;
+}): Map<string, string> {
+  const files = new Map<string, string>();
+  if (skill.exportFiles === undefined) return files;
+  const prefix = skill.path.slice(0, skill.path.lastIndexOf('/') + 1);
+  files.set(SKILL_ENTRY_FILE, skill.path);
+  for (const file of skill.exportFiles) files.set(file, `${prefix}${file}`);
+  return files;
+}

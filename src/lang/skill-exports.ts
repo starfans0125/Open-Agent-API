@@ -1,22 +1,12 @@
 import { parse as parseYaml } from 'yaml';
-import type { AgentBundle, AgentDefinition } from '../core/contracts.js';
+import type { AgentBundle } from '../core/contracts.js';
 import {
   exportedSkillName,
   MAX_SKILL_EXPORT_FILE_BYTES,
   SKILL_ENTRY_FILE,
+  skillExportPaths,
 } from '../core/skill-files.js';
 import { Fault } from '../core/util.js';
-
-type SkillDeclaration = AgentDefinition['skills'][number];
-
-export function skillExportPaths(skill: SkillDeclaration): Map<string, string> {
-  const files = new Map<string, string>();
-  if (skill.exportFiles === undefined) return files;
-  const prefix = skill.path.slice(0, skill.path.lastIndexOf('/') + 1);
-  files.set(SKILL_ENTRY_FILE, skill.path);
-  for (const file of skill.exportFiles) files.set(file, `${prefix}${file}`);
-  return files;
-}
 
 export function validateSkillExports(
   bundle: AgentBundle,

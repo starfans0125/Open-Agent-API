@@ -301,6 +301,8 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 
 `GET /v1/catalog/skill?agent=AGENT&skill=NAME` 和 MCP `oaa_inspect_skill` 可解析当前发布，返回文件路径、大小和 SHA-256 摘要。通过 MCP 返回的资源链接或 `GET /v1/catalog/skill/content?agent=AGENT&skill=NAME&agent_version=DIGEST&file=SKILL.md` 读取。两者均要求智能体授权及 `read`、`files` scope（或 admin）。正文必须指定精确版本。发布不同版本后旧链接返回 404，不会返回新版内容。桥接不会加载或执行技能，摘要匹配也不等于信任或授权。这是 OAA 的 MCP 工具与资源接口，不声明支持 SEP-2640 Skills 扩展。
 
+网关在 SQLite 中只为当前发布且明确导出的文件建立读取索引。发布与索引在同一事务中更新；读取不加载完整能力包，并校验目标文件的摘要。启动时按需为已发布的能力包补建索引，不改变能力包格式或数据库 schema 版本。
+
 摘要式发现会播下一个只含发布信息的轻量通知游标。它不会为了创建这个游标而扫描所有运行时；运行时观察要等到被监视或经完整发现刷新时才开始。列出与监视之间发生的发布变化仍然会被发现。发布 `revision`、不可变的 `agent_version` 与临时的 `catalog_cursor` 是三种分开的令牌，各有各的用途；都不授予访问权限。
 
 <a id="read-only-route-inspection"></a>

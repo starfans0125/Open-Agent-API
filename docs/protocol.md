@@ -291,6 +291,8 @@ Skills remain metadata-only in discovery. To make a bundle skill readable, add `
 
 `GET /v1/catalog/skill?agent=AGENT&skill=NAME` and MCP `oaa_inspect_skill` resolve the current publication and return file paths, sizes, and SHA-256 digests. Use the returned MCP resource links or `GET /v1/catalog/skill/content?agent=AGENT&skill=NAME&agent_version=DIGEST&file=SKILL.md`. Both operations require the agent grant and `read` and `files` scopes (or admin). Content reads require an exact version. Once a different version is published, old resource links return 404; they never load the new version. The bridge does not load or execute skills, and a digest match does not confer trust or permissions. This is an OAA MCP tool and resource contract, not an advertisement of the SEP-2640 Skills extension.
 
+The gateway keeps a SQLite read index of current, explicitly exported files only. The publication and its index change in one transaction. Reads do not open the full bundle; file reads verify the selected bytes against their stored digest. Startup indexes previously published bundles when necessary, without changing the bundle format or database schema version.
+
 Summary discovery seeds a lightweight publication-only notification cursor. It does not scan all runtimes to create that cursor; runtime observation starts when watched or refreshed through full discovery. Publication changes between listing and watching are still detected. The publication `revision`, immutable `agent_version` and ephemeral `catalog_cursor` are separate tokens with separate purposes; none grants access.
 
 ### Read-only route inspection

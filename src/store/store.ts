@@ -95,6 +95,8 @@ import { ProvisionalInputs } from './provisional-inputs.js';
 import { writeFileRecord } from './file-write.js';
 import { installUploadBudget, type UploadPolicy } from './upload-budget.js';
 import { installInputJournal } from './input-journal.js';
+import { installSkillExports } from './skill-exports.js';
+import { commitBundlePublication } from './bundle-publication.js';
 import {
   commitNewRun,
   idemKey,
@@ -259,6 +261,7 @@ export class Store {
         }
       }
       installRunOutcomes(this.db);
+      installSkillExports(this.db);
       if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
       this.lease.acquired();
@@ -388,29 +391,8 @@ export class Store {
     }
   }
   publish(owner: string, bundle: AgentBundle, persistMetadata?: () => void): void {
-    const existing = this.prepare('SELECT owner FROM bundles WHERE digest=?').get(bundle.digest) as
-      Row | undefined;
-    if (existing && existing.owner !== owner)
-      throw new Fault('bundle_owner_conflict', 'The bundle digest belongs to another owner.', 409);
     const serialized = JSON.stringify(bundle);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.prepare('INSERT OR IGNORE INTO bundles VALUES(?,?,?,?,?)').run(
-        bundle.digest,
-        owner,
-        bundle.agent.id,
-        serialized,
-        Date.now(),
-      );
-      this.prepare(
-        'INSERT INTO agents VALUES(?,?,?) ON CONFLICT(owner,id) DO UPDATE SET digest=excluded.digest',
-      ).run(owner, bundle.agent.id, bundle.digest);
-      persistMetadata?.();
-      this.db.exec('COMMIT');
-    } catch (e) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw e;
-    }
+    commitBundlePublication(this, owner, bundle, serialized, persistMetadata);
     this.aliasDigestCache.set(`${owner}:${bundle.agent.id}`, bundle.digest);
     if (serialized.length <= 262_144) this.rememberBundle(owner, bundle);
     this.notices.single('catalog', { agent: bundle.agent.id, digest: bundle.digest, owner });
