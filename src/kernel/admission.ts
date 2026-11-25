@@ -18,6 +18,7 @@ import type { KernelLimits, QueueInsight } from './types.js';
 
 type AgentIdentity = Pick<Run, 'owner' | 'agentId'>;
 const sampleKey = ({ owner, agentId }: AgentIdentity) => JSON.stringify([owner, agentId]);
+const MAX_TIMING_PROFILES = 1024;
 
 /** 准入需要的内核能力。 */
 export interface AdmissionRuntime {
@@ -52,7 +53,7 @@ export class Admission {
   slotBreaches = 0;
   /** Runs holding a slot now: when they were admitted and whose occupancy sample they feed. */
   private admitted = new Map<string, { at: number; agent: AgentIdentity }>();
-  /** Observed slot occupancy (ms) per owner+agent, newest last, at most 50 each. */
+  /** Recent executions, newest profile last; at most 50 observations per profile. */
   private occupancy = new Map<string, number[]>();
   /** Stored-duration fallback per owner+agent, refreshed at most every 5 s. */
   private storedDurations = new Map<string, { at: number; sample: number[] }>();
@@ -138,7 +139,14 @@ export class Admission {
     const sample = this.occupancy.get(key) ?? [];
     sample.push(Date.now() - held.at);
     if (sample.length > 50) sample.shift();
+    this.occupancy.delete(key);
     this.occupancy.set(key, sample);
+    if (this.occupancy.size > MAX_TIMING_PROFILES) {
+      const oldest = this.occupancy.keys().next().value!;
+      this.occupancy.delete(oldest);
+      // A prior fallback may predate the observations that just aged out.
+      this.storedDurations.delete(oldest);
+    }
   }
   /** Observed occupancy when there is enough of it; otherwise recent stored durations. */
   private sampleFor(agent: AgentIdentity, key: string): Sample {
@@ -149,7 +157,7 @@ export class Admission {
       return cached.sample.length ? cached.sample : observed;
     const stored = this.rt.store.recentDurations(agent.owner, agent.agentId);
     this.storedDurations.set(key, { at: Date.now(), sample: stored });
-    if (this.storedDurations.size > 1024)
+    if (this.storedDurations.size > MAX_TIMING_PROFILES)
       this.storedDurations.delete(this.storedDurations.keys().next().value!);
     return stored.length ? stored : observed;
   }

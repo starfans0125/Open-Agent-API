@@ -338,6 +338,9 @@ An overview shares that read across its queued rows. Estimates include the globa
 positions count only this owner, and a missing or no-longer-queued row does not block inspection.
 The fallback uses the same lower median, weighting shared sample arrays by occurrence instead
 of expanding them. A bounded rank scan covers large sets of distinct durations.
+The kernel keeps up to 1,024 observed owner/agent profiles with 50 timings each.
+Recent executions renew a profile, not status polling. Eviction falls back to recent
+durable run durations.
 `node dist/bench/queue-view.js` measures the status and overview routes with two fixture owners
 and a blocked slot, without a live model. Use
 `node --expose-gc dist/bench/queue-estimate-scale.js --mode distinct` to measure the pure
