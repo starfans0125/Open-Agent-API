@@ -1,4 +1,4 @@
-import type { StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { RunEvent } from '../core/contracts.js';
 
 type HistoryReader = {
@@ -6,7 +6,23 @@ type HistoryReader = {
 };
 
 const replayPayloads = new WeakMap<RunEvent, string>();
+const canonicalReplay = new WeakSet<RunEvent>();
 export const replayPayloadOf = (event: RunEvent) => replayPayloads.get(event);
+export const canonicalReplayPayloadOf = (event: RunEvent) =>
+  canonicalReplay.has(event) ? replayPayloads.get(event) : undefined;
+
+/** Mark only bytes written by our serializer; old rows and rewritten rows take the safe path. */
+export function installEventWireFormat(db: DatabaseSync) {
+  if (
+    !db
+      .prepare('PRAGMA table_info(events)')
+      .all()
+      .some((row) => row.name === 'wire_json')
+  )
+    db.exec('ALTER TABLE events ADD COLUMN wire_json INTEGER NOT NULL DEFAULT 0');
+  db.exec(`CREATE TRIGGER IF NOT EXISTS event_wire_reset AFTER UPDATE OF payload ON events
+    WHEN NEW.wire_json=1 BEGIN UPDATE events SET wire_json=0 WHERE id=NEW.id; END`);
+}
 
 export function readEventHistory(
   store: HistoryReader,
@@ -16,7 +32,13 @@ export function readEventHistory(
   replay = false,
 ): RunEvent[] {
   return store
-    .prepare('SELECT id,type,time,payload FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?')
+    .prepare(
+      'SELECT id,type,time,payload' +
+        (replay
+          ? ',CASE WHEN wire_json=1 AND length(CAST(payload AS BLOB))>=131072 THEN json_valid(payload) ELSE 0 END AS canonical'
+          : '') +
+        ' FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?',
+    )
     .all(runId, after, limit)
     .map((row) => {
       const head = { id: Number(row.id), runId, time: Number(row.time), type: String(row.type) };
@@ -30,6 +52,8 @@ export function readEventHistory(
         },
       };
       replayPayloads.set(event, payload);
+      if (row.canonical === 1 && !payload.includes('\n') && !payload.includes('\r'))
+        canonicalReplay.add(event);
       return event;
     });
 }

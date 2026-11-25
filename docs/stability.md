@@ -283,6 +283,10 @@ large encoded replay frame while it is queued only if the freshly read payload a
 identity match exactly. The cache is limited to four entries and 16 MiB per gateway,
 counting encoded frames and a conservative UTF-16 size for stored payload evidence.
 Each connection still checks its own authorization before replay.
+Add `--distinct-runs` to give every subscriber a different completed run, so the fixture
+cannot benefit from sharing a frame. For large native replay events, payloads marked at
+insertion as JSON-stringified can use their stored bytes after validation. Old events and
+events whose payload was changed use the normal parse and serialization path.
 Large SSE frames are split only at the HTTP write boundary, so the gateway can observe partial
 write progress without changing event IDs or payloads. A backpressured write or closing response
 with no queue progress for 30 seconds destroys the connection. A stream slot

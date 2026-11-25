@@ -218,13 +218,18 @@ test('v1 migration preserves output, events, usage and timestamps without replay
     old
       .prepare('INSERT INTO events(run_id,type,time,payload) VALUES(?,?,?,?)')
       .run(original.id, event.type, 1700, JSON.stringify(event.data));
-  const eventsBefore = old.prepare('SELECT * FROM events').all();
+  const eventRows = 'SELECT id,run_id,type,time,payload FROM events ORDER BY id';
+  const eventsBefore = old.prepare(eventRows).all();
   old.close();
   let store = new Store(root);
   try {
     assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 4);
     assert.deepEqual(store.run(original.id), { ...original, subject: 'legacy' });
-    assert.deepEqual(store.db.prepare('SELECT * FROM events').all(), eventsBefore);
+    assert.deepEqual(store.db.prepare(eventRows).all(), eventsBefore);
+    assert.equal(
+      store.db.prepare('SELECT count(*) AS n FROM events WHERE wire_json!=0').get()?.n,
+      0,
+    );
     assert.equal(
       JSON.parse(store.db.prepare('SELECT payload FROM runs').get()!.payload as string).output
         .length,
@@ -234,7 +239,7 @@ test('v1 migration preserves output, events, usage and timestamps without replay
     store.close();
     store = new Store(root);
     assert.deepEqual(store.run(original.id), { ...original, subject: 'legacy' });
-    assert.deepEqual(store.db.prepare('SELECT * FROM events').all(), eventsBefore);
+    assert.deepEqual(store.db.prepare(eventRows).all(), eventsBefore);
   } finally {
     store.close();
     await rm(root, { recursive: true, force: true });

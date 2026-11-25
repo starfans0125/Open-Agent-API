@@ -25,6 +25,71 @@ async function fixture() {
   return { s, run, add, eventAt };
 }
 
+test('canonical replay can avoid decoding while keeping exactly the normal native wire', async () => {
+  const { s, run, add, eventAt } = await fixture();
+  try {
+    const id = add(text + '\ud800\udc00\udfff');
+    const plain = s.store.history(run, id - 1, 1)[0]!;
+    const expected = `id: ${plain.id}\nevent: ${plain.type}\ndata: ${JSON.stringify(plain)}\n\n`;
+    const replay = eventAt(id);
+    assert.equal(
+      s.store.db.prepare('SELECT wire_json FROM events WHERE id=?').get(id)?.wire_json,
+      1,
+    );
+    Object.defineProperty(replay, 'data', {
+      get() {
+        assert.fail('Canonical replay should not rebuild the data object');
+      },
+    });
+    assert.equal(nativeEventWire(replay), expected);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('unmarked legacy JSON keeps its normal SSE encoding, including escaped values', async () => {
+  const { s, run, eventAt } = await fixture();
+  try {
+    const legacy = JSON.stringify({ text, count: 1, escaped: 'x' }, null, 2)
+      .replace('"count": 1', '"count": 1.00')
+      .replace('"escaped": "x"', '"escaped": "\\u0078"');
+    const id = Number(
+      s.store.db
+        .prepare('INSERT INTO events(run_id,type,time,payload) VALUES(?,?,?,?)')
+        .run(run, 'tool.progress', Date.now(), legacy).lastInsertRowid,
+    );
+    assert.equal(
+      s.store.db.prepare('SELECT wire_json FROM events WHERE id=?').get(id)?.wire_json,
+      0,
+    );
+    const event = s.store.history(run, id - 1, 1)[0]!;
+    assert.equal(
+      nativeEventWire(eventAt(id)),
+      `id: ${id}\nevent: tool.progress\ndata: ${JSON.stringify(event)}\n\n`,
+    );
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('a format marker cannot turn malformed stored JSON into an SSE frame', async () => {
+  const { s, run, add } = await fixture();
+  try {
+    const id = add(text);
+    s.store.db
+      .prepare('UPDATE events SET payload=? WHERE id=?')
+      .run('invalid private fixture ' + text, id);
+    s.store.db.prepare('UPDATE events SET wire_json=1 WHERE id=?').run(id);
+    const response = await s.request('GET', `/v1/runs/${run}/events?after=${id - 1}`);
+    assert.equal(response.statusCode, 200);
+    assert.match(response.body, /event: error/);
+    assert.match(response.body, /persistence_failed/);
+    assert.doesNotMatch(response.body, /invalid private fixture|event: tool\.progress/);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('native replay shares an exact active frame and drops it after the last lease', async () => {
   const { s, add, eventAt } = await fixture();
   try {
@@ -69,7 +134,11 @@ test('a changed stored payload with the same event ID cannot reuse the earlier f
       const changed = 'y' + text.slice(1);
       s.store.db
         .prepare('UPDATE events SET payload=? WHERE run_id=? AND id=?')
-        .run(JSON.stringify({ text: changed }), run, id);
+        .run(JSON.stringify({ text: changed }, null, 2), run, id);
+      assert.equal(
+        s.store.db.prepare('SELECT wire_json FROM events WHERE id=?').get(id)?.wire_json,
+        0,
+      );
       const current = eventAt(id);
       assert.equal(leaseNativeReplayWire(s.store, 'owner', current), undefined);
       assert.equal(Buffer.byteLength(nativeEventWire(current)), original.buffer.length);

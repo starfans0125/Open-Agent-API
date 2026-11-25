@@ -23,7 +23,7 @@ import {
   type SummaryRow,
 } from './run-snapshot.js';
 import { readRun } from './run-read.js';
-import { readEventHistory, readReplayPage } from './event-history.js';
+import { installEventWireFormat, readEventHistory, readReplayPage } from './event-history.js';
 import { installRunStateIndexes, runPendingActions, runStepCounts } from './run-state-rows.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
@@ -221,7 +221,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS agents (owner TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL REFERENCES bundles(digest), PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, idem TEXT, fingerprint TEXT, subject TEXT, UNIQUE(owner,idem));
       CREATE UNIQUE INDEX IF NOT EXISTS active_session ON runs(owner,session_id) WHERE status IN ('queued','in_progress','requires_action');
-      CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), type TEXT NOT NULL, time INTEGER NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), type TEXT NOT NULL, time INTEGER NOT NULL, payload TEXT NOT NULL, wire_json INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS event_run ON events(run_id,id);
       CREATE INDEX IF NOT EXISTS run_retention_session ON runs(session_id,owner);
       CREATE INDEX IF NOT EXISTS event_reconciliation ON events(run_id,id) WHERE type='step.reconciled';
@@ -243,6 +243,7 @@ export class Store {
         CREATE INDEX IF NOT EXISTS node_policy_owner ON node_policy_events(owner,node_id,id);
         CREATE TABLE IF NOT EXISTS memories (${MEMORY_COLUMNS});`);
       this.migrateSubjects();
+      installEventWireFormat(this.db);
       const previousInputs = installInputJournal(this.db);
       installUploadBudget(this.db, !!options.cappedUploads);
       installArtifactOrigins(this.db);
@@ -1213,12 +1214,9 @@ export class Store {
     );
   }
   private insertEvent(runId: string, spec: EventInput, time = Date.now()): RunEvent {
-    const res = this.prepare('INSERT INTO events(run_id,type,time,payload) VALUES(?,?,?,?)').run(
-      runId,
-      spec.type,
-      time,
-      JSON.stringify(spec.data),
-    );
+    const res = this.prepare(
+      'INSERT INTO events(run_id,type,time,payload,wire_json) VALUES(?,?,?,?,1)',
+    ).run(runId, spec.type, time, JSON.stringify(spec.data));
     if (!res.changes) throw new Fault('persistence_failed', 'The run event was not recorded.', 500);
     return { id: Number(res.lastInsertRowid), runId, type: spec.type, time, data: spec.data };
   }

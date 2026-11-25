@@ -1,5 +1,5 @@
 import type { RunEvent } from '../core/contracts.js';
-import { replayPayloadOf } from '../store/event-history.js';
+import { canonicalReplayPayloadOf, replayPayloadOf } from '../store/event-history.js';
 import type { Store } from '../store/store.js';
 import type { openEventStream } from './streams.js';
 
@@ -18,8 +18,15 @@ type Entry = {
 type Cache = { entries: Map<number, Entry>; weight: number };
 const caches = new WeakMap<Store, Cache>();
 
-export const nativeEventWire = (event: RunEvent) =>
-  `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+export function nativeEventWire(event: RunEvent) {
+  const payload = canonicalReplayPayloadOf(event);
+  const { id, runId, type, time } = event;
+  const data =
+    payload === undefined
+      ? JSON.stringify(event)
+      : JSON.stringify({ id, runId, time, type }).slice(0, -1) + ',"data":' + payload + '}';
+  return `id: ${id}\nevent: ${type}\ndata: ${data}\n\n`;
+}
 
 export function writeNativeReplay(
   store: Store,

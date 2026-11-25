@@ -6,9 +6,9 @@ import type { EventInput } from './output.js';
 const statements = Array.from(
   { length: 9 },
   (_, power) =>
-    'INSERT INTO events(run_id,type,time,payload) VALUES ' +
+    'INSERT INTO events(run_id,type,time,payload,wire_json) VALUES ' +
     Array(2 ** power)
-      .fill('($id,?,$time,?)')
+      .fill('($id,?,$time,?,1)')
       .join(','),
 );
 export function insertOutputBatch(

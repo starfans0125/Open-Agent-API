@@ -11,17 +11,23 @@ const delta = (end: Memory, start: Memory) =>
   Object.fromEntries(fields.map((field) => [field, end[field] - start[field]]));
 
 /** Local fixture instrumentation only; production calls are not patched. */
-export function profileSseMemory(run: string) {
+export function profileSseMemory(runs: ReadonlySet<string>) {
   const gc = global.gc;
   assert.ok(gc, 'Run the benchmark with node --expose-gc for --profile-memory');
   gc();
   const baseline = memory();
   const peak = { ...baseline };
-  const sample = () => {
+  const stagePeaks = new Map<string, Memory>();
+  const sample = (stage?: string) => {
     const current = memory();
     for (const field of fields) peak[field] = Math.max(peak[field], current[field]);
+    if (stage) {
+      const previous = stagePeaks.get(stage) ?? { ...baseline };
+      for (const field of fields) previous[field] = Math.max(previous[field], current[field]);
+      stagePeaks.set(stage, previous);
+    }
   };
-  const timer = setInterval(sample, 10);
+  const timer = setInterval(() => sample(), 10);
   const stringify = JSON.stringify;
   const from = Buffer.from;
   let stringifyMs = 0;
@@ -31,12 +37,19 @@ export function profileSseMemory(run: string) {
   let writeCalls = 0;
   let writeMs = 0;
   JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
-    if (!value || typeof value !== 'object' || !('runId' in value) || value.runId !== run)
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('runId' in value) ||
+      typeof value.runId !== 'string' ||
+      !runs.has(value.runId)
+    )
       return Reflect.apply(stringify, JSON, [value, ...rest]);
     const at = performance.now();
     const result = Reflect.apply(stringify, JSON, [value, ...rest]);
     stringifyMs += performance.now() - at;
     serializedEvents++;
+    if (typeof result === 'string' && result.length >= 128 * 1024) sample('serialized_frame');
     return result;
   }) as typeof JSON.stringify;
   Buffer.from = ((value: unknown, ...rest: unknown[]) => {
@@ -46,6 +59,7 @@ export function profileSseMemory(run: string) {
     const result = Reflect.apply(from, Buffer, [value, ...rest]);
     fullFrameBufferMs += performance.now() - at;
     fullFrameBufferBytes += result.byteLength;
+    sample('encoded_buffer');
     return result;
   }) as typeof Buffer.from;
   const dispose = () => {
@@ -54,6 +68,9 @@ export function profileSseMemory(run: string) {
     Buffer.from = from;
   };
   return {
+    observeHistory() {
+      sample('history_page');
+    },
     observeWrite(ms: number) {
       writeCalls++;
       writeMs += ms;
@@ -64,6 +81,9 @@ export function profileSseMemory(run: string) {
       gc();
       return {
         sampled_peak_delta_bytes: delta(peak, baseline),
+        phase_sampled_peak_delta_bytes: Object.fromEntries(
+          [...stagePeaks].map(([phase, value]) => [phase, delta(value, baseline)]),
+        ),
         paused_after_gc_delta_bytes: delta(memory(), baseline),
         encoding: {
           serialized_events: serializedEvents,
