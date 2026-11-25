@@ -90,6 +90,8 @@ export function registerOverviewRoutes(app: FastifyInstance, deps: OverviewRoute
     const etag = overviewEtag(revision, p, baseUrl);
     reply.header('ETag', etag);
     if (etagMatches(req.headers['if-none-match'], etag)) return reply.code(304).send();
+    const recentRuns = store.summaries(p.owner, p.agents, 12, visibleSubject(p));
+    const queues = kernel.queueInsights(p.owner, recentRuns);
     return {
       protocol: 'oaa/1',
       revision,
@@ -103,8 +105,8 @@ export function registerOverviewRoutes(app: FastifyInstance, deps: OverviewRoute
       }),
       nodes,
       // Recomputed per full response so active runs report a current elapsed_ms.
-      runs: store.summaries(p.owner, p.agents, 12, visibleSubject(p)).map((r) => {
-        const queue = kernel.queueInsight(r.id, p.owner, r.status);
+      runs: recentRuns.map((r) => {
+        const queue = queues.get(r.id);
         return {
           id: r.id,
           agent: r.agent,

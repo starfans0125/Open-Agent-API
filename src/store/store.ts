@@ -759,8 +759,20 @@ export class Store {
       this.prepare('SELECT coalesce(max(id),0) AS id FROM events WHERE run_id=?').get(runId)!.id,
     );
   }
-  ownerOfRun(runId: string): string | undefined {
-    return this.ownerOf(runId);
+  /** The advisory queue view needs identities, never another run's saved input or output. */
+  queuedRunIdentities(ids: readonly string[]): Map<string, Pick<Run, 'owner' | 'agentId'>> {
+    const identities = new Map<string, Pick<Run, 'owner' | 'agentId'>>();
+    if (!ids.length) return identities;
+    const read = this.prepare(
+      `SELECT r.id,r.owner,r.agent_id FROM json_each(?) AS queued
+       CROSS JOIN runs r ON r.id=queued.value WHERE r.status='queued'`,
+    );
+    for (let offset = 0; offset < ids.length; offset += 256) {
+      for (const row of read.all(JSON.stringify(ids.slice(offset, offset + 256)))) {
+        identities.set(String(row.id), { owner: String(row.owner), agentId: String(row.agent_id) });
+      }
+    }
+    return identities;
   }
   /** Median end-to-end duration of the owner's recent completed runs, or null without history. */
   /**

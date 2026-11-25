@@ -16,6 +16,9 @@ import { estimateStart, type Sample } from './queue-estimate.js';
 import { terminalEventType } from './run-state.js';
 import type { KernelLimits, QueueInsight } from './types.js';
 
+type AgentIdentity = Pick<Run, 'owner' | 'agentId'>;
+const sampleKey = ({ owner, agentId }: AgentIdentity) => JSON.stringify([owner, agentId]);
+
 /** 准入需要的内核能力。 */
 export interface AdmissionRuntime {
   readonly store: Store;
@@ -48,12 +51,11 @@ export class Admission {
   private reclaimWaiters: (() => void)[] = [];
   slotBreaches = 0;
   /** Runs holding a slot now: when they were admitted and whose occupancy sample they feed. */
-  private admitted = new Map<string, { at: number; key: string }>();
+  private admitted = new Map<string, { at: number; agent: AgentIdentity }>();
   /** Observed slot occupancy (ms) per owner+agent, newest last, at most 50 each. */
   private occupancy = new Map<string, number[]>();
   /** Stored-duration fallback per owner+agent, refreshed at most every 5 s. */
   private storedDurations = new Map<string, { at: number; sample: number[] }>();
-  private runKeys = new Map<string, string>();
   readonly wakes: ParkedWakes;
   constructor(private readonly rt: AdmissionRuntime) {
     this.wakes = new ParkedWakes(rt.store, {
@@ -127,36 +129,25 @@ export class Admission {
       signal.addEventListener('abort', onAbort, { once: true });
     });
   }
-  /** Owner + agent of a run, memoized (neither changes for a run). */
-  private runKey(runId: string, run?: Run): string {
-    let key = this.runKeys.get(runId);
-    if (key === undefined) {
-      const r = run ?? this.rt.store.run(runId);
-      key = `${r.owner}\n${r.agentId}`;
-      this.runKeys.set(runId, key);
-      if (this.runKeys.size > 4096) this.runKeys.delete(this.runKeys.keys().next().value!);
-    }
-    return key;
-  }
   /** A run left its slot (finished, parked or yielded): remember how long it held it. */
   private recordOccupancy(runId: string): void {
     const held = this.admitted.get(runId);
     if (!held) return;
     this.admitted.delete(runId);
-    const sample = this.occupancy.get(held.key) ?? [];
+    const key = sampleKey(held.agent);
+    const sample = this.occupancy.get(key) ?? [];
     sample.push(Date.now() - held.at);
     if (sample.length > 50) sample.shift();
-    this.occupancy.set(held.key, sample);
+    this.occupancy.set(key, sample);
   }
   /** Observed occupancy when there is enough of it; otherwise recent stored durations. */
-  private sampleFor(key: string): Sample {
+  private sampleFor(agent: AgentIdentity, key: string): Sample {
     const observed = this.occupancy.get(key) ?? [];
     if (observed.length >= 5) return observed;
     const cached = this.storedDurations.get(key);
     if (cached && Date.now() - cached.at < 5_000)
       return cached.sample.length ? cached.sample : observed;
-    const [owner, agent] = key.split('\n') as [string, string];
-    const stored = this.rt.store.recentDurations(owner, agent);
+    const stored = this.rt.store.recentDurations(agent.owner, agent.agentId);
     this.storedDurations.set(key, { at: Date.now(), sample: stored });
     if (this.storedDurations.size > 1024)
       this.storedDurations.delete(this.storedDurations.keys().next().value!);
@@ -169,33 +160,75 @@ export class Admission {
    * (see queue-estimate.ts) or a node execution estimate, not a commitment.
    */
   queueInsight(runId: string, owner: string, status: Run['status']): QueueInsight | undefined {
-    if (status === 'in_progress') return this.rt.hub.waiting(runId, owner);
-    if (status !== 'queued') return undefined;
-    const index = this.queue.indexOf(runId);
-    if (index === -1)
-      return { position: null, ahead: null, reason: 'unknown', estimated_start_ms: null };
-    let ahead = 0;
-    for (let i = 0; i < index; i++) if (this.rt.store.ownerOfRun(this.queue[i]!) === owner) ahead++;
-    const recorded = this.rt.store.queueReason(runId);
-    const reason =
-      recorded === 'fairness'
-        ? 'fairness'
-        : recorded === 'approval_resolved'
-          ? 'approval'
-          : 'admission';
-    // Slot simulation: running work frees its slot after its expected residual time; each run
-    // ahead (any owner: global order decides the wait) takes the earliest slot for its own agent's
-    // typical occupancy. Only the resulting duration is exposed, never other owners' counts.
+    return this.queueInsights(owner, [{ id: runId, status }]).get(runId);
+  }
+
+  queueInsights(owner: string, targets: readonly Pick<Run, 'id' | 'status'>[]) {
+    const result = new Map<string, QueueInsight>();
+    const atPosition = new Set<number>();
+    let last = -1;
+    for (const { id, status } of targets) {
+      if (status === 'in_progress') {
+        const waiting = this.rt.hub.waiting(id, owner);
+        if (waiting) result.set(id, waiting);
+      } else if (status === 'queued') {
+        const index = this.queue.indexOf(id);
+        if (index === -1)
+          result.set(id, {
+            position: null,
+            ahead: null,
+            reason: 'unknown',
+            estimated_start_ms: null,
+          });
+        else {
+          atPosition.add(index);
+          last = Math.max(last, index);
+        }
+      }
+    }
+    if (last < 0) return result;
+    const queue = this.queue.slice(0, last + 1);
+    const identities = this.rt.store.queuedRunIdentities(queue.slice(0, last));
+    const samples = new Map<string, Sample>();
+    const sample = (agent: AgentIdentity) => {
+      const key = sampleKey(agent);
+      let value = samples.get(key);
+      if (value === undefined) {
+        value = this.sampleFor(agent, key);
+        samples.set(key, value);
+      }
+      return value;
+    };
     const now = Date.now();
-    const estimate = estimateStart({
-      slots: Math.max(1, this.rt.limits.maxActiveRuns),
-      active: [...this.admitted.values()].map((a) => ({
-        sample: this.sampleFor(a.key),
-        elapsed: now - a.at,
-      })),
-      ahead: this.queue.slice(0, index).map((id) => this.sampleFor(this.runKey(id))),
-    });
-    return { position: ahead + 1, ahead, reason, estimated_start_ms: estimate };
+    const active = [...this.admitted.values()].map((a) => ({
+      sample: sample(a.agent),
+      elapsed: now - a.at,
+    }));
+    const ahead: Sample[] = [];
+    let sameOwner = 0;
+    for (const [index, id] of queue.entries()) {
+      if (atPosition.has(index)) {
+        const recorded = this.rt.store.queueReason(id);
+        result.set(id, {
+          position: sameOwner + 1,
+          ahead: sameOwner,
+          reason:
+            recorded === 'fairness'
+              ? 'fairness'
+              : recorded === 'approval_resolved'
+                ? 'approval'
+                : 'admission',
+          estimated_start_ms: estimateStart({ slots: this.rt.limits.maxActiveRuns, active, ahead }),
+        });
+      }
+      // Global order informs the estimate, but only same-owner positions are returned.
+      const identity = identities.get(id);
+      if (identity) {
+        if (identity.owner === owner) sameOwner++;
+        ahead.push(sample(identity));
+      }
+    }
+    return result;
   }
   pump(): void {
     // 等完委托、等空位领回运行槽的父运行先于排队的新运行。
@@ -245,8 +278,10 @@ export class Admission {
       }
       this.clearParked(runId);
       this.active++;
-      const key = this.runKey(runId, queuedRun);
-      this.admitted.set(runId, { at: Date.now(), key });
+      this.admitted.set(runId, {
+        at: Date.now(),
+        agent: { owner: queuedRun.owner, agentId: queuedRun.agentId },
+      });
       const p = this.rt.execute(queuedRun, bundle).finally(() => {
         this.active--;
         if (this.tasks.get(runId) === p) this.tasks.delete(runId);

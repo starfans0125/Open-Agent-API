@@ -138,6 +138,9 @@ export class Kernel {
   queueInsight(runId: string, owner: string, status: Run['status']): QueueInsight | undefined {
     return this.admission.queueInsight(runId, owner, status);
   }
+  queueInsights(owner: string, runs: readonly Pick<Run, 'id' | 'status'>[]) {
+    return this.admission.queueInsights(owner, runs);
+  }
   authorize(principal: Principal, agentId: string, scope: string): void {
     authorize(principal, agentId, scope);
   }
