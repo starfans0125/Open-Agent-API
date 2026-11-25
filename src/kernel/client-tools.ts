@@ -21,6 +21,7 @@ import type {
 } from '../core/contracts.js';
 import { capabilitySchema, terminal, visibleSubject } from '../core/contracts.js';
 import { JsonSchemas } from '../core/schemas.js';
+import { AbortableWait } from '../core/abortable-wait.js';
 import { findStepApproval, pendingApprovalIds } from '../store/approval-rows.js';
 import { ApprovalSuspension } from '../core/suspension.js';
 import { Fault, boundedJson, checkAbort, id } from '../core/util.js';
@@ -272,7 +273,7 @@ const agentAbandoned = 'The agent abandoned this caller tool call.';
 const relayId = (value: unknown) =>
   typeof value === 'string' && value ? value.slice(0, 160) : undefined;
 
-type CallerOpening = { cancelled: boolean; ready: Promise<void>; registered: () => void };
+type CallerOpening = { cancelled: boolean; ready: () => Promise<void>; registered: () => void };
 
 /** A cancel can arrive while output or the durable action opening is still queued. */
 export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
@@ -285,9 +286,10 @@ export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
       if (opening.has(key))
         throw new Fault('invalid_protocol', 'Duplicate caller relay call ID.', 502);
       const ready = Promise.withResolvers<void>();
+      let observer: AbortableWait<void> | undefined;
       const scope: CallerOpening = {
         cancelled: false,
-        ready: ready.promise,
+        ready: () => (observer ??= new AbortableWait(ready.promise)).wait(signal),
         registered: () => {
           if (opening.get(key) === scope) opening.delete(key);
           ready.resolve();
@@ -305,7 +307,7 @@ export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
       const scope = key ? opening.get(key) : undefined;
       if (scope) scope.cancelled = true;
       return async () => {
-        if (scope) await scope.ready;
+        if (scope) await scope.ready();
         checkAbort(signal);
         if (key) await abandon(key);
         return {};
@@ -358,7 +360,7 @@ export async function awaitCallerTool(
     status: 'pending',
     arguments: arguments_,
   });
-  if (opened) await opened;
+  if (opened) await new AbortableWait(opened).wait(signal);
   opening?.registered();
   checkAbort(signal);
   if (!opening?.cancelled) announceAwaiting(store, run.id);
@@ -371,6 +373,12 @@ export async function awaitCallerTool(
       store.events.off(`approval:${approval.id}`, check);
       signal.removeEventListener('abort', check);
     };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
     const check = () => {
       if (settled) return;
       try {
@@ -380,14 +388,9 @@ export async function awaitCallerTool(
           if (waiting !== issue) {
             waiting = issue;
             clearTimeout(timer);
-            void issue.settlement.then((state) => {
-              if (settled) return;
-              if (state === 'stopped') {
-                settled = true;
-                cleanup();
-                reject(issue);
-              } else check();
-            });
+            void issue
+              .wait(signal)
+              .then((state) => (state === 'stopped' ? fail(issue) : check()), fail);
           }
           return;
         }
@@ -421,9 +424,7 @@ export async function awaitCallerTool(
           },
         );
       } catch (error) {
-        settled = true;
-        cleanup();
-        reject(error);
+        fail(error);
       }
     };
     // 计时器可能比 `Date.now()` 早到（单调时钟与墙上时钟不同步）：没到期就重新计时，不能停住。

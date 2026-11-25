@@ -428,6 +428,73 @@ for (const rollback of [false, true])
     }
   });
 
+test('acp bridge: an unconfirmed cancellation does not keep the local relay alive after a run stop', async (t) => {
+  const s = await acpSetup({ approvalTimeoutMs: 60_000 });
+  t.after(() => s.cleanup());
+  const gate = path.join(s.dir, 'disconnect-without-readback');
+  const first = await chat(s, {
+    messages: [
+      user(script([[edit('a.ts'), edit('b.ts')]], { disconnectWhenFile: gate, holdMs: 30_000 })),
+    ],
+  });
+  assert.equal(first.statusCode, 200, first.body);
+  const id = String(first.headers['x-run-id']);
+  await waitFor(() => s.store.approvals(id).length === 2);
+  const db = s.store.db;
+  const exec = db.exec.bind(db);
+  const prepare = s.store.prepare.bind(s.store);
+  let touched = false,
+    lost = false,
+    readable = false;
+  db.function('mark_stop_abandon', () => {
+    touched = true;
+    return 1;
+  });
+  db.exec(`CREATE TEMP TRIGGER stop_abandon_ack AFTER UPDATE ON approvals
+    WHEN json_extract(NEW.payload,'$.response.abandoned')=1
+      AND json_extract(OLD.payload,'$.status')='pending'
+    BEGIN SELECT mark_stop_abandon(); END`);
+  t.mock.method(db, 'exec', (sql: string) => {
+    exec(sql);
+    if (sql === 'COMMIT' && touched && !lost) {
+      lost = true;
+      touched = false;
+      throw Object.assign(new Error('fixture lost the cancellation commit acknowledgement'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    }
+    if (sql === 'ROLLBACK') touched = false;
+  });
+  t.mock.method(s.store, 'prepare', (sql: string) => {
+    if (lost && !readable && sql.startsWith('SELECT 1 AS terminal_confirmed'))
+      throw new Error('fixture cannot read the cancellation receipt yet');
+    return prepare(sql);
+  });
+  try {
+    await writeFile(gate, '');
+    await waitFor(() => s.store.terminalPublications.issue(id)?.boundary === 'caller');
+    const held = s.store.terminalPublications.issue(id)!;
+    const stopped = await s.request('POST', `/v1/responses/${id}/cancel`);
+    assert.equal(stopped.statusCode, 409, stopped.body);
+    assert.equal(stopped.json().error.code, 'effect_outcome_unknown');
+    await assertClean(s, id);
+    assert.equal(
+      s.store.terminalPublications.issue(id),
+      held,
+      'stopping the relay must not discard readback',
+    );
+    assert.ok(!eventTypes(s, id).includes('response.completed'));
+    readable = true;
+    assert.equal(await held.settlement, 'committed');
+    const final = await s.kernel.wait(id, false, AbortSignal.timeout(5_000));
+    assert.notEqual(final.status, 'completed');
+    assert.equal(s.store.approvals(id).filter((a) => a.status === 'expired').length, 2);
+  } finally {
+    readable = true;
+  }
+});
+
 test('acp bridge: a single cancellation arriving before durable opening keeps the sibling live', async (t) => {
   const s = await acpSetup();
   t.after(() => s.cleanup());

@@ -1,4 +1,5 @@
 import type { Run } from '../core/contracts.js';
+import { checkAbort } from '../core/util.js';
 import { runActionScope } from '../store/action-writes.js';
 import { findPendingRelayApproval } from '../store/approval-rows.js';
 import type { Store } from '../store/store.js';
@@ -8,6 +9,7 @@ import { callerAction } from './caller-handoff.js';
 const MAX_BATCH = 32;
 
 async function abandonPending(store: Store, run: Run, ids: readonly string[], signal: AbortSignal) {
+  checkAbort(signal);
   const actions = ids
     .map((id) => findPendingRelayApproval(store, run.id, run.owner, id))
     .filter((action) => action !== undefined);
@@ -36,7 +38,7 @@ async function abandonPending(store: Store, run: Run, ids: readonly string[], si
       if (
         !(error instanceof PendingTerminalCommit) ||
         !isActionBoundary(error.boundary) ||
-        (await error.settlement) === 'stopped'
+        (await error.wait(signal)) === 'stopped'
       )
         throw error;
     }

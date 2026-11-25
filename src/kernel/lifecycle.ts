@@ -121,6 +121,7 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
     boundary === 'start' ||
     boundary === 'model' ||
     boundary === 'output' ||
+    boundary === 'caller' ||
     boundary === 'opening' ||
     boundary === 'suspension'
   )

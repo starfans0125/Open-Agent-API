@@ -57,7 +57,7 @@ export async function completeCallerStep(
     check();
     return native ? verifyNativeReturn(store, run, original.raw)?.then(check) : undefined;
   };
-  if (native) await afterRegistration(store.terminalPublications, run.id, verify, true);
+  if (native) await afterRegistration(store.terminalPublications, run.id, verify, true, signal);
   await afterRegistration(
     store.terminalPublications,
     run.id,
@@ -77,9 +77,10 @@ export async function completeCallerStep(
         },
       ),
     native,
+    signal,
   );
   // Synchronous step or summary observers can cancel or replace a result before the adapter receives it.
-  await afterRegistration(store.terminalPublications, run.id, verify, native);
+  await afterRegistration(store.terminalPublications, run.id, verify, native, signal);
   return { value, raw: original.raw };
 }
 /** An expiry and a return can wait for the same SQLite writer. Re-read before failing the step. */

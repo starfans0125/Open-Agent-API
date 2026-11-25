@@ -1,6 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
-import { Fault } from '../core/util.js';
+import { Fault, checkAbort } from '../core/util.js';
+import { AbortableWait } from '../core/abortable-wait.js';
 import { UnconfirmedRunCommit } from './run-creation.js';
 import {
   checkpointProof,
@@ -22,13 +23,14 @@ export function afterRegistration(
   run: string,
   write: () => void | Promise<void>,
   allActions = false,
+  signal?: AbortSignal,
 ): void | Promise<void> {
   const pending = (issue: unknown): issue is PendingTerminalCommit =>
     issue instanceof PendingTerminalCommit &&
     issue.runId === run &&
     (allActions ? isActionBoundary(issue.boundary) : isRegistrationBoundary(issue.boundary));
   const wait = (issue: PendingTerminalCommit): Promise<void> =>
-    issue.settlement.then((state) => {
+    (signal ? issue.wait(signal) : issue.settlement).then((state) => {
       if (state === 'stopped') throw issue;
       return attempt();
     });
@@ -37,6 +39,7 @@ export function afterRegistration(
     throw e;
   };
   const attempt = (): void | Promise<void> => {
+    if (signal) checkAbort(signal);
     const issue = store.issue(run);
     if (pending(issue)) return wait(issue);
     try {
@@ -52,12 +55,17 @@ export const isActionBoundary = (boundary: PendingTerminalCommit['boundary'] | u
   boundary === 'decision' || boundary === 'caller' || isRegistrationBoundary(boundary);
 export const terminalNotice = (id: string) => 'terminal-unconfirmed:' + id;
 export class PendingTerminalCommit extends UnconfirmedRunCommit {
+  private observer?: AbortableWait<Outcome>;
   constructor(
     id: string,
     readonly settlement: Promise<Outcome>,
     readonly boundary: 'terminal' | CheckpointBoundary | 'detached' = 'terminal',
   ) {
     super(id);
+  }
+
+  wait(signal: AbortSignal): Promise<Outcome> {
+    return (this.observer ??= new AbortableWait(this.settlement)).wait(signal);
   }
 }
 type Receipt = {
