@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 import { z } from 'zod';
 import { gatewaySchema, workerSchema, type GatewayConfig } from '../config/config.js';
 import { discoverAcpAgents, discoveredAdapterEntry } from '../config/agent-presets.js';
@@ -11,7 +10,8 @@ import type { NodeHub } from '../fabric/network.js';
 import type { Catalog } from './catalog.js';
 import type { Principal } from '../core/contracts.js';
 import { bi, requestLocale } from '../core/locale.js';
-import { Fault, writePrivate } from '../core/util.js';
+import { Fault } from '../core/util.js';
+import { replaceProfileConfig } from '../config/profile-update.js';
 import { providerStatuses } from '../providers/provider-status.js';
 import {
   checkLocalBackend,
@@ -202,7 +202,8 @@ export function registerLocalBackendRoutes(
       const entry = workerSchema.shape.adapters.parse({ [id]: raw })[id]!;
       if (options.configFile) {
         // 与 `oaa doctor --write` 相同：以停用状态写入配置文件，启用状态记在数据库里。
-        const file = JSON.parse(await readFile(options.configFile, 'utf8')) as {
+        const original = await readFile(options.configFile, 'utf8');
+        const file = JSON.parse(original) as {
           localWorker?: { adapters?: Record<string, unknown> };
         };
         if (!file.localWorker)
@@ -218,9 +219,9 @@ export function registerLocalBackendRoutes(
         if (!Object.hasOwn(adapters, id)) {
           adapters[id] = raw;
           gatewaySchema.parse(file);
-          await writePrivate(
-            path.dirname(options.configFile),
-            path.basename(options.configFile),
+          await replaceProfileConfig(
+            options.configFile,
+            original,
             JSON.stringify(file, null, 2) + '\n',
           );
         }

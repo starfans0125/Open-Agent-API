@@ -11,7 +11,8 @@ import { discoverAcpAgents, discoveredAdapterEntry } from '../config/agent-prese
 import { exposureHint } from '../config/security-profile.js';
 import { gatewaySchema, loadConfig } from '../config/config.js';
 import { pick } from '../core/locale.js';
-import { Fault, writePrivate } from '../core/util.js';
+import { Fault } from '../core/util.js';
+import { replaceProfileConfig } from '../config/profile-update.js';
 import { claudeSdkStatus } from '../engines/claude-sdk.js';
 import { CLI_TEXT } from './cli-text.js';
 
@@ -73,7 +74,8 @@ export async function doctorReport(file: string, write: boolean): Promise<Record
   let written: string[] | undefined;
   if (write) {
     if (!loaded?.localWorker) throw new Fault('worker_required', CLI_TEXT.doctorWriteNeedsWorker);
-    const raw = JSON.parse(await readFile(file, 'utf8')) as {
+    const original = await readFile(file, 'utf8');
+    const raw = JSON.parse(original) as {
       localWorker: { adapters?: Record<string, unknown> };
     };
     const adapters = (raw.localWorker.adapters ??= {});
@@ -85,11 +87,7 @@ export async function doctorReport(file: string, write: boolean): Promise<Record
     }
     if (written.length) {
       gatewaySchema.parse(raw);
-      await writePrivate(
-        path.dirname(file),
-        path.basename(file),
-        JSON.stringify(raw, null, 2) + '\n',
-      );
+      await replaceProfileConfig(file, original, JSON.stringify(raw, null, 2) + '\n');
     }
   }
   return {

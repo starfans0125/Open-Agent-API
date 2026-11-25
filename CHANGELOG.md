@@ -5,6 +5,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 ## Unreleased
 
 - After an interrupted first setup, `oaa init` can finish with the original private owner key. It refuses unsafe or incomplete keys and never overwrites an existing configuration or issues a replacement key for it.
+- Desktop startup, quickstart, model connection and local backend configuration now stage edits before replacing the profile. A failed write keeps the previous configuration; competing OAA writers reject stale edits rather than silently overwriting them.
 
 ## 0.0.72 (2026-11-24)
 

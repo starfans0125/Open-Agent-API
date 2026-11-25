@@ -6,7 +6,8 @@
  * print the model and a curl line. It never calls a paid model; `--test` sends one minimal request
  * through the gateway, and only for loopback endpoints.
  */
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
+import { replaceProfileConfig } from '../config/profile-update.js';
 import path from 'node:path';
 import { loadConfig, providerSchema, type GatewayConfig } from '../config/config.js';
 import { bi, pick, processLocale, type Locale } from '../core/locale.js';
@@ -280,15 +281,14 @@ export async function connectModel(o: ModelConnectOptions): Promise<void> {
   const { preset, name, agentId, baseUrl } = resolveTarget(o, t);
   const keyFile = o.keyFile ? await checkKeyFile(o.keyFile) : undefined;
   const file = path.join(path.resolve(o.dir), 'config.json');
-  const raw = JSON.parse(
-    await readFile(file, 'utf8').catch(() => {
-      throw new Fault(
-        'not_running',
-        bi(`没有 ${file}。先运行 oaa quickstart。`, `No ${file}. Run oaa quickstart first.`),
-        404,
-      );
-    }),
-  ) as RawConfig;
+  const original = await readFile(file, 'utf8').catch(() => {
+    throw new Fault(
+      'not_running',
+      bi(`没有 ${file}。先运行 oaa quickstart。`, `No ${file}. Run oaa quickstart first.`),
+      404,
+    );
+  });
+  const raw = JSON.parse(original) as RawConfig;
 
   // A conflicting provider of the same name is refused before anything is probed or written.
   const entry = presetProviderEntry(preset, { baseUrl, keyEnv: o.keyEnv, keyFile });
@@ -327,7 +327,9 @@ export async function connectModel(o: ModelConnectOptions): Promise<void> {
     );
   else {
     providers[name] = entry;
-    await writeFile(file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+    await replaceProfileConfig(file, original, JSON.stringify(raw, null, 2) + '\n', {
+      allowSymlink: true,
+    });
     changed = true;
     out(
       t(

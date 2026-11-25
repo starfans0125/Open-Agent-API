@@ -323,6 +323,7 @@ const ROWS: Row[] = [
   ['insecure_endpoint', 400, 'node', _, '远程端点必须使用 TLS 且不得包含凭据'],
   ['invalid_credential', 500, 'node', _, '服务或节点令牌少于 24 个字符（配置错误）'],
   ['profile_key_conflict', 409, 'node', _, '无法确认首次初始化遗留的管理员密钥完整且私有', '保留现有密钥和数据目录，检查所有者和权限，或选用新的私有目录'],
+  ['profile_config_conflict', 409, 'node', _, '配置已更改、写入冲突或不能保留原有权限', '重新读取当前配置与权限，再重试修改；不要删除写入保护文件'],
   ['key_not_found', 404, 'node', _, '该 owner 下找不到 API 密钥'],
   ['node_authentication_denied', null, 'node', _, 'worker 侧：网关拒绝节点凭据，停止重连'],
   ['node_connection_failed', null, 'node', _, 'worker 侧：连接网关失败'],

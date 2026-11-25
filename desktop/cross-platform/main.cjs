@@ -18,6 +18,7 @@ const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const net = require('node:net');
 const { spawn, execFileSync } = require('node:child_process');
 const strings = require('./strings.cjs');
@@ -331,8 +332,10 @@ async function bootstrap() {
 
   const configFile = path.join(data, 'config.json');
   let config = null;
+  let configText;
   try {
-    config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+    configText = await fs.readFile(configFile, 'utf8');
+    config = JSON.parse(configText);
   } catch (error) {
     if (error.code !== 'ENOENT') {
       throw new StartupProblemError({ kind: 'configUnavailable', dir: data });
@@ -346,7 +349,8 @@ async function bootstrap() {
     }
     await cli(['init', '--dir', data]);
     try {
-      config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+      configText = await fs.readFile(configFile, 'utf8');
+      config = JSON.parse(configText);
     } catch {
       throw new StartupProblemError({ kind: 'configUnavailable', dir: data });
     }
@@ -370,7 +374,12 @@ async function bootstrap() {
   });
   if (patch.modified) {
     config = patch.json;
-    await fs.writeFile(configFile, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    const { replaceProfileConfig } = await import(
+      pathToFileURL(path.join(root, 'dist/src/config/profile-update.js')).href
+    );
+    await replaceProfileConfig(configFile, configText, `${JSON.stringify(config, null, 2)}\n`, {
+      allowSymlink: true,
+    });
   }
 
   origin = localConfiguration(config);

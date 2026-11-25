@@ -980,6 +980,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `insecure_endpoint` | 400 | Remote endpoints must use TLS and must not contain credentials |
 | `invalid_credential` | 500 | A service or node token is shorter than 24 characters (configuration error) |
 | `profile_key_conflict` | 409 | First setup cannot verify a pre-existing owner key; the key is not replaced |
+| `profile_config_conflict` | 409 | The configuration changed, another writer is busy, or the original protections cannot be preserved; reload before retrying |
 | `key_not_found` | 404 | No API key with that ID exists for this owner |
 | `node_authentication_denied` | — | Worker side: the gateway rejected the node credential; reconnecting stopped |
 | `node_connection_failed` | — | Worker side: could not connect to the gateway |

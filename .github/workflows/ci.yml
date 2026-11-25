@@ -53,4 +53,4 @@ jobs:
       - run: npm run check
       - run: npm run format:check
       - run: npm run build
-      - run: node --import ./dist/test/setup-locale.js --test --test-concurrency=1 dist/test/release-plan.test.js dist/test/claude-sdk.test.js dist/test/profile-init.test.js
+      - run: node --import ./dist/test/setup-locale.js --test --test-concurrency=1 dist/test/release-plan.test.js dist/test/claude-sdk.test.js dist/test/profile-init.test.js dist/test/profile-update.test.js

@@ -4,7 +4,8 @@
  * 生成调用方密钥（私有文件，已有且有效则复用）→ 真调一次 → 打印 Base URL、model、curl、SDK 代码与下一步。
  * 重复运行不重复创建；只改本工具自己的配置项（localWorker.adapters 里的示例智能体与 port）。
  */
-import { access, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, readFile, rm } from 'node:fs/promises';
+import { replaceProfileConfig } from '../config/profile-update.js';
 import { constants, existsSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -210,9 +211,13 @@ export async function quickstart(options: QuickstartOptions): Promise<void> {
   } catch {
     throw new Fault('sample_agent_missing', `The sample agent ${script} is missing.`, 500);
   }
-  const raw = JSON.parse(await readFile(file, 'utf8')) as RawConfig;
+  const original = await readFile(file, 'utf8');
+  const raw = JSON.parse(original) as RawConfig;
   const changed = syncConfig(raw, { node: process.execPath, script }, port, env.PATH ?? '');
-  if (changed) await writeFile(file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+  if (changed)
+    await replaceProfileConfig(file, original, JSON.stringify(raw, null, 2) + '\n', {
+      allowSymlink: true,
+    });
   const config = await loadConfig(file);
 
   const gateway = await ensureGateway(file, config, changed, options.cliPath);

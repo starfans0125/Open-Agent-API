@@ -23,6 +23,8 @@ npm run oaa -- quickstart
 
 If first setup stopped after writing `admin.token` but before creating `config.json`, rerun `quickstart` with the same `--dir`. It can reuse a complete, private owner key in the original format. Do not delete the key. If the key is unsafe or the configuration is damaged, keep the profile for recovery and use a new private directory to start separately; `oaa init` does not overwrite a configuration.
 
+Updates to an existing profile are staged on the same volume. On a write conflict, reload the configuration and retry; do not delete `.oaa-profile-writer`. If a process is killed while staging, a private `.oaa-profile-edit-*` directory may remain. It is not the active configuration and is never used for recovery.
+
 ---
 
 ## Step 1: Publish Your First Agent
