@@ -119,6 +119,22 @@ export async function orphanKeyPrivacy(file: string, dir: string): Promise<strin
     return typeof code === 'number' ? `acl-query-exit-${code}` : 'acl-query-unavailable';
   }
 }
+
+/** Only for new, empty staging paths. A lost utility acknowledgement does not undo an applied DACL. */
+export async function protectWindowsStage(
+  file: string,
+  dir: string,
+  set = restrictToOwner,
+  observe = orphanKeyPrivacy,
+): Promise<string> {
+  let state = 'unverified';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (await set(file)) return 'private';
+    state = await observe(file, dir);
+    if (state === 'private') return state;
+  }
+  return state;
+}
 /** The `icacls` argument list that limits `file` to `user`; exported for tests. */
 export function icaclsArgs(file: string, user: string): string[] {
   return [file, '/inheritance:r', '/grant:r', `${user}:F`, '/q'];

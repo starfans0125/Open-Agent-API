@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
 const [action, file, next] = process.argv.slice(2);
@@ -12,6 +13,27 @@ if (action === 'hold') {
   process.send('held');
   await hold();
 } else {
+  let lostAclReceipts = 0;
+  if (action === 'acl-ack-lost') {
+    const exec = childProcess.execFile;
+    childProcess.execFile = (program, args, options, callback) => {
+      if (
+        path.basename(program).toLowerCase() !== 'icacls.exe' ||
+        !String(args[0]).includes('.oaa-profile-edit-')
+      )
+        return exec(program, args, options, callback);
+      return exec(program, args, options, (error, stdout, stderr) => {
+        if (!error) {
+          lostAclReceipts++;
+          error = Object.assign(new Error('ACL acknowledgement unavailable'), {
+            code: 'ETIMEDOUT',
+          });
+        }
+        callback(error, stdout, stderr);
+      });
+    };
+    syncBuiltinESMExports();
+  }
   if (['before-rename', 'lost-ack', 'failed-rename'].includes(action)) {
     const rename = fs.rename;
     fs.rename = async (source, target) => {
@@ -32,6 +54,8 @@ if (action === 'hold') {
   );
   try {
     await replaceProfileConfig(file, '{"rev":0}\n', next);
+    if (action === 'acl-ack-lost' && lostAclReceipts !== 2)
+      throw new Error('Both native ACL updates must have completed');
     console.log('published');
   } catch (error) {
     if (error.code !== 'profile_config_conflict') throw error;

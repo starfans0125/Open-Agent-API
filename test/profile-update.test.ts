@@ -19,7 +19,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { initialize } from '../src/config/config.js';
 import { replaceProfileConfig } from '../src/config/profile-update.js';
-import { restrictToOwner } from '../src/core/win-acl.js';
+import { protectWindowsStage, restrictToOwner } from '../src/core/win-acl.js';
 
 const exec = promisify(execFile);
 const original = '{"rev":0}\n',
@@ -65,6 +65,43 @@ test('a profile edit publishes whole bytes, preserves protection and rejects sta
   assert.equal(await readFile(file, 'utf8'), changed);
   assert.deepEqual((await readdir(dir)).sort(), ['.oaa-profile-writer', path.basename(file)]);
 });
+
+test('private staging distinguishes a lost ACL acknowledgement from an unconfirmed protection', async () => {
+  let writes = 0,
+    observations = 0;
+  const lost = async () => {
+    writes++;
+    return false;
+  };
+  assert.equal(
+    await protectWindowsStage('new', 'parent', lost, async () => {
+      observations++;
+      return 'private';
+    }),
+    'private',
+  );
+  assert.equal(writes, 1);
+  assert.equal(observations, 1);
+  writes = 0;
+  assert.equal(
+    await protectWindowsStage('new', 'parent', lost, async () => 'shared-key'),
+    'shared-key',
+  );
+  assert.equal(writes, 2, 'unconfirmed protection has a bounded retry, never success');
+});
+
+test(
+  'Windows can publish after the ACL command loses both acknowledgements',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const { file } = await profile(t);
+    const r = await exec(process.execPath, [fixture, 'acl-ack-lost', file, changed], {
+      timeout: 60000,
+    });
+    assert.equal(r.stdout.trim(), 'published');
+    assert.equal(await readFile(file, 'utf8'), changed);
+  },
+);
 
 test(
   'only explicitly followed symlinks are edited and other hard links are not mutated',

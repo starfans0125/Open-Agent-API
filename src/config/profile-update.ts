@@ -6,19 +6,27 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Fault, relativeName } from '../core/util.js';
-import { restrictToOwner, runWindowsProfileScript } from '../core/win-acl.js';
+import { protectWindowsStage, runWindowsProfileScript } from '../core/win-acl.js';
 
 const exec = promisify(execFile);
-const conflict = () =>
+const conflict = (reason: string) =>
   new Fault(
     'profile_config_conflict',
-    'The profile configuration changed, is busy or cannot retain its protections. Reload it before retrying.',
+    `Profile update stopped: ${reason}. Reload the configuration before retrying.`,
     409,
   );
 const info = (file: string) => lstat(file, { bigint: true });
 const identical = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
-const unchanged = (a: BigIntStats, b: BigIntStats) =>
-  identical(a, b) && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+const revisionChange = (a: BigIntStats, b: BigIntStats) =>
+  !identical(a, b)
+    ? 'file identity'
+    : a.size !== b.size
+      ? 'file size'
+      : a.mtimeNs !== b.mtimeNs
+        ? 'modification time'
+        : a.ctimeNs !== b.ctimeNs
+          ? 'change time'
+          : undefined;
 
 const creatingGuards = new Map<string, Promise<void>>();
 async function prepareGuard(guard: string) {
@@ -53,7 +61,7 @@ export async function withProfileWriter<T>(
     initial.nlink !== 1n ||
     (process.getuid && (initial.uid !== BigInt(process.getuid()) || (initial.mode & 0o022n) !== 0n))
   )
-    throw conflict();
+    throw conflict('writer guard has unexpected type or permissions');
   const db = new DatabaseSync(guard);
   try {
     db.exec('PRAGMA busy_timeout=0');
@@ -74,13 +82,13 @@ export async function withProfileWriter<T>(
               'Another caller-key setup is still active; retry without deleting its files.',
               503,
             );
-          throw conflict();
+          throw conflict('another configuration writer is still active');
         }
         await delay(pause);
         if (subject === 'caller-key') pause = Math.min(250, pause * 2);
       }
     }
-    if (!identical(initial, await info(guard))) throw conflict();
+    if (!identical(initial, await info(guard))) throw conflict('writer guard was replaced');
     return await apply();
   } finally {
     db.close();
@@ -89,14 +97,17 @@ export async function withProfileWriter<T>(
 
 async function snapshot(file: string, expected: Buffer): Promise<BigIntStats> {
   const named = await info(file);
-  if (!named.isFile() || named.size !== BigInt(expected.byteLength)) throw conflict();
+  if (!named.isFile() || named.size !== BigInt(expected.byteLength))
+    throw conflict('source type or size differs from the reviewed file');
   const handle = await open(
     file,
     constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
   );
   try {
     const s = await handle.stat({ bigint: true });
-    if (!unchanged(named, s) || !s.isFile()) throw conflict();
+    const opening = revisionChange(named, s);
+    if (opening || !s.isFile())
+      throw conflict(`source changed while opening (${opening ?? 'type'})`);
     const buf = Buffer.alloc(Math.min(expected.byteLength, 65536));
     for (let offset = 0; offset < expected.length;) {
       const { bytesRead } = await handle.read(
@@ -109,10 +120,11 @@ async function snapshot(file: string, expected: Buffer): Promise<BigIntStats> {
         !bytesRead ||
         !buf.subarray(0, bytesRead).equals(expected.subarray(offset, offset + bytesRead))
       )
-        throw conflict();
+        throw conflict('source bytes differ from the reviewed configuration');
       offset += bytesRead;
     }
-    if (!unchanged(s, await info(file))) throw conflict();
+    const closing = revisionChange(s, await info(file));
+    if (closing) throw conflict(`source changed while reading (${closing})`);
     return s;
   } finally {
     await handle.close();
@@ -122,7 +134,8 @@ async function snapshot(file: string, expected: Buffer): Promise<BigIntStats> {
 async function destination(file: string, allowSymlink: boolean): Promise<string> {
   if (!allowSymlink) {
     relativeName(path.basename(file));
-    if ((await lstat(file)).isSymbolicLink()) throw conflict();
+    if ((await lstat(file)).isSymbolicLink())
+      throw conflict('this writer cannot follow a configuration symlink');
   }
   return realpath(file);
 }
@@ -142,7 +155,13 @@ function copyFlags(): Promise<string[]> {
 
 async function prepare(source: string, stage: string, next: string, original: BigIntStats) {
   if (process.platform === 'win32') {
-    if (!(await restrictToOwner(path.dirname(stage)))) throw conflict();
+    const dir = path.dirname(stage),
+      expected = await info(dir);
+    const privacy = await protectWindowsStage(dir, dir);
+    if (privacy !== 'private')
+      throw conflict(`temporary directory permissions were not confirmed (${privacy})`);
+    if (!expected.isDirectory() || !identical(expected, await info(dir)))
+      throw conflict('temporary directory was replaced');
   } else {
     if (process.platform === 'darwin') await exec('/bin/chmod', ['-N', path.dirname(stage)]);
     // Node copyFile drops ACLs and extended attributes on macOS. Preserve source metadata.
@@ -157,7 +176,7 @@ async function prepare(source: string, stage: string, next: string, original: Bi
       copy.gid !== original.gid ||
       copy.mode !== original.mode
     )
-      throw conflict();
+      throw conflict('temporary copy did not preserve source metadata');
   }
   const out = await open(
     stage,
@@ -165,12 +184,20 @@ async function prepare(source: string, stage: string, next: string, original: Bi
     0o600,
   );
   try {
-    if (process.platform === 'win32' && !(await restrictToOwner(stage))) throw conflict();
+    if (process.platform === 'win32') {
+      const expected = await out.stat({ bigint: true });
+      const privacy = await protectWindowsStage(stage, path.dirname(stage));
+      if (privacy !== 'private')
+        throw conflict(`temporary file permissions were not confirmed (${privacy})`);
+      const named = await info(stage);
+      if (!named.isFile() || named.nlink !== 1n || !identical(expected, named))
+        throw conflict('temporary file was replaced');
+    }
     await out.truncate(0);
     await out.writeFile(next, 'utf8');
     await out.sync();
     if (process.platform !== 'win32' && (await out.stat({ bigint: true })).mode !== original.mode)
-      throw conflict();
+      throw conflict('temporary file mode changed while staging');
   } finally {
     await out.close();
   }
@@ -206,11 +233,10 @@ export async function replaceProfileConfig(
     await prepare(target, stage, next, original);
     const proposed = await info(stage);
     await withProfileWriter(dir, async () => {
-      if (
-        (await destination(file, allowSymlink)) !== target ||
-        !unchanged(original, await snapshot(target, before))
-      )
-        throw conflict();
+      if ((await destination(file, allowSymlink)) !== target)
+        throw conflict('configuration path now resolves elsewhere');
+      const change = revisionChange(original, await snapshot(target, before));
+      if (change) throw conflict(`source changed before replacement (${change})`);
       try {
         await replace(stage, target);
       } catch (error) {

@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Profile writers now report which protection or revision check stopped an edit. Windows staging verifies the actual permissions after an unconfirmed ACL update before retrying; it still refuses to publish from an unprotected temporary path.
 - Verifying a known caller key fetches just the selected model rather than downloading the catalog. Gateways without a model-detail endpoint still use the list. Individual model lookups no longer expand the aliases of unrelated agents.
 - Quickstart and connect no longer issue caller keys just because a check timed out or the gateway returned a temporary error. Quickstart preserves a restricted key and installs a confirmed replacement for a rejected one without deleting the original first.
 - After an interrupted first setup, `oaa init` can finish with the original private owner key. It refuses unsafe or incomplete keys and never overwrites an existing configuration or issues a replacement key for it.
