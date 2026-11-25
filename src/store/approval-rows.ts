@@ -8,6 +8,7 @@ const isPending = "json_valid(payload) AND json_extract(payload,'$.status')='pen
 const pending = 'run_id=? AND ' + isPending;
 const relayId = "json_extract(payload,'$.detail.relay_call_id')";
 const isPendingRelay = `${isPending} AND json_extract(payload,'$.kind')='client_tool' AND ${relayId} IS NOT NULL`;
+const pendingRelayRow = `FROM approvals WHERE run_id=? AND owner=? AND ${isPendingRelay} AND ${relayId}=? ORDER BY rowid LIMIT 1`;
 export function installApprovalIndexes(db: DatabaseSync) {
   db.exec(`CREATE INDEX IF NOT EXISTS approval_pending_run ON approvals(run_id) WHERE ${isPending};
     CREATE INDEX IF NOT EXISTS approval_step_run ON approvals(run_id,json_extract(payload,'$.stepId')) WHERE json_valid(payload);
@@ -20,12 +21,32 @@ export function findPendingRelayApproval(
   owner: string,
   callId: string,
 ): Approval | undefined {
+  const row = db.prepare(`SELECT payload ${pendingRelayRow}`).get(runId, owner, callId);
+  return row ? publicApproval(row.payload) : undefined;
+}
+
+export type PendingRelayRef = { id: string; stepId: string; payloadBytes: number };
+
+/** Budget a queued cancellation without retaining its potentially large arguments. */
+export function findPendingRelayRef(
+  db: Db,
+  runId: string,
+  owner: string,
+  callId: string,
+): PendingRelayRef | undefined {
   const row = db
     .prepare(
-      `SELECT payload FROM approvals WHERE run_id=? AND owner=? AND ${isPendingRelay} AND ${relayId}=? ORDER BY rowid LIMIT 1`,
+      `SELECT id,json_extract(payload,'$.stepId') AS step_id,length(CAST(payload AS BLOB)) AS bytes ${pendingRelayRow}`,
     )
     .get(runId, owner, callId);
-  return row ? publicApproval(row.payload) : undefined;
+  if (!row) return;
+  if (
+    typeof row.id !== 'string' ||
+    typeof row.step_id !== 'string' ||
+    typeof row.bytes !== 'number'
+  )
+    throw new Fault('persistence_failed', 'Invalid stored caller action reference.', 500);
+  return { id: row.id, stepId: row.step_id, payloadBytes: row.bytes };
 }
 export function approvalRows(db: Db, runId: string): Approval[] {
   return db

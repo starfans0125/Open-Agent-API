@@ -13,6 +13,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const log = (line) => appendFileSync(path.join(process.cwd(), '.acp-caller.log'), `${line}\n`);
+function argumentsFor(call) {
+  const args = call.arguments ?? {};
+  if (call.argumentBytes === undefined) return args;
+  return {
+    ...args,
+    sample:
+      '\u4e2d'.repeat(Math.floor(call.argumentBytes / 3)) + 'x'.repeat(call.argumentBytes % 3),
+  };
+}
 const send = (message) =>
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const say = (sessionId, text) =>
@@ -109,7 +118,7 @@ async function prompt(id, params) {
   if (script.abandonAfterMs || script.disconnectWhenFile) {
     for (const call of script.groups[0] ?? [])
       client
-        .callTool({ name: call.name, arguments: call.arguments ?? {} }, undefined, {
+        .callTool({ name: call.name, arguments: argumentsFor(call) }, undefined, {
           timeout: 600_000,
         })
         .catch((error) => log(`abandoned-call:${error.message}`));
@@ -159,7 +168,7 @@ async function prompt(id, params) {
             : undefined;
           try {
             return await client.callTool(
-              { name: call.name, arguments: call.arguments ?? {} },
+              { name: call.name, arguments: argumentsFor(call) },
               undefined,
               {
                 timeout: 600_000,

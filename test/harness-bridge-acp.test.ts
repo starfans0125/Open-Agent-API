@@ -39,7 +39,12 @@ const LINT = {
   type: 'function',
   function: { name: 'lint', parameters: { type: 'object', properties: {} } },
 };
-type Call = { name: string; arguments?: Record<string, unknown>; cancelWhenFile?: string };
+type Call = {
+  name: string;
+  arguments?: Record<string, unknown>;
+  cancelWhenFile?: string;
+  argumentBytes?: number;
+};
 const script = (groups: Call[][], extra: Record<string, unknown> = {}) =>
   `Do the task.\nSCRIPT:${JSON.stringify({ groups, ...extra })}`;
 const user = (content: string) => ({ role: 'user', content });
@@ -427,6 +432,61 @@ for (const rollback of [false, true])
       external.close();
     }
   });
+
+test('acp bridge: cancellation bounds multi-action bytes and still accepts a large singleton', async (t) => {
+  const s = await acpSetup();
+  t.after(() => s.cleanup());
+  const messages = [
+    user(
+      script([
+        [
+          { ...edit('a.ts'), argumentBytes: 400_000 },
+          { ...edit('b.ts'), argumentBytes: 400_000 },
+          { ...edit('c.ts'), argumentBytes: 400_000 },
+          { ...edit('large.ts'), argumentBytes: 1_200_000 },
+          edit('last.ts'),
+        ],
+      ]),
+    ),
+  ];
+  const first = await chat(s, { messages });
+  assert.equal(first.statusCode, 200, first.body);
+  const id = String(first.headers['x-run-id']);
+  await waitFor(() => s.store.approvals(id).length === 5);
+  const actions = s.store.approvals(id);
+  const db = s.store.db;
+  const exec = db.exec.bind(db);
+  const groups: { count: number; bytes: number }[] = [];
+  let count = 0,
+    bytes = 0;
+  db.function('mark_cancel_bytes', (size) => {
+    count++;
+    bytes += Number(size);
+    return 1;
+  });
+  db.exec(`CREATE TEMP TRIGGER mark_cancel_bytes AFTER UPDATE ON approvals
+    WHEN json_extract(NEW.payload,'$.response.abandoned')=1
+      AND json_extract(OLD.payload,'$.status')='pending'
+    BEGIN SELECT mark_cancel_bytes(length(CAST(OLD.payload AS BLOB))); END`);
+  t.mock.method(db, 'exec', (sql: string) => {
+    exec(sql);
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+      if (sql === 'COMMIT' && count) groups.push({ count, bytes });
+      bytes = count = 0;
+    }
+  });
+  const abandon = queueCallerAbandonments(s.store, s.store.run(id), AbortSignal.timeout(10_000));
+  await Promise.all(actions.map((action) => abandon(String(action.detail.relay_call_id))));
+  assert.deepEqual(
+    groups.map((group) => group.count),
+    [2, 1, 1, 1],
+  );
+  assert.ok(groups.every((group) => group.count === 1 || group.bytes <= 1024 * 1024));
+  assert.ok(groups.some((group) => group.count === 1 && group.bytes > 1024 * 1024));
+  const final = await s.kernel.wait(id, false, AbortSignal.timeout(10_000));
+  assert.equal(final.status, 'completed');
+  assert.ok(s.store.approvals(id).every((action) => action.status === 'expired'));
+});
 
 test('acp bridge: an unconfirmed cancellation does not keep the local relay alive after a run stop', async (t) => {
   const s = await acpSetup({ approvalTimeoutMs: 60_000 });

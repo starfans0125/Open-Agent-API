@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   findPendingRelayApproval,
+  findPendingRelayRef,
   installApprovalIndexes,
   type Approval,
 } from '../src/store/approval-rows.js';
@@ -36,7 +37,9 @@ test('pending relay lookup is indexed and scoped to owner, run, kind, and curren
     put('wrong-kind', { kind: 'tool' });
     put('different-run', { runId: 'other' });
     put('different-owner', { owner: 'other' });
-    put('first', {});
+    put('first', {
+      detail: { relay_call_id: 'relay-1', arguments: { sample: '\u4e2d\ud83d\ude42' } },
+    });
     put('next', {});
     db.prepare('INSERT INTO approvals VALUES(?,?,?,?)').run('malformed', 'run', 'owner', '{');
     installApprovalIndexes(db);
@@ -49,6 +52,15 @@ test('pending relay lookup is indexed and scoped to owner, run, kind, and curren
     };
     const find = (callId: string) => findPendingRelayApproval(dbView, 'run', 'owner', callId)?.id;
     assert.equal(find('relay-1'), 'first');
+    const raw = String(
+      db.prepare('SELECT payload FROM approvals WHERE id=?').get('first')!.payload,
+    );
+    assert.ok(Buffer.byteLength(raw) > raw.length);
+    assert.deepEqual(findPendingRelayRef(dbView, 'run', 'owner', 'relay-1'), {
+      id: 'first',
+      stepId: 'first',
+      payloadBytes: Buffer.byteLength(raw),
+    });
     assert.match(
       db
         .prepare('EXPLAIN QUERY PLAN ' + sql)

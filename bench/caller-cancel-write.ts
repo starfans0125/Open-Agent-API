@@ -3,10 +3,14 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
+import { parseArgs } from 'node:util';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, setup, token, waitFor } from '../test/helpers.js';
 
 const count = 32;
+const { values } = parseArgs({ options: { 'argument-bytes': { type: 'string', default: '0' } } });
+const argumentBytes = Number(values['argument-bytes']);
+assert.ok(Number.isSafeInteger(argumentBytes) && argumentBytes >= 0 && argumentBytes <= 256 * 1024);
 async function trial(locked: boolean) {
   const s = await setup(undefined, { approvalTimeoutMs: 30_000 });
   const gate = path.join(s.dir, 'disconnect');
@@ -16,6 +20,8 @@ async function trial(locked: boolean) {
   let touched = false,
     rows = 0,
     commits = 0,
+    writtenBytes = 0,
+    largestBatchBytes = 0,
     signals = 0;
   try {
     s.runtime.config.adapters.bench = {
@@ -55,7 +61,11 @@ async function trial(locked: boolean) {
             role: 'user',
             content: `SCRIPT:${JSON.stringify({
               groups: [
-                Array.from({ length: count }, (_, i) => ({ name: 'echo', arguments: { i } })),
+                Array.from({ length: count }, (_, i) => ({
+                  name: 'echo',
+                  arguments: { i },
+                  ...(argumentBytes ? { argumentBytes } : {}),
+                })),
               ],
               disconnectWhenFile: gate,
               holdMs: 1000,
@@ -70,19 +80,24 @@ async function trial(locked: boolean) {
     const run = String(response.headers['x-run-id']);
     await waitFor(() => s.store.approvals(run).length === count);
 
-    db.function('measure_abandonment', () => {
+    db.function('measure_abandonment', (bytes) => {
       rows++;
       touched = true;
+      writtenBytes += Number(bytes);
       return 1;
     });
     db.exec(`CREATE TEMP TRIGGER measure_abandonment AFTER UPDATE ON approvals
       WHEN json_extract(NEW.payload,'$.response.abandoned')=1
         AND json_extract(OLD.payload,'$.status')='pending'
-      BEGIN SELECT measure_abandonment(); END`);
+      BEGIN SELECT measure_abandonment(length(CAST(OLD.payload AS BLOB))); END`);
     db.exec = (sql) => {
       exec(sql);
       if (sql === 'COMMIT' || sql === 'ROLLBACK') {
-        if (sql === 'COMMIT' && touched) commits++;
+        if (sql === 'COMMIT' && touched) {
+          commits++;
+          largestBatchBytes = Math.max(largestBatchBytes, writtenBytes);
+        }
+        writtenBytes = 0;
         touched = false;
       }
     };
@@ -115,7 +130,11 @@ async function trial(locked: boolean) {
     ]);
     assert.equal(rows, count);
     assert.equal(failed, count);
-    return { measured_ms: performance.now() - start, abandonment_commits: commits };
+    return {
+      measured_ms: performance.now() - start,
+      abandonment_commits: commits,
+      largest_batch_bytes: largestBatchBytes,
+    };
   } finally {
     db.exec = exec;
     if (other.isTransaction) other.exec('ROLLBACK');
@@ -127,5 +146,12 @@ async function trial(locked: boolean) {
 for (const locked of [false, true]) {
   const samples = [];
   for (let i = 0; i < 3; i++) samples.push(await trial(locked));
-  console.log(JSON.stringify({ tool_calls: count, held_writer: locked, samples }));
+  console.log(
+    JSON.stringify({
+      tool_calls: count,
+      argument_bytes: argumentBytes,
+      held_writer: locked,
+      samples,
+    }),
+  );
 }

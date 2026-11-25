@@ -8,7 +8,7 @@ import { afterRegistration } from '../store/terminal-publication.js';
 import type { Store } from '../store/store.js';
 
 /** Check the durable caller output before handing it to a model or a waiting native adapter. */
-export function callerAction(store: Store, run: Run, expected: Approval) {
+export function callerAction(store: Store, run: Run, expected: Pick<Approval, 'id' | 'stepId'>) {
   let verified: ReturnType<typeof confirmedApproval>;
   try {
     verified = confirmedApproval(store, run, expected.id);
