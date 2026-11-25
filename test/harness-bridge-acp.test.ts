@@ -8,7 +8,11 @@ import { existsSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import type { AcpTimings } from '../src/engines/acp.js';
-import { callerToolPermission, openCallerRelay } from '../src/engines/caller-relay.js';
+import {
+  CALLER_RELAY_PAYLOAD_BYTES,
+  callerToolPermission,
+  openCallerRelay,
+} from '../src/engines/caller-relay.js';
 import { advertisedExecution } from '../src/fabric/network.js';
 import { workPlacement } from '../src/fabric/placement.js';
 import { conversionProfile } from '../src/engines/conformance.js';
@@ -462,7 +466,7 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
           { ...edit('a.ts'), argumentBytes: 400_000 },
           { ...edit('b.ts'), argumentBytes: 400_000 },
           { ...edit('c.ts'), argumentBytes: 400_000 },
-          { ...edit('large.ts'), argumentBytes: 1_200_000 },
+          { ...edit('large.ts'), argumentBytes: CALLER_RELAY_PAYLOAD_BYTES - 64 * 1024 },
           edit('last.ts'),
         ],
       ]),
@@ -473,6 +477,9 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   const id = String(first.headers['x-run-id']);
   await waitFor(() => s.store.approvals(id).length === 5);
   const actions = s.store.approvals(id);
+  const large = actions.find((a) => (a.detail.arguments as { path: string }).path === 'large.ts');
+  assert.ok(large);
+  const original = s.store.getStep(large.stepId)!;
   const db = s.store.db;
   const exec = db.exec.bind(db);
   const groups: { count: number; bytes: number }[] = [];
@@ -525,6 +532,43 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   const final = await s.kernel.wait(id, false, AbortSignal.timeout(10_000));
   assert.equal(final.status, 'completed');
   assert.ok(s.store.approvals(id).every((action) => action.status === 'expired'));
+  const failed = s.store.getStep(large.stepId)!;
+  assert.equal(sha(JSON.stringify(failed.arguments)), sha(JSON.stringify(original.arguments)));
+  assert.deepEqual(
+    { ...failed, arguments: undefined },
+    { ...original, arguments: undefined, status: 'failed', error: 'client_tool_abandoned' },
+  );
+});
+
+test('acp bridge: singleton cancellation rejects a same-size change to the written step', async (t) => {
+  const s = await acpSetup();
+  t.after(() => s.cleanup());
+  const live = liveCallerRun(t, s);
+  const first = await chat(s, { messages: [user(script([[edit('a.ts')]]))] });
+  assert.equal(first.statusCode, 200, first.body);
+  const id = String(first.headers['x-run-id']);
+  await waitFor(() => s.store.approvals(id).length === 1);
+  const [action] = s.store.approvals(id);
+  assert.ok(action);
+  const original = s.store.getStep(action.stepId);
+  const db = s.store.db;
+  db.exec(`CREATE TEMP TRIGGER alter_cancelled_step AFTER UPDATE ON steps
+    WHEN json_extract(NEW.payload,'$.error')='client_tool_abandoned'
+    BEGIN UPDATE steps SET payload=json_set(NEW.payload,'$.arguments.path','b.ts') WHERE id=NEW.id; END`);
+  const cancel = () =>
+    abandonCallerTool(s.store, live(), action.detail.relay_call_id, AbortSignal.timeout(5_000));
+  try {
+    await assert.rejects(cancel(), { code: 'persistence_failed' });
+    assert.deepEqual(s.store.getStep(action.stepId), original);
+    assert.deepEqual(s.store.approvals(id), [action]);
+    assert.ok(!eventTypes(s, id).includes('tool.failed'));
+  } finally {
+    db.exec('DROP TRIGGER alter_cancelled_step');
+  }
+  await cancel();
+  assert.equal(s.store.getStep(action.stepId)?.status, 'failed');
+  assert.equal(s.store.approvals(id)[0]?.status, 'expired');
+  assert.equal(eventTypes(s, id).filter((type) => type === 'tool.failed').length, 1);
 });
 
 test('acp bridge: a legacy expired action still finishes its separately pending step', async () => {

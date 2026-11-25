@@ -51,6 +51,7 @@ export class CallerAbandonments {
       },
     };
     const oldSteps = new Map<string, string>();
+    const failedSteps = new Map<string, string>();
     const steps: ExecutionStep[] = [];
     const events: EventInput[] = [];
     for (const { action, stepBytes } of pending) {
@@ -82,22 +83,33 @@ export class CallerAbandonments {
       .get(run.id, run.owner);
     if (!prior) throw notSaved();
     const before = checkpointProof(s, run, String(prior.saved), String(prior.summary), '[]', {
-      steps: [],
       rawSteps: oldSteps,
       approvals: new Map(pending.map(({ action, raw }) => [action.id, raw])),
     });
     this.record(next, events, {
       live,
       resolveActions: (view) => {
-        for (const step of steps) writeStepRow(s, step);
+        for (const step of steps) {
+          const payload = JSON.stringify(step);
+          writeStepRow(s, step, payload);
+          failedSteps.set(step.id, payload);
+        }
         const changed = changeApprovalRows(s, view, actions, approvals);
         view.status = pendingWaiter(s, view.id) ? 'requires_action' : 'in_progress';
         return changed;
       },
       commit: (view, saved, summary, events, publish) => {
         const audit = encodeCheckpointEvents(events);
-        const matches = checkpointProof(s, view, saved, summary, audit, { steps, approvals });
-        if (events.length !== steps.length || approvals.size !== actions.length || !matches())
+        const matches = checkpointProof(s, view, saved, summary, audit, {
+          rawSteps: failedSteps,
+          approvals,
+        });
+        if (
+          events.length !== steps.length ||
+          failedSteps.size !== steps.length ||
+          approvals.size !== actions.length ||
+          !matches()
+        )
           throw notSaved();
         try {
           s.db.exec('COMMIT');

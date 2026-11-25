@@ -20,7 +20,8 @@ type Evidence =
     }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
-  | { steps: ExecutionStep[]; approvals?: Map<string, string>; rawSteps?: Map<string, string> };
+  | { steps: ExecutionStep[]; approvals?: Map<string, string> }
+  | { rawSteps: ReadonlyMap<string, string>; approvals: ReadonlyMap<string, string> };
 const eventRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
       SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=$run
       AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`;
@@ -47,6 +48,13 @@ const terminalProof =
       SELECT 1 FROM steps s WHERE s.id=json_extract(j.value,'$[0]') AND s.run_id=r.id AND s.payload=json_extract(j.value,'$[1]')))
     AND NOT EXISTS(SELECT 1 FROM json_each($approvals) j WHERE NOT EXISTS(
       SELECT 1 FROM approvals a WHERE a.id=json_extract(j.value,'$[0]') AND a.run_id=r.id AND a.owner=r.owner AND a.payload=json_extract(j.value,'$[1]')))`;
+// Only singletons may exceed the action/step batch budgets. Bind those rows directly.
+const singleCancellationProof =
+  'SELECT 1 AS terminal_confirmed' +
+  common +
+  `
+    AND EXISTS(SELECT 1 FROM steps s WHERE s.id=$step AND s.run_id=r.id AND s.payload=$stepPayload)
+    AND EXISTS(SELECT 1 FROM approvals a WHERE a.id=$approval AND a.run_id=r.id AND a.owner=r.owner AND a.payload=$approvalPayload)`;
 const modelProof = 'SELECT 1 AS model_confirmed' + common;
 // A fairness yield or explicit resume may start the same run again. Fence this admission,
 // not all starts in its history; unrelated progress and approval notifications may still arrive.
@@ -219,10 +227,19 @@ export function checkpointProof(
     sql = outputProof;
     const { cursor, base, baseline } = evidence.output;
     Object.assign(facts, { cursor, base, baseline });
+  } else if (
+    'rawSteps' in evidence &&
+    evidence.rawSteps.size === 1 &&
+    evidence.approvals.size === 1
+  ) {
+    sql = singleCancellationProof;
+    const [step, stepPayload] = evidence.rawSteps.entries().next().value!;
+    const [approval, approvalPayload] = evidence.approvals.entries().next().value!;
+    Object.assign(facts, { step, stepPayload, approval, approvalPayload });
   } else {
     sql = terminalProof;
     facts.steps = JSON.stringify(
-      evidence.rawSteps
+      'rawSteps' in evidence
         ? [...evidence.rawSteps]
         : evidence.steps.map((s) => [s.id, JSON.stringify(s)]),
     );

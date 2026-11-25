@@ -6,20 +6,29 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { AbortableWait } from '../src/core/abortable-wait.js';
+import { CALLER_RELAY_PAYLOAD_BYTES } from '../src/engines/caller-relay.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, setup, token, waitFor } from '../test/helpers.js';
 import type { ReadProbeReport } from './caller-cancel-read-probe.js';
 
-const count = 32;
 const { values } = parseArgs({
   options: {
+    calls: { type: 'string', default: '32' },
     'argument-bytes': { type: 'string', default: '0' },
     'read-probe': { type: 'boolean' },
     profile: { type: 'boolean' },
   },
 });
+const count = Number(values.calls);
 const argumentBytes = Number(values['argument-bytes']);
-assert.ok(Number.isSafeInteger(argumentBytes) && argumentBytes >= 0 && argumentBytes <= 256 * 1024);
+assert.ok(Number.isSafeInteger(count) && count >= 1 && count <= 32, 'Expected 1 to 32 calls');
+assert.ok(
+  Number.isSafeInteger(argumentBytes) &&
+    argumentBytes >= 0 &&
+    argumentBytes <= CALLER_RELAY_PAYLOAD_BYTES - 64 * 1024 &&
+    count * argumentBytes <= 8 * 1024 * 1024,
+  'Leave 64 KiB of relay envelope headroom and keep total fixture arguments at or below 8 MiB',
+);
 
 function readProbe(url: string) {
   const worker = new Worker(new URL('./caller-cancel-read-probe.js', import.meta.url), {
