@@ -1,0 +1,39 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jiangxingfan1-coder/open-agent-api-mcp",
+  "description": "Connect MCP clients to Open Agent API. Requires a self-hosted gateway URL and scoped token file.",
+  "title": "Open Agent API",
+  "repository": {
+    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md",
+  "version": "0.0.64",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/download/mcp-open-agent-api-v0.0.64/open-agent-api-mcp-0.0.64.mcpb",
+      "fileSha256": "0d0e0eb44304dc14ae21d7624e90ea0b7585fd9158254b05b230a2770b2436d1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "setup": {
+        "kind": "mcpb-user-config",
+        "requiredInputs": [
+          {
+            "name": "gateway_url",
+            "type": "string"
+          },
+          {
+            "name": "token_file",
+            "type": "file"
+          }
+        ]
+      }
+    }
+  }
+}

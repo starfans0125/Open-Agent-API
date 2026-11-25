@@ -167,12 +167,14 @@
 
 ## MCP 与集成
 
+使用[桌面 MCPB 预览包](https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md)时，在安装器中填写网关地址并选择本地的受限密钥文件。即使目录没有列出环境变量，这两项也必填。
+
 | 命令 | 作用 | 示例 |
 | --- | --- | --- |
-| `oaa mcp --url URL --token-file FILE` | 经 stdio 把网关提供给一个 MCP 客户端。 | `oaa mcp --token-file .oaa/admin.token` |
+| `oaa mcp --url URL --token-file FILE` | 经 stdio 把网关提供给一个 MCP 客户端。 | `oaa mcp --token-file .oaa/keys/mcp-reader.key` |
 | `oaa mcp inspect --config worker.json --server NAME [--tool NAME] [--cursor CURSOR]` | 列出配置在 worker 上的一个 MCP 服务器的工具。 | `oaa mcp inspect --config worker.json --server files` |
 | `oaa mcp prepare --config worker.json --server NAME --tool NAME --capability private/name --out NEW_DIRECTORY [--name N] [--version V] [--effect E] [--approval A] [--export-result] [--optional]` | 为一个 MCP 工具准备一份可审阅的能力绑定。 | `oaa mcp prepare --config worker.json --server files --tool read --capability private/read --out ./prepared` |
-| `oaa integration --out FILE --token-file FILE [--url URL]` | 写出一份启动 `oaa mcp` 的 MCP 客户端配置（`mcpServers`）；不安装任何东西。 | `oaa integration --out mcp.json --token-file .oaa/admin.token` |
+| `oaa integration --out FILE --token-file FILE [--url URL]` | 写出一份启动 `oaa mcp` 的 MCP 客户端配置（`mcpServers`）；不安装任何东西。 | `oaa integration --out mcp.json --token-file .oaa/keys/mcp-reader.key` |
 
 `oaa mcp-relay` 由 ACP 智能体根据它们的会话配置启动，不是给人用的。
 

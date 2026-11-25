@@ -213,12 +213,14 @@ evidence in [evidence.md](evidence.md)), which keeps its own command line.
 
 ## MCP and integrations
 
+Using the [desktop MCP Bundle preview](https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md)? Supply a gateway origin and select a local scoped token file in the installer. Both are required even when a catalog lists no environment variables.
+
 | Command | What it does | Example |
 | --- | --- | --- |
-| `oaa mcp --url URL --token-file FILE` | Serves the gateway to an MCP client over stdio. | `oaa mcp --token-file .oaa/admin.token` |
+| `oaa mcp --url URL --token-file FILE` | Serves the gateway to an MCP client over stdio. | `oaa mcp --token-file .oaa/keys/mcp-reader.key` |
 | `oaa mcp inspect --config worker.json --server NAME [--tool NAME] [--cursor CURSOR]` | Lists the tools of an MCP server configured on a worker. | `oaa mcp inspect --config worker.json --server files` |
 | `oaa mcp prepare --config worker.json --server NAME --tool NAME --capability private/name --out NEW_DIRECTORY [--name N] [--version V] [--effect E] [--approval A] [--export-result] [--optional]` | Prepares a reviewable capability binding for one MCP tool. | `oaa mcp prepare --config worker.json --server files --tool read --capability private/read --out ./prepared` |
-| `oaa integration --out FILE --token-file FILE [--url URL]` | Writes an MCP client configuration (`mcpServers`) that starts `oaa mcp`; nothing is installed. | `oaa integration --out mcp.json --token-file .oaa/admin.token` |
+| `oaa integration --out FILE --token-file FILE [--url URL]` | Writes an MCP client configuration (`mcpServers`) that starts `oaa mcp`; nothing is installed. | `oaa integration --out mcp.json --token-file .oaa/keys/mcp-reader.key` |
 
 `oaa mcp-relay` is started by ACP agents from their session configuration; it is not for people.
 
