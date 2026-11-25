@@ -505,6 +505,8 @@ When upgrading a legacy catalog that has no per-run API-key usage table, the gat
 and records all previously counted interrupted-run usage in one transaction. An unreadable
 accounting record aborts the migration instead of publishing a partial table. Existing usage
 receipts are not reconstructed or overwritten from old run snapshots.
+An API key's in-memory active group is removed after its last run has a confirmed release.
+Unconfirmed settlement still occupies its reservation; historical counters are retained.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database

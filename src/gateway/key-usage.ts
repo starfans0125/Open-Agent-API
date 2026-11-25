@@ -163,6 +163,12 @@ export class KeyUsage {
     }
     active.add(runId);
   }
+  private releaseRun(keyId: string, runId: string): void {
+    const active = this.activeByKey.get(keyId);
+    if (!active) return;
+    active.delete(runId);
+    if (!active.size) this.activeByKey.delete(keyId);
+  }
   /** `totalTokens` is the run's cumulative usage; only what was not counted before is added. */
   stageFinish(
     keyId: string,
@@ -171,9 +177,7 @@ export class KeyUsage {
     totalTokens: number,
     settlement?: { id: string; previous: CountedRun | null },
   ): () => void {
-    const release = () => {
-      this.activeByKey.get(keyId)?.delete(runId);
-    };
+    const release = () => this.releaseRun(keyId, runId);
     const total = Math.max(0, Math.floor(totalTokens));
     const previous = settlement
       ? settlement.previous
@@ -223,7 +227,7 @@ export class KeyUsage {
   }
   confirmSettlement(keyId: string, runId: string, usedRuns: number, usedTokens: number) {
     this.usageCache.set(keyId, { usedRuns, usedTokens });
-    this.activeByKey.get(keyId)?.delete(runId);
+    this.releaseRun(keyId, runId);
   }
   reset(keyId: string, owner: string): void {
     this.store
