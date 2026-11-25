@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { get, type ClientRequest } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { AbortableWait } from '../src/core/abortable-wait.js';
 import { Fault, sha } from '../src/core/util.js';
@@ -46,6 +47,64 @@ test('large replay cancellation and deadlines remove waiters and permit legal si
   release();
   assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
 });
+
+test('gateway pressure interrupts an idle lease, but cannot account those bytes until transport closes', async () => {
+  const budget = new ReplayBudget({
+    gateway: 12,
+    subject: 8,
+    waiters: 4,
+    waitMs: 1000,
+    pressureMs: 30,
+  });
+  const stopped = Promise.withResolvers<void>();
+  let disconnects = 0;
+  const stalled = await budget.reserve('stalled', 6, signal, {
+    stalledSince: () => 0,
+    disconnect: () => {
+      disconnects++;
+      stopped.resolve();
+    },
+  });
+  const moving = await budget.reserve('moving', 6, signal, {
+    stalledSince: () => performance.now(),
+    disconnect: () => assert.fail('A progressing transport was interrupted'),
+  });
+  const next = budget.reserve('waiting', 6, signal);
+  await wait(stopped.promise);
+  assert.deepEqual(budget.usage(), { bytes: 12, waiting: 1 });
+  await delay(80);
+  assert.equal(disconnects, 1);
+  assert.deepEqual(budget.usage(), { bytes: 12, waiting: 1 });
+  stalled();
+  (await next)();
+  moving();
+  assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
+});
+
+for (const sameSubject of [true, false])
+  test(`no pressure eviction for ${sameSubject ? 'only a caller cap' : 'a progressing writer'}`, async () => {
+    const budget = new ReplayBudget({
+      gateway: 8,
+      subject: 8,
+      waiters: 4,
+      waitMs: 90,
+      pressureMs: 20,
+    });
+    let disconnected = false;
+    const release = await budget.reserve('holder', 8, signal, {
+      stalledSince: () => (sameSubject ? 0 : performance.now()),
+      disconnect: () => {
+        disconnected = true;
+      },
+    });
+    await assert.rejects(
+      Promise.resolve(budget.reserve(sameSubject ? 'holder' : 'other', 6, signal)),
+      { code: 'too_many_streams' },
+    );
+    assert.equal(disconnected, false);
+    assert.deepEqual(budget.usage(), { bytes: 8, waiting: 0 });
+    release();
+  });
 
 for (const allowed of [true, false])
   test(`budget wait rechecks access and the current page before materializing (allowed=${allowed})`, async () => {

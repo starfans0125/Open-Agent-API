@@ -12,7 +12,8 @@ const REPLAY_HIGH_WATER = 1024 * 1024;
 type ReplayStream = Pick<
   ReturnType<typeof openEventStream>,
   'closed' | 'backlog' | 'drained' | 'onClose' | 'onTransportClose'
->;
+> &
+  Partial<Pick<ReturnType<typeof openEventStream>, 'replayPressure'>>;
 
 /** Reads committed events by cursor; a stalled client never accumulates an in-memory event list. */
 export function attachRunReplay(
@@ -55,6 +56,7 @@ export function attachRunReplay(
       observer.subject,
       initial.bytes,
       cancellation.signal,
+      stream.replayPressure,
     );
     const release = typeof reservation === 'function' ? reservation : await reservation;
     if (stream.closed) {

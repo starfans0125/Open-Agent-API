@@ -302,6 +302,12 @@ alone. Waiters do not materialize the page; they recheck access and size before 
 leave on disconnect or after five seconds. An expired or full replay queue returns a stream
 capacity error without advancing the cursor. Small replay pages and live events do not use
 this budget, which is not a limit on all process memory.
+If a caller that fits its own budget waits on gateway capacity for 1.5 seconds, the gateway
+can disconnect a replay transport whose write queue has made no progress for at least
+1.5 seconds. It reclaims only one at a time, and accounts the bytes as free only when the
+transport closes. A caller-only quota wait never triggers this; progressing responses keep
+their leases. Reconnect from the last complete event ID after a disconnect.
+`node dist/bench/replay-pressure.js` exercises this case with five paused keys and a fast reader.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,

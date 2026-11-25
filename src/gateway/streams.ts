@@ -306,6 +306,15 @@ export function openEventStream(
     close,
     backlog,
     drained,
+    replayPressure: {
+      stalledSince: () => {
+        const bytes = backlog();
+        if (watchdog && !transportDone && (blocked || finishing) && bytes >= smallest && bytes > 0)
+          return progressAt;
+        return undefined;
+      },
+      disconnect: abortClose,
+    },
     get closed() {
       return closed;
     },
