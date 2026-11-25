@@ -62,7 +62,7 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
     boundary: (approvals = []) => {
       checkAbort(controller.signal);
       // Replaying confirmed steps is not progress; it must not trigger a yield loop.
-      if (slice.progressed && rt.admission.queue.length) throw new SchedulingSuspension(approvals);
+      if (slice.progressed && rt.admission.queue.size) throw new SchedulingSuspension(approvals);
     },
   };
   const orchestration = orchestrationMode(run, agent);

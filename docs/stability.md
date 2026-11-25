@@ -345,6 +345,10 @@ durable run durations.
 and a blocked slot, without a live model. Use
 `node --expose-gc dist/bench/queue-estimate-scale.js --mode distinct` to measure the pure
 estimator on a large queue of unique durations; `--mode shared` measures repeated samples.
+The admission FIFO indexes run IDs for deduplication, cancellation and promotion of existing
+delegated runs. These operations do not scan or shift the queue. The dispatch and persistence
+rules are unchanged. `node dist/bench/admission-queue.js` measures in-memory enqueue and drain
+with a fixture executor and no storage or model calls.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,

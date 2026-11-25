@@ -30,7 +30,7 @@ export function start(rt: KernelRuntime): void {
       finishOrphan(rt, run, blocked === 'unlinked');
       continue;
     }
-    if (!rt.admission.queue.includes(run.id)) rt.admission.queue.push(run.id);
+    rt.admission.enqueue(run.id);
     // 进程内的密钥并发计数不持久化：重启后重新入队的运行重新计入（不增加已用运行次数）。
     rt.auth()?.rejoinKeyRun(run.checkpoint.keyId, run.id);
     if (run.checkpoint.suspension) {

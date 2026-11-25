@@ -15,6 +15,7 @@ import { parkedFailure } from './client-tools.js';
 import { estimateStart, type Sample } from './queue-estimate.js';
 import { terminalEventType } from './run-state.js';
 import type { KernelLimits, QueueInsight } from './types.js';
+import { AdmissionQueue } from './admission-queue.js';
 
 type AgentIdentity = Pick<Run, 'owner' | 'agentId'>;
 const sampleKey = ({ owner, agentId }: AgentIdentity) => JSON.stringify([owner, agentId]);
@@ -40,7 +41,7 @@ export class Admission {
   private readonly unreadable = new Set<string>();
   private readWake?: NodeJS.Timeout;
   private readDelay = 20;
-  queue: string[] = [];
+  readonly queue = new AdmissionQueue();
   /**
    * 占用运行槽的运行数。不变量：执行中的运行数 = active + 借出运行槽的父运行数；
    * 0 <= active <= maxActiveRuns（只在中止拆除时，归还运行槽的父运行可以不等空位，短暂超出）。
@@ -173,30 +174,30 @@ export class Admission {
 
   queueInsights(owner: string, targets: readonly Pick<Run, 'id' | 'status'>[]) {
     const result = new Map<string, QueueInsight>();
-    const atPosition = new Set<number>();
-    let last = -1;
+    const requested = new Set<string>();
     for (const { id, status } of targets) {
       if (status === 'in_progress') {
         const waiting = this.rt.hub.waiting(id, owner);
         if (waiting) result.set(id, waiting);
       } else if (status === 'queued') {
-        const index = this.queue.indexOf(id);
-        if (index === -1)
+        if (!this.queue.has(id))
           result.set(id, {
             position: null,
             ahead: null,
             reason: 'unknown',
             estimated_start_ms: null,
           });
-        else {
-          atPosition.add(index);
-          last = Math.max(last, index);
-        }
+        else requested.add(id);
       }
     }
-    if (last < 0) return result;
-    const queue = this.queue.slice(0, last + 1);
-    const identities = this.rt.store.queuedRunIdentities(queue.slice(0, last));
+    if (!requested.size) return result;
+    const queue: string[] = [];
+    let remaining = requested.size;
+    for (const id of this.queue) {
+      queue.push(id);
+      if (requested.has(id) && --remaining === 0) break;
+    }
+    const identities = this.rt.store.queuedRunIdentities(queue.slice(0, -1));
     const samples = new Map<string, Sample>();
     const sample = (agent: AgentIdentity) => {
       const key = sampleKey(agent);
@@ -214,8 +215,8 @@ export class Admission {
     }));
     const ahead: Sample[] = [];
     let sameOwner = 0;
-    for (const [index, id] of queue.entries()) {
-      if (atPosition.has(index)) {
+    for (const id of queue) {
+      if (requested.has(id)) {
         const recorded = this.rt.store.queueReason(id);
         result.set(id, {
           position: sameOwner + 1,
@@ -246,8 +247,8 @@ export class Admission {
     // 旧任务还没清理完（让出或换人后在 .finally 之前就回到了队列）的运行不启动第二个 execute：
     // 放回队尾，旧任务的 .finally 会再 pump 一次。本轮只看一遍队列，不会忙等。
     const deferred: string[] = [];
-    while (this.active < this.rt.limits.maxActiveRuns && this.queue.length) {
-      const runId = this.queue.shift()!;
+    while (this.active < this.rt.limits.maxActiveRuns && this.queue.size) {
+      const runId = this.queue.take()!;
       if (this.tasks.has(runId) || this.unreadable.has(runId)) {
         deferred.push(runId);
         continue;
@@ -319,7 +320,7 @@ export class Admission {
   }
   /** 入队；已经在队列里的运行不重复入队。 */
   enqueue(runId: string): void {
-    if (!this.queue.includes(runId)) this.queue.push(runId);
+    this.queue.append(runId);
   }
   clearParked(runId: string): void {
     clearTimeout(this.parked.get(runId));
@@ -346,7 +347,7 @@ export class Admission {
       }),
       () => {
         this.clearParked(run.id);
-        this.queue = this.queue.filter((id) => id !== run.id);
+        this.queue.remove(run.id);
       },
       () => this.rt.releaseRun(run),
       writer,

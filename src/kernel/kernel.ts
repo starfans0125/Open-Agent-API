@@ -99,7 +99,7 @@ export class Kernel {
   } {
     return {
       active: this.admission.active,
-      queued: this.admission.queue.length,
+      queued: this.admission.queue.size,
       parked: this.admission.parked.size,
       lent: this.admission.lent.size,
       executing: this.admission.tasks.size,
@@ -121,13 +121,7 @@ export class Kernel {
     cancel: (principal, runId) => this.cancel(principal, runId),
     providerKey: (runId) => this.byokKeys.get(runId),
     closing: () => this.closing,
-    prioritize: (runId) => {
-      const index = this.admission.queue.indexOf(runId);
-      if (index > 0) {
-        this.admission.queue.splice(index, 1);
-        this.admission.queue.unshift(runId);
-      }
-    },
+    prioritize: (runId) => this.admission.queue.prioritize(runId),
     lendSlot: (runId) => this.admission.lendSlot(runId),
     reclaimSlot: (runId, signal) => this.admission.reclaimSlot(runId, signal),
   };
@@ -177,15 +171,8 @@ export class Kernel {
   private context(run: Run): Promise<WorkContext> {
     return context(this.rt, run);
   }
-  /** 测试（test/admission-fallback.test.ts）经类型断言直接触碰的准入内部：保留同名转发。 */
-  private get queue(): string[] {
-    return this.admission.queue;
-  }
   private pump(): void {
     this.admission.pump();
-  }
-  private enqueue(runId: string): void {
-    this.admission.enqueue(runId);
   }
   /** Test/diagnostic view: whether the gateway currently holds a caller key for this run. */
   holdsProviderKey(runId: string): boolean {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Fault } from '../src/core/util.js';
+import type { Admission } from '../src/kernel/admission.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, FixtureModel, secondToken, setup, waitFor } from './helpers.js';
 import { queueViewFixture } from './queue-view-fixture.js';
@@ -8,8 +9,9 @@ import { queueViewFixture } from './queue-view-fixture.js';
 test('cold queue views share metadata reads without loading queued payloads', async (t) => {
   const s = await queueViewFixture();
   try {
-    const queue = (s.kernel as unknown as { queue: string[] }).queue;
-    queue.unshift('unavailable-queue-entry');
+    const { admission } = s.kernel as unknown as { admission: Admission };
+    admission.enqueue('unavailable-queue-entry');
+    admission.queue.prioritize('unavailable-queue-entry');
     const fullReads = t.mock.method(s.store, 'run', s.store.run.bind(s.store));
     const read = s.store.queuedRunIdentities.bind(s.store);
     const metadata = t.mock.method(s.store, 'queuedRunIdentities', read);

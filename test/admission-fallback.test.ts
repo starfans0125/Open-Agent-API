@@ -9,6 +9,7 @@ import {
   isUncertainWhenStarted,
 } from '../src/core/errors.js';
 import { Fault } from '../src/core/util.js';
+import type { Admission } from '../src/kernel/admission.js';
 import { setup, FixtureModel, agent, principal, waitFor } from './helpers.js';
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
@@ -17,8 +18,7 @@ const invoke = (body: Record<string, unknown>) => invocationSchema.parse(body);
 const internals = (s: Fixture) =>
   s.kernel as unknown as {
     pump(): void;
-    enqueue(runId: string): void;
-    queue: string[];
+    admission: Admission;
     closing: boolean;
   };
 const fallbackEvents = (s: Fixture, runId: string) =>
@@ -189,15 +189,16 @@ test('准入：换人后的运行在旧任务清理前被再次 pump，不会重
 test('准入：同一个运行不会重复入队', async () => {
   const s = await setup(new FixtureModel(), { maxActiveRuns: 1 });
   try {
-    const k = internals(s);
-    k.enqueue('resp_x');
-    k.enqueue('resp_x');
-    k.enqueue('resp_y');
+    const { admission } = internals(s);
+    admission.enqueue('resp_x');
+    admission.enqueue('resp_x');
+    admission.enqueue('resp_y');
     assert.deepEqual(
-      k.queue.filter((id) => id.startsWith('resp_x') || id.startsWith('resp_y')),
+      [...admission.queue].filter((id) => id.startsWith('resp_x') || id.startsWith('resp_y')),
       ['resp_x', 'resp_y'],
     );
-    k.queue.length = 0;
+    admission.queue.remove('resp_x');
+    admission.queue.remove('resp_y');
   } finally {
     await s.cleanup();
   }

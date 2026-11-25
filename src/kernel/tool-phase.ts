@@ -59,7 +59,7 @@ export async function runToolPhase(
       if (halted || signal.aborted) return;
       const index = cursor;
       if (index >= calls.length) return;
-      if (index >= limit && slice.progressed && rt.admission.queue.length) {
+      if (index >= limit && slice.progressed && rt.admission.queue.size) {
         halted = true;
         yielding = true;
         return;

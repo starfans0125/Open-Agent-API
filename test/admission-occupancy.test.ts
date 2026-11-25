@@ -52,19 +52,21 @@ test('occupancy keeps recent executions and reloads durable timing after evictio
     });
     let sequence = 0;
     const execute = async (ids: string[]) => {
-      lane.queue = ids.map((id) => id + ':' + sequence++);
+      for (const id of ids) lane.enqueue(id + ':' + sequence++);
       lane.pump();
       for (let i = 0; i < 5 && lane.tasks.size; i++) await nextTurn();
       assert.equal(lane.tasks.size, 0);
-      assert.equal(lane.queue.length, 0);
+      assert.equal(lane.queue.size, 0);
       assert.equal(lane.active, 0);
     };
     const estimate = () => {
-      lane.queue = [cold + ':probe', 'target'];
+      lane.enqueue(cold + ':probe');
+      lane.enqueue('target');
       try {
         return lane.queueInsight('target', 'owner', 'queued')?.estimated_start_ms;
       } finally {
-        lane.queue = [];
+        lane.queue.remove(cold + ':probe');
+        lane.queue.remove('target');
       }
     };
     await execute([cold]);
