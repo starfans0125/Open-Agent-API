@@ -10,7 +10,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Auth } from './auth.js';
 import type { Principal } from '../core/contracts.js';
 import { Fault, noAgent } from '../core/util.js';
-import { claudeModelInfo, openaiModel, modelAliases } from './compat-models.js';
+import { claudeModelInfo, openaiModel, modelAliases, findModelAlias } from './compat-models.js';
 
 const notFound = (req: FastifyRequest) =>
   new Fault(
@@ -120,7 +120,7 @@ export function registerGeminiModelRoutes(
   const find = (req: FastifyRequest) => {
     auth.require(req.principal, 'read');
     const id = decodeURIComponent(String((req.params as { '*': string })['*'] ?? ''));
-    const found = modelAliases(agents(req.principal)).find((a) => a.id === id);
+    const found = findModelAlias(agents(req.principal), id);
     if (!found) throw noAgent();
     return found;
   };

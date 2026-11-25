@@ -11,6 +11,8 @@ import { sha } from '../src/core/util.js';
 import { agent, secondToken, setup, token } from './helpers.js';
 
 const model = 'agent/sample';
+const detail = '/v1/models/' + encodeURIComponent(model);
+const catalog = (url: string) => url === detail || url === '/v1/models';
 type Call = { method: string; path: string; key: string };
 async function fixture(t: TestContext) {
   const s = await setup();
@@ -93,7 +95,7 @@ test('an inconclusive observation never changes the caller file or issues a cred
     },
   ];
   for (const fail of failures) {
-    f.fault.intercept = (c) => (c.path === '/v1/models' ? fail() : undefined);
+    f.fault.intercept = (c) => (catalog(c.path) ? fail() : undefined);
     await assert.rejects(f.quick(), { code: 'caller_key_unverified' });
     await assert.rejects(f.connect(), { code: 'caller_key_unverified' });
   }
@@ -114,11 +116,76 @@ test('a restricted key is not widened; connect may reuse a separately confirmed 
   assert.equal(scoped, path.join(f.dir, 'sample.key'));
   assert.equal(f.issues(), 2);
   f.fault.intercept = (c) =>
-    c.key === before.toString().trim() && c.path === '/v1/models'
+    c.key === before.toString().trim() && catalog(c.path)
       ? new Response('{}', { status: 503 })
       : undefined;
   assert.equal(await f.connect(), scoped);
   assert.equal(f.issues(), 2);
+});
+
+test('checking one known caller grant does not download the whole model catalog', async (t) => {
+  const f = await fixture(t);
+  await f.original();
+  for (let i = 0; i < 255; i++)
+    f.s.store.publish(
+      'owner',
+      makeBundle(agent({ id: 'agent/bench-' + String(i).padStart(3, '0') })),
+    );
+  const seen: string[] = [];
+  let bodyBytes: Promise<number> | undefined;
+  f.fault.after = (c, r) => {
+    seen.push(c.path);
+    bodyBytes = r
+      .clone()
+      .arrayBuffer()
+      .then((b) => b.byteLength);
+    return r;
+  };
+  assert.ok((await f.quick()).reused);
+  assert.deepEqual(seen, [detail]);
+  const list = await f.s.request(
+    'GET',
+    '/v1/models',
+    undefined,
+    (await readFile(f.file, 'utf8')).trim(),
+  );
+  assert.equal(list.json().data.length, 256);
+  assert.ok(bodyBytes);
+  assert.ok((await bodyBytes) < Buffer.byteLength(list.body) / 100);
+  assert.equal(f.issues(), 1);
+  assert.equal(f.s.driver.calls, 0);
+});
+
+test('only an unsupported model detail request falls back to a verified legacy list', async (t) => {
+  const f = await fixture(t);
+  await f.original();
+  for (const status of [404, 405, 501]) {
+    const seen: string[] = [];
+    f.fault.intercept = (c) => {
+      seen.push(c.path);
+      return c.path === detail
+        ? Response.json({ error: { code: 'route_not_found' } }, { status })
+        : undefined;
+    };
+    assert.ok((await f.quick()).reused);
+    assert.deepEqual(seen, [detail, '/v1/models']);
+  }
+  for (const response of [
+    () => new Response('{}', { status: 503 }),
+    () => Response.json({ object: 'model', id: 'agent/wrong' }),
+  ]) {
+    const seen: string[] = [];
+    f.fault.intercept = (c) => {
+      seen.push(c.path);
+      return c.path === detail ? response() : undefined;
+    };
+    await assert.rejects(f.quick(), { code: 'caller_key_unverified' });
+    assert.deepEqual(seen, [detail]);
+  }
+  f.fault.intercept = (c) =>
+    c.path === detail ? new Response('{}', { status: 404 }) : new Response('{}', { status: 502 });
+  await assert.rejects(f.quick(), { code: 'caller_key_unverified' });
+  assert.equal(f.issues(), 1);
 });
 
 test('connect preserves a revoked original and reuses one agent-scoped replacement', async (t) => {

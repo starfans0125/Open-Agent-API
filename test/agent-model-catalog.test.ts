@@ -4,12 +4,51 @@ import { parseAgyModels, parseAcpModels, ModelCatalogCache } from '../src/engine
 import path from 'node:path';
 import { setup, agent, principal, waitFor } from './helpers.js';
 import { makeBundle } from '../src/lang/bundle.js';
+import { findModelAlias, modelAliases } from '../src/gateway/compat-models.js';
 import { workerSchema } from '../src/config/config.js';
 import { runAcp } from '../src/engines/acp.js';
 import { createGateway } from '../src/gateway/server.js';
 import { gatewaySchema } from '../src/config/config.js';
 import { discoverAgentModels } from '../src/engines/model-discovery.js';
 import { MAX_AGENT_MODELS, modelCatalogSchema } from '../src/core/model-catalog.js';
+
+test('model detail matches listing semantics without expanding unrelated routes', () => {
+  const rows = [
+    { id: 'agent/plain', routes: [{ id: 'not-an-alias' }] },
+    {
+      id: 'agent/first',
+      model_policy: { mode: 'discover' },
+      routes: [{ id: 'fast' }, { id: 'local' }, { id: 'local' }],
+    },
+    { id: 'agent/second', orchestration: {}, routes: [{ id: 'route/one' }] },
+  ];
+  const expanded = modelAliases(rows);
+  for (const id of [
+    ...expanded.map((row) => row.id),
+    'unknown',
+    'agent/plain@fast',
+    'agent/first@',
+    'agent/second@x@y',
+  ]) {
+    assert.deepEqual(
+      findModelAlias(rows, id),
+      expanded.find((row) => row.id === id),
+    );
+  }
+  let unrelatedReads = 0;
+  const unrelated = {
+    id: 'agent/unrelated',
+    model_policy: {},
+    get routes() {
+      unrelatedReads++;
+      return [{ id: 'other' }];
+    },
+  };
+  const withoutExpansion = [unrelated, ...rows];
+  for (const id of ['agent/first', 'agent/first@local', 'agent/first@none', 'absent@other'])
+    findModelAlias(withoutExpansion, id);
+  assert.equal(unrelatedReads, 0);
+});
 
 test('large real-world ACP catalogs are complete and oversized catalogs explicitly report truncation', async () => {
   const session = {

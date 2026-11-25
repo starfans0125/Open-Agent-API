@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Verifying a known caller key fetches just the selected model rather than downloading the catalog. Gateways without a model-detail endpoint still use the list. Individual model lookups no longer expand the aliases of unrelated agents.
 - Quickstart and connect no longer issue caller keys just because a check timed out or the gateway returned a temporary error. Quickstart preserves a restricted key and installs a confirmed replacement for a rejected one without deleting the original first.
 - After an interrupted first setup, `oaa init` can finish with the original private owner key. It refuses unsafe or incomplete keys and never overwrites an existing configuration or issues a replacement key for it.
 - Desktop startup, quickstart, model connection and local backend configuration now stage edits before replacing the profile. A failed write keeps the previous configuration; competing OAA writers reject stale edits rather than silently overwriting them.

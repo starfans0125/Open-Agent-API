@@ -84,11 +84,28 @@ export async function checkCallerGrant(
   client: GatewayClient,
   agentId: string,
 ): Promise<'usable' | 'not-granted' | 'rejected'> {
+  const request = { signal: AbortSignal.timeout(5000) };
   try {
+    try {
+      const detail = await client.request<{ object?: unknown; id?: unknown }>(
+        'GET',
+        '/v1/models/' + encodeURIComponent(agentId),
+        undefined,
+        request,
+      );
+      if (detail?.object !== 'model' || detail.id !== agentId) throw callerKeyUnverified();
+      return 'usable';
+    } catch (error) {
+      if (error instanceof Fault && error.status === 404 && error.code === 'agent_not_found')
+        return 'not-granted';
+      // Older gateways can implement the collection but not its detail route. A bare 404 alone
+      // is not proof the key was rejected; only the legacy catalog may answer this fallback.
+      if (!(error instanceof Fault) || ![404, 405, 501].includes(error.status)) throw error;
+    }
     const body = await client.request<{
       object?: unknown;
       data?: unknown;
-    }>('GET', '/v1/models', undefined, { timeoutMs: 5000 });
+    }>('GET', '/v1/models', undefined, request);
     if (
       body?.object !== 'list' ||
       !Array.isArray(body.data) ||
