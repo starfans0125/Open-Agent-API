@@ -2,7 +2,6 @@ import { applySecurityProfile } from './security-profile.js';
 import { z } from 'zod';
 import { readFile, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   capabilitySchema,
@@ -10,7 +9,8 @@ import {
   executionLevels,
   keyQuotaSchema,
 } from '../core/contracts.js';
-import { Fault, writePrivate } from '../core/util.js';
+import { Fault } from '../core/util.js';
+import { publishInitialFiles, requireNewConfig } from './initial-files.js';
 import { whichSync } from '../core/which.js';
 import { discoverAcpAgents, discoveredAdapterEntry, nativeEngines } from './agent-presets.js';
 
@@ -484,8 +484,8 @@ export function validateEndpoint(url: string, websocket = false): void {
 export async function initialize(root: string): Promise<string> {
   const data = path.resolve(root);
   await mkdir(data, { recursive: true, mode: 0o700 });
-  await writePrivate(data, 'admin.token', randomBytes(32).toString('base64url'), true);
   const file = path.join(data, 'config.json');
+  await requireNewConfig(file);
   const native: Record<string, unknown> = {};
   for (const [engine, command] of Object.entries({
     codex: 'codex',
@@ -519,6 +519,6 @@ export async function initialize(root: string): Promise<string> {
       adapters,
     },
   });
-  await writePrivate(data, 'config.json', JSON.stringify(config, null, 2) + '\n', true);
+  await publishInitialFiles(data, JSON.stringify(config, null, 2) + '\n');
   return file;
 }

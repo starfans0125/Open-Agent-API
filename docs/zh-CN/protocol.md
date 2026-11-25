@@ -1003,6 +1003,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `bundle_not_loaded` | 409 | 所需能力包尚未安装到 worker |
 | `insecure_endpoint` | 400 | 远程端点必须使用 TLS 且不得包含凭据 |
 | `invalid_credential` | 500 | 服务或节点令牌少于 24 个字符（配置错误） |
+| `profile_key_conflict` | 409 | 首次初始化无法确认已有管理员密钥完整且私有，不会替换密钥 |
 | `key_not_found` | 404 | 该 owner 下找不到 API 密钥 |
 | `node_authentication_denied` | — | worker 侧：网关拒绝节点凭据，停止重连 |
 | `node_connection_failed` | — | worker 侧：连接网关失败 |

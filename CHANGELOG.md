@@ -4,6 +4,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- After an interrupted first setup, `oaa init` can finish with the original private owner key. It refuses unsafe or incomplete keys and never overwrites an existing configuration or issues a replacement key for it.
+
 ## 0.0.72 (2026-11-24)
 
 - On macOS and Linux, discovering agents checks executable paths without opening the binaries. An agent installed on a removable volume no longer holds up startup while the OS requests access to its contents.

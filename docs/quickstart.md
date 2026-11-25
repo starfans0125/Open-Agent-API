@@ -21,6 +21,8 @@ npm run oaa -- quickstart
 
 `quickstart` creates `.oaa/`, starts the gateway bound strictly to `127.0.0.1:8787`, publishes an offline sample agent (`agent/sample`, requiring no model key), and verifies a live loopback call. Open `http://127.0.0.1:8787` in your browser and load `.oaa/admin.token` in the connection dialog to enter the admin console.
 
+If first setup stopped after writing `admin.token` but before creating `config.json`, rerun `quickstart` with the same `--dir`. It can reuse a complete, private owner key in the original format. Do not delete the key. If the key is unsafe or the configuration is damaged, keep the profile for recovery and use a new private directory to start separately; `oaa init` does not overwrite a configuration.
+
 ---
 
 ## Step 1: Publish Your First Agent
