@@ -19,7 +19,23 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { initialize, loadConfig } from '../src/config/config.js';
-import { classifyWindowsProfileAcl, restrictToOwner } from '../src/core/win-acl.js';
+import {
+  classifyWindowsProfileAcl,
+  restrictToOwner,
+  runWindowsProfileScript,
+} from '../src/core/win-acl.js';
+
+test(
+  'native profile probes do not load modules advertised by the invoking shell',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const answer = await runWindowsProfileScript(
+      "if ($env:PSModulePath.Contains('oaa-untrusted-module-path')) {exit 2}; [Console]::Out.Write('system-module-path')",
+      { PSModulePath: 'C:\\oaa-untrusted-module-path' },
+    );
+    assert.equal(answer, 'system-module-path');
+  },
+);
 
 test('Windows owner-key decisions distinguish readable directories from writable directories or shared keys', () => {
   const self = 'S-1-5-21-123-1001',

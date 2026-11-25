@@ -41,18 +41,9 @@ test('a profile edit publishes whole bytes, preserves protection and rejects sta
     execFileSync('/bin/chmod', ['+a', 'everyone deny execute', file]);
     execFileSync('/usr/bin/xattr', ['-w', 'dev.oaa.test', 'retained', file]);
   }
-  const descriptor = () =>
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        '(Get-Acl -LiteralPath $env:OAA_TEST_CONFIG).Sddl',
-      ],
-      { env: { ...process.env, OAA_TEST_CONFIG: file }, encoding: 'utf8' },
-    ).trim();
+  const descriptor = () => execFileSync('icacls.exe', [file], { encoding: 'utf8' }).trim();
   const originalAcl = process.platform === 'win32' ? descriptor() : null;
+  if (originalAcl !== null) await writeFile(file + ':oaa-profile-test', 'retained');
   const mode = (await lstat(file)).mode;
   await replaceProfileConfig(file, original, changed);
   assert.equal(await readFile(file, 'utf8'), changed);
@@ -64,7 +55,10 @@ test('a profile edit publishes whole bytes, preserves protection and rejects sta
       'retained',
     );
   }
-  if (originalAcl !== null) assert.equal(descriptor(), originalAcl);
+  if (originalAcl !== null) {
+    assert.ok(descriptor() === originalAcl, 'the destination DACL changed');
+    assert.equal(await readFile(file + ':oaa-profile-test', 'utf8'), 'retained');
+  }
   await assert.rejects(replaceProfileConfig(file, original, 'stale'), {
     code: 'profile_config_conflict',
   });

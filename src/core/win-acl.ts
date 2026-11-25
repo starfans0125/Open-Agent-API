@@ -16,6 +16,10 @@ export async function runWindowsProfileScript(
   const system = process.env.SystemRoot;
   if (!system || !path.isAbsolute(system)) throw new Error('Windows system directory unavailable.');
   const ps = path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const env = { ...process.env, ...extraEnv };
+  // A parent pwsh or developer shell may advertise modules for a different .NET runtime.
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'psmodulepath') delete env[key];
+  env.PSModulePath = path.join(path.dirname(ps), 'Modules');
   return new Promise((resolve, reject) => {
     const child = execFile(
       ps,
@@ -27,7 +31,7 @@ export async function runWindowsProfileScript(
         Buffer.from(command, 'utf16le').toString('base64'),
       ],
       {
-        env: { ...process.env, ...extraEnv },
+        env,
         windowsHide: true,
         timeout: 15000,
         maxBuffer: 128 * 1024,
@@ -75,22 +79,41 @@ export function classifyWindowsProfileAcl(value: { user: string; items: Descript
 export async function orphanKeyPrivacy(file: string, dir: string): Promise<string> {
   const script = `
     $ErrorActionPreference = 'Stop'
+    $phase = 'identity'
     try {
       $sid = [System.Security.Principal.SecurityIdentifier]
+      $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Access'
       $list = @(foreach ($target in @($env:OAA_INIT_DIR, $env:OAA_INIT_KEY)) {
-        $acl = Get-Acl -LiteralPath $target
+        if ($target -eq $env:OAA_INIT_DIR) {
+          $phase = 'directory-descriptor'
+          $acl = [System.IO.Directory]::GetAccessControl($target,$sections)
+        } else {
+          $phase = 'key-descriptor'
+          $acl = [System.IO.File]::GetAccessControl($target,$sections)
+        }
+        $phase = 'access-rules'
         $rules = @(foreach ($ace in $acl.GetAccessRules($true, $true, $sid)) {
           @{ who=$ace.IdentityReference.Value; kind=[int]$ace.AccessControlType; flags=[int]$ace.PropagationFlags; rights=[long]$ace.FileSystemRights }
         })
         @{ owner=($acl.GetOwner($sid)).Value; rules=$rules }
       })
-      $result = @{ user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; items=$list }
+      $phase = 'serialize'
+      $result = @{ user=$user; items=$list }
       [Console]::Out.Write((ConvertTo-Json -InputObject $result -Compress -Depth 6))
-    } catch { [Console]::Out.Write('acl-query-error'); exit 1 }`;
+    } catch { [Console]::Out.Write(('{"failure":"' + $phase + ':' + $_.Exception.GetBaseException().GetType().Name + '"}')) }`;
   try {
-    return classifyWindowsProfileAcl(
-      JSON.parse(await runWindowsProfileScript(script, { OAA_INIT_DIR: dir, OAA_INIT_KEY: file })),
+    const value = JSON.parse(
+      await runWindowsProfileScript(script, { OAA_INIT_DIR: dir, OAA_INIT_KEY: file }),
     );
+    if (
+      typeof value?.failure === 'string' &&
+      /^(identity|directory-descriptor|key-descriptor|access-rules|serialize):[A-Za-z]{1,64}Exception$/.test(
+        value.failure,
+      )
+    )
+      return value.failure;
+    return classifyWindowsProfileAcl(value);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     return typeof code === 'number' ? `acl-query-exit-${code}` : 'acl-query-unavailable';
