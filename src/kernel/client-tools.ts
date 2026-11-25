@@ -21,7 +21,11 @@ import type {
 } from '../core/contracts.js';
 import { capabilitySchema, terminal, visibleSubject } from '../core/contracts.js';
 import { JsonSchemas } from '../core/schemas.js';
-import { findStepApproval, pendingApprovalIds, pendingApprovals } from '../store/approval-rows.js';
+import {
+  findPendingRelayApproval,
+  findStepApproval,
+  pendingApprovalIds,
+} from '../store/approval-rows.js';
 import { ApprovalSuspension } from '../core/suspension.js';
 import { Fault, boundedJson, checkAbort, id } from '../core/util.js';
 import type { Approval, Store } from '../store/store.js';
@@ -451,9 +455,7 @@ export async function abandonCallerTool(
   signal: AbortSignal,
 ): Promise<void> {
   if (typeof relayCallId !== 'string' || !relayCallId) return;
-  const action = pendingApprovals(store, run.id, 'client_tool').find(
-    (a) => a.detail.relay_call_id === relayCallId.slice(0, 160),
-  );
+  const action = findPendingRelayApproval(store, run.id, run.owner, relayCallId.slice(0, 160));
   if (!action) return;
   const guard = store.runCheckpoints.guard(run, signal);
   for (;;) {

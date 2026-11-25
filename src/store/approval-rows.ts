@@ -6,9 +6,26 @@ export type { Approval };
 type Db = { prepare(sql: string): StatementSync };
 const isPending = "json_valid(payload) AND json_extract(payload,'$.status')='pending'";
 const pending = 'run_id=? AND ' + isPending;
+const relayId = "json_extract(payload,'$.detail.relay_call_id')";
+const isPendingRelay = `${isPending} AND json_extract(payload,'$.kind')='client_tool' AND ${relayId} IS NOT NULL`;
 export function installApprovalIndexes(db: DatabaseSync) {
   db.exec(`CREATE INDEX IF NOT EXISTS approval_pending_run ON approvals(run_id) WHERE ${isPending};
-    CREATE INDEX IF NOT EXISTS approval_step_run ON approvals(run_id,json_extract(payload,'$.stepId')) WHERE json_valid(payload);`);
+    CREATE INDEX IF NOT EXISTS approval_step_run ON approvals(run_id,json_extract(payload,'$.stepId')) WHERE json_valid(payload);
+    CREATE INDEX IF NOT EXISTS approval_pending_relay ON approvals(run_id,owner,${relayId}) WHERE ${isPendingRelay};`);
+}
+
+export function findPendingRelayApproval(
+  db: Db,
+  runId: string,
+  owner: string,
+  callId: string,
+): Approval | undefined {
+  const row = db
+    .prepare(
+      `SELECT payload FROM approvals WHERE run_id=? AND owner=? AND ${isPendingRelay} AND ${relayId}=? ORDER BY rowid LIMIT 1`,
+    )
+    .get(runId, owner, callId);
+  return row ? publicApproval(row.payload) : undefined;
 }
 export function approvalRows(db: Db, runId: string): Approval[] {
   return db
