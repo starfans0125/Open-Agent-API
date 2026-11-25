@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- A2A task receipts can be recorded sooner after brief SQLite write contention without changing writer order or acknowledging an uncommitted receipt.
 - A saved A2A task receipt remains usable for readback after a local output write failure. A task already known to be terminal is not cancelled again.
 - A2A requires replies to match the current JSON-RPC request and task. An error without a confirmed outcome leaves the run interrupted, rather than assuming that the peer did not act.
 - Owners can check an acknowledged A2A task on its original worker and peer after a gateway restart. The lookup never resends the message or changes the interrupted run.

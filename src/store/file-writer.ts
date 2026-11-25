@@ -4,7 +4,11 @@ import { isWriteContended, isWriteUnavailable } from './checkpoint.js';
 import { tryBeginWrite } from './write-lock.js';
 
 export type UploadGuard = (() => void) & { onDisconnect?: (notify: () => void) => () => void };
-type WaitOptions = { until?: number; onWait?: () => void };
+type WaitOptions = { until?: number; onWait?: () => void; promptProbe?: true };
+const PROBE_START_MS = 10;
+const PROBE_MAX_MS = 100;
+const PROMPT_PROBE_MS = 25;
+const PROMPT_WINDOW_MS = 250;
 const stopping = () => new Fault('shutting_down', 'File storage is shutting down.', 503);
 const busy = () =>
   new RetryLaterFault(
@@ -47,6 +51,7 @@ export class UploadWaitBudget {
 type Waiter = {
   owner: string;
   checkpoint: boolean;
+  promptProbe: boolean;
   admitted?: boolean;
   until: number;
   unavailable: () => Fault;
@@ -82,8 +87,9 @@ export class FileWriter {
   private timeout?: StatementSync;
   private timer?: NodeJS.Timeout;
   private wakeAt = Infinity;
-  private probeAt = 0;
-  private backoff = 10;
+  private contention?: { since: number; last: number; normalAt: number };
+  private backoff = PROBE_START_MS;
+  private promptWaiters = 0;
   constructor(private db: DatabaseSync) {}
 
   close() {
@@ -131,6 +137,7 @@ export class FileWriter {
   private remove(w: Waiter, rotate = false) {
     const group = this.owners.get(w.owner);
     if (!group?.delete(w)) return false;
+    if (w.promptProbe) this.promptWaiters--;
     if (!group.size || rotate) {
       this.owners.delete(w.owner);
       if (group.size) this.owners.set(w.owner, group);
@@ -141,8 +148,7 @@ export class FileWriter {
       clearTimeout(this.timer);
       this.timer = undefined;
       this.wakeAt = Infinity;
-      this.backoff = 10;
-      this.probeAt = 0;
+      this.resetProbe();
     }
     return true;
   }
@@ -151,14 +157,34 @@ export class FileWriter {
     if (!w.admitted && this.remove(w)) w.reject(error);
   }
 
+  private resetProbe() {
+    this.contention = undefined;
+    this.backoff = PROBE_START_MS;
+  }
+
   private blocked() {
-    this.probeAt = performance.now() + this.backoff;
-    this.backoff = Math.min(100, this.backoff * 2);
+    const now = performance.now();
+    this.contention = {
+      since: this.contention?.since ?? now,
+      last: now,
+      normalAt: now + this.backoff,
+    };
+    this.backoff = Math.min(PROBE_MAX_MS, this.backoff * 2);
+  }
+
+  private nextProbeAt() {
+    const contention = this.contention;
+    if (!contention) return 0;
+    // One shorter shared probe cadence per busy period, without moving any owner in the queue.
+    const promptAt = contention.last + PROMPT_PROBE_MS;
+    return this.promptWaiters && promptAt <= contention.since + PROMPT_WINDOW_MS
+      ? Math.min(promptAt, contention.normalAt)
+      : contention.normalAt;
   }
 
   private schedule() {
     if (!this.owners.size) return;
-    let at = this.probeAt;
+    let at = this.nextProbeAt();
     for (const group of this.owners.values()) for (const w of group) at = Math.min(at, w.until);
     if (this.timer && this.wakeAt <= at) return;
     clearTimeout(this.timer);
@@ -181,7 +207,7 @@ export class FileWriter {
         }
       }
     const slice = performance.now() + 4;
-    while (this.owners.size && performance.now() >= this.probeAt) {
+    while (this.owners.size && performance.now() >= this.nextProbeAt()) {
       const group = this.owners.values().next().value!;
       const w = group.values().next().value!;
       let granted = false;
@@ -193,8 +219,7 @@ export class FileWriter {
           this.blocked();
           break;
         }
-        this.backoff = 10;
-        this.probeAt = 0;
+        this.resetProbe();
         granted = true;
         // A post-COMMIT observer may synchronously close the writer. Its own admission is no longer cancellable.
         w.admitted = true;
@@ -265,7 +290,7 @@ export class FileWriter {
       );
     if (!this.owners.size) {
       if (this.acquire(timeout)) return finish();
-      this.backoff = 10;
+      this.resetProbe();
       this.blocked();
     }
     if (performance.now() >= until) throw unavailable();
@@ -276,6 +301,7 @@ export class FileWriter {
     const w: Waiter = {
       owner,
       checkpoint: !budget,
+      promptProbe: options?.promptProbe === true,
       until,
       unavailable,
       guard,
@@ -286,6 +312,7 @@ export class FileWriter {
     let group = this.owners.get(owner);
     if (!group) this.owners.set(owner, (group = new Set()));
     group.add(w);
+    if (w.promptProbe) this.promptWaiters++;
     try {
       const unsubscribe = guard?.onDisconnect?.(() => {
         try {
@@ -299,7 +326,7 @@ export class FileWriter {
     } catch (error) {
       this.refuse(w, error);
     }
-    if (!this.timer || until < this.wakeAt) this.schedule();
+    if (!this.timer || until < this.wakeAt || w.promptProbe) this.schedule();
     return promise;
   }
 
@@ -309,7 +336,7 @@ export class FileWriter {
     return this.kernelWrite(owner, undefined, finish, options);
   }
 
-  /** Before dispatch there is no effect to preserve. Cancellation or expiry abandons only acquisition. */
+  /** Bounded acquisition for a guarded checkpoint. Cancellation or expiry abandons the waiter. */
   prepare(
     owner: string,
     guard: UploadGuard,

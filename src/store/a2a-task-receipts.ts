@@ -44,7 +44,7 @@ export function recordA2ATaskReceipt(
       return () => signal.removeEventListener('abort', wake);
     },
   });
-  return store.fileWriter.prepare(run.owner, guard, () => {
+  const finish = () => {
     guard();
     const current = store
       .prepare(
@@ -100,7 +100,8 @@ export function recordA2ATaskReceipt(
         throw error;
     }
     return undefined;
-  });
+  };
+  return store.fileWriter.prepare(run.owner, guard, finish, { promptProbe: true });
 }
 
 export function hasA2ATaskReceipt(store: Pick<Storage, 'prepare'>, step: ExecutionStep): boolean {
