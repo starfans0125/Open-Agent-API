@@ -4,6 +4,7 @@ import { runActionScope } from '../store/action-writes.js';
 import { confirmedApproval, type Approval } from '../store/approval-evidence.js';
 import { pendingWaiter, pendingApprovalIds } from '../store/approval-rows.js';
 import { verifyNativeReturn } from '../store/caller-receipt.js';
+import { afterRegistration } from '../store/terminal-publication.js';
 import type { Store } from '../store/store.js';
 
 /** Check the durable caller output before handing it to a model or a waiting native adapter. */
@@ -46,30 +47,39 @@ export async function completeCallerStep(
   )
     throw store.terminalPublications.detachedRun(run.id, 'caller');
   const value = original.action.response?.output;
-  if (native) await verifyNativeReturn(store, run, original.raw);
   const check = () => {
     checkAbort(signal);
     store.terminalPublications.requireConfirmed(run.id);
     if (callerAction(store, run, expected).raw !== original.raw)
       throw store.terminalPublications.detachedRun(run.id, 'caller');
   };
-  await store.checkpointStep(
-    run,
-    { ...step, status: 'completed', result: { value }, error: undefined },
-    { type: 'tool.completed', data: { step_id: step.id, node_id: 'caller', artifacts: [] } },
-    [],
-    undefined,
-    () => {
-      check();
-      if (native) {
-        adoptDelivery(store, run);
-        run.status = pendingWaiter(store, run.id) ? 'requires_action' : 'in_progress';
-      }
-    },
+  const verify = () => {
+    check();
+    return native ? verifyNativeReturn(store, run, original.raw)?.then(check) : undefined;
+  };
+  if (native) await afterRegistration(store.terminalPublications, run.id, verify, true);
+  await afterRegistration(
+    store.terminalPublications,
+    run.id,
+    () =>
+      store.checkpointStep(
+        run,
+        { ...step, status: 'completed', result: { value }, error: undefined },
+        { type: 'tool.completed', data: { step_id: step.id, node_id: 'caller', artifacts: [] } },
+        [],
+        undefined,
+        () => {
+          check();
+          if (native) {
+            adoptDelivery(store, run);
+            run.status = pendingWaiter(store, run.id) ? 'requires_action' : 'in_progress';
+          }
+        },
+      ),
+    native,
   );
   // Synchronous step or summary observers can cancel or replace a result before the adapter receives it.
-  if (native) await verifyNativeReturn(store, run, original.raw);
-  check();
+  await afterRegistration(store.terminalPublications, run.id, verify, native);
   return { value, raw: original.raw };
 }
 /** An expiry and a return can wait for the same SQLite writer. Re-read before failing the step. */

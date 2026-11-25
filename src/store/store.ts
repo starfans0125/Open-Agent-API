@@ -91,6 +91,7 @@ import { beginRunWrite, tryBeginWrite, type RunWriteMode } from './write-lock.js
 import { ApprovalDecisions } from './approval-decisions.js';
 import { ActionWrites } from './action-writes.js';
 import { CallerReturns } from './caller-returns.js';
+import { CallerAbandonments } from './caller-abandonments.js';
 import { ProvisionalInputs } from './provisional-inputs.js';
 import { writeFileRecord } from './file-write.js';
 import { installUploadBudget, type UploadPolicy } from './upload-budget.js';
@@ -1312,6 +1313,7 @@ export class Store {
   readonly registrations = new SuspensionWrites(this, this.recordCheckpoint);
   readonly approvalDecisions = new ApprovalDecisions(this, this.journal, this.actionWrites);
   readonly callerResults = new CallerReturns(this, this.actionWrites, this.recordCheckpoint);
+  readonly callerAbandonments = new CallerAbandonments(this, this.recordCheckpoint);
   batchSteps(items: StepChange[]): void {
     batchStepRows(this, items, this.journal);
   }

@@ -106,14 +106,17 @@ async function prompt(id, params) {
   if (script.before) say(sessionId, script.before);
   // `abandonAfterMs`: start the first group, then close the MCP client while the calls still wait
   // (an agent giving up on a call), keep working for `holdMs` and finish without the results.
-  if (script.abandonAfterMs) {
+  if (script.abandonAfterMs || script.disconnectWhenFile) {
     for (const call of script.groups[0] ?? [])
       client
         .callTool({ name: call.name, arguments: call.arguments ?? {} }, undefined, {
           timeout: 600_000,
         })
         .catch((error) => log(`abandoned-call:${error.message}`));
-    await new Promise((resolve) => setTimeout(resolve, script.abandonAfterMs));
+    if (script.disconnectWhenFile) {
+      while (!existsSync(script.disconnectWhenFile))
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    } else await new Promise((resolve) => setTimeout(resolve, script.abandonAfterMs));
     await client.close();
     log('relay-closed');
     const outcome = await Promise.race([

@@ -21,11 +21,7 @@ import type {
 } from '../core/contracts.js';
 import { capabilitySchema, terminal, visibleSubject } from '../core/contracts.js';
 import { JsonSchemas } from '../core/schemas.js';
-import {
-  findPendingRelayApproval,
-  findStepApproval,
-  pendingApprovalIds,
-} from '../store/approval-rows.js';
+import { findStepApproval, pendingApprovalIds } from '../store/approval-rows.js';
 import { ApprovalSuspension } from '../core/suspension.js';
 import { Fault, boundedJson, checkAbort, id } from '../core/util.js';
 import type { Approval, Store } from '../store/store.js';
@@ -34,6 +30,8 @@ import type { UploadGuard } from '../store/file-writer.js';
 import { runActionScope } from '../store/action-writes.js';
 import { isActionBoundary, PendingTerminalCommit } from '../store/terminal-publication.js';
 import { callerAction, completeCallerStep, failCallerWait } from './caller-handoff.js';
+import { queueCallerAbandonments } from './caller-abandonment.js';
+export { abandonCallerTool } from './caller-abandonment.js';
 import { assertClientToolsSupported, requestedClientToolsMode } from './harness.js';
 import type { Invocation } from './invocation.js';
 import { stepIdFor } from './run-state.js';
@@ -279,6 +277,7 @@ type CallerOpening = { cancelled: boolean; ready: Promise<void>; registered: () 
 /** A cancel can arrive while output or the durable action opening is still queued. */
 export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
   const opening = new Map<string, CallerOpening>();
+  const abandon = queueCallerAbandonments(store, run, signal);
   return {
     async track<T>(rawId: unknown, start: (scope?: CallerOpening) => T): Promise<Awaited<T>> {
       const key = relayId(rawId);
@@ -308,7 +307,7 @@ export function callerToolIntake(store: Store, run: Run, signal: AbortSignal) {
       return async () => {
         if (scope) await scope.ready;
         checkAbort(signal);
-        await abandonCallerTool(store, run, key, signal);
+        if (key) await abandon(key);
         return {};
       };
     },
@@ -441,56 +440,6 @@ export async function awaitCallerTool(
   if (completed !== undefined && callerAction(store, run, approval).raw !== completed)
     throw store.terminalPublications.detachedRun(run.id, 'caller');
   return result;
-}
-
-/**
- * 中继报告外部智能体放弃了仍在等待的调用（到中继的套接字断开）：把对应的待办标为过期并记下
- * `abandoned`，`awaitCallerTool` 的等待随之以 `client_tool_abandoned` 结束这一步，运行继续。
- * 找不到（已回传、已过期或不是这个运行的调用）时什么也不做。
- */
-export async function abandonCallerTool(
-  store: Store,
-  run: Run,
-  relayCallId: unknown,
-  signal: AbortSignal,
-): Promise<void> {
-  if (typeof relayCallId !== 'string' || !relayCallId) return;
-  const action = findPendingRelayApproval(store, run.id, run.owner, relayCallId.slice(0, 160));
-  if (!action) return;
-  const guard = store.runCheckpoints.guard(run, signal);
-  for (;;) {
-    try {
-      const wait = store.fileWriter.prepare(run.owner, guard, () => {
-        guard();
-        const current = callerAction(store, run, action).action;
-        if (current.status !== 'pending') {
-          store.db.exec('ROLLBACK');
-          return;
-        }
-        const saved = store.run(run.id, run.owner, run.subject);
-        if (runActionScope(saved) !== runActionScope(run))
-          throw store.terminalPublications.detachedRun(run.id, 'caller');
-        store.checkpointActions(
-          saved,
-          [{ ...current, status: 'expired', response: { abandoned: true } }],
-          [],
-          undefined,
-          undefined,
-          undefined,
-          'owned',
-        );
-      });
-      if (wait) await wait;
-      return;
-    } catch (error) {
-      if (
-        !(error instanceof PendingTerminalCommit) ||
-        !isActionBoundary(error.boundary) ||
-        (await error.settlement) === 'stopped'
-      )
-        throw error;
-    }
-  }
 }
 
 /** Apply the same decision policy while parked and immediately before a resumed dispatch. */

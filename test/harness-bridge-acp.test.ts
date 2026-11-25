@@ -13,6 +13,7 @@ import { workPlacement } from '../src/fabric/placement.js';
 import { conversionProfile } from '../src/engines/conformance.js';
 import { GATEWAY_FEATURES } from '../src/gateway/server.js';
 import { abandonCallerTool } from '../src/kernel/client-tools.js';
+import { queueCallerAbandonments } from '../src/kernel/caller-abandonment.js';
 import { makeBundle, builtin } from '../src/lang/bundle.js';
 import type { WorkEvent } from '../src/core/contracts.js';
 import { sha } from '../src/core/util.js';
@@ -321,6 +322,111 @@ for (const first of ['return', 'abandon'] as const)
       }
     },
   );
+
+for (const rollback of [false, true])
+  test(`acp bridge: batched cancellation checks a lost acknowledgement without losing a prior result (rollback=${rollback})`, async (t) => {
+    const s = await acpSetup();
+    t.after(() => s.cleanup());
+    const messages = [
+      user(script([[edit('result.ts'), edit('drop-a.ts'), edit('drop-b.ts'), edit('keep.ts')]])),
+    ];
+    const first = await chat(s, { messages });
+    assert.equal(first.statusCode, 200, first.body);
+    const id = String(first.headers['x-run-id']);
+    await waitFor(() => s.store.approvals(id).length === 4);
+    const byPath = (path: string) =>
+      s.store.approvals(id).find((a) => (a.detail.arguments as { path: string }).path === path)!;
+    const result = byPath('result.ts');
+    const run = s.store.run(id);
+    const stop = new AbortController();
+    const abandon = queueCallerAbandonments(s.store, run, stop.signal);
+    const external = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+    const db = s.store.db;
+    const exec = db.exec.bind(db);
+    const prepare = s.store.prepare.bind(s.store);
+    let touched = false,
+      commits = 0,
+      readable = false;
+    db.function('mark_abandon', () => {
+      touched = true;
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER batch_ack AFTER UPDATE ON approvals
+    WHEN json_extract(NEW.payload,'$.response.abandoned')=1
+      AND json_extract(OLD.payload,'$.status')='pending'
+    BEGIN SELECT mark_abandon(); END`);
+    db.exec = (sql) => {
+      exec(sql === 'COMMIT' && touched && commits === 0 && rollback ? 'ROLLBACK' : sql);
+      if (sql === 'COMMIT' && touched) {
+        touched = false;
+        commits++;
+        if (commits === 1)
+          throw Object.assign(new Error('fixture lost the cancellation commit acknowledgement'), {
+            code: 'ERR_SQLITE_ERROR',
+            errcode: 10,
+          });
+      }
+      if (sql === 'ROLLBACK') touched = false;
+    };
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (commits === 1 && !readable && sql.startsWith('SELECT 1 AS terminal_confirmed'))
+        throw new Error('fixture cannot read the cancellation receipt yet');
+      return prepare(sql);
+    });
+    try {
+      external.exec('BEGIN IMMEDIATE');
+      const returning = Promise.resolve(
+        s.kernel.resolveClientTools(s.auth.authenticate('Bearer ' + token), [
+          { call_id: result.id, output: 'returned first' },
+        ]),
+      );
+      const dropping = Promise.all(
+        ['result.ts', 'drop-a.ts', 'drop-b.ts'].map((name) =>
+          abandon(String(byPath(name).detail.relay_call_id)),
+        ),
+      );
+      const returnAck = returning.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      void dropping.catch(() => {});
+      await Promise.resolve();
+      external.exec('ROLLBACK');
+      await waitFor(() => s.store.terminalPublications.issue(id)?.boundary === 'caller');
+      const held = s.store.terminalPublications.issue(id);
+      const returnError = await returnAck;
+      if (returnError !== undefined) assert.equal(returnError, held);
+      const pendingSteps = new Set([byPath('drop-a.ts').stepId, byPath('drop-b.ts').stepId]);
+      assert.equal(
+        s.store
+          .history(id)
+          .some((e) => e.type === 'tool.failed' && pendingSteps.has(String(e.data.step_id))),
+        false,
+      );
+      readable = true;
+      await dropping;
+      assert.equal(commits, rollback ? 2 : 1);
+      assert.equal(byPath('result.ts').response?.output, 'returned first');
+      for (const name of ['drop-a.ts', 'drop-b.ts']) {
+        assert.equal(byPath(name).status, 'expired');
+        assert.equal(byPath(name).response?.abandoned, true);
+      }
+      const keep = byPath('keep.ts');
+      assert.equal(keep.status, 'pending');
+      const end = await chat(s, {
+        messages: [...messages, assistantCalls([keep]), toolMessage(keep.id, 'kept')],
+      });
+      assert.equal(end.statusCode, 200, end.body);
+      assert.equal(end.headers['x-run-id'], id);
+      assert.match(end.json().choices[0].message.content, /returned first.*kept/);
+    } finally {
+      readable = true;
+      db.exec = exec;
+      stop.abort();
+      if (external.isTransaction) external.exec('ROLLBACK');
+      external.close();
+    }
+  });
 
 test('acp bridge: a single cancellation arriving before durable opening keeps the sibling live', async (t) => {
   const s = await acpSetup();
