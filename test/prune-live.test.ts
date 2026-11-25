@@ -173,6 +173,69 @@ test('prune rechecks readback pins acquired between deletion batches', async () 
   }
 });
 
+test('run windows continue across retained rows and preserve signed 64-bit rowids', async () => {
+  const s = await setup();
+  try {
+    const now = Date.now(),
+      old = now - 120_000;
+    const insert = s.store.db.prepare(
+      'INSERT INTO runs(rowid,id,owner,agent_id,session_id,status,payload) VALUES(CAST(? AS INTEGER),?,?,?,?,?,?)',
+    );
+    for (const [row, id, owner, updatedAt] of [
+      ['-9223372036854775808', 'min', 'owner', old],
+      ['-1', 'young', 'owner', now],
+      ['0', 'foreign', 'another owner', old],
+      ['9007199254740993', 'wide', 'owner', old],
+      ['9223372036854775807', 'max', 'owner', old],
+    ] as const)
+      insert.run(row, id, owner, 'agent/test', id, 'completed', JSON.stringify({ updatedAt }));
+    const options = { olderThanMs: 60_000, now, owner: 'owner', batchSize: 1 };
+    assert.equal((await prune(s.store, { ...options, dryRun: true })).runs, 3);
+    assert.equal((await prune(s.store, options)).runs, 3);
+    assert.deepEqual(
+      s.store.db
+        .prepare('SELECT id FROM runs ORDER BY rowid')
+        .all()
+        .map((r) => r.id),
+      ['young', 'foreign'],
+    );
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('an already scanned pin and a row beyond the sweep ceiling wait for the next sweep', async () => {
+  const s = await setup();
+  try {
+    const now = Date.now();
+    const add = s.store.db.prepare(
+      'INSERT INTO runs(rowid,id,owner,agent_id,session_id,status,payload) VALUES(?,?,?,?,?,?,?)',
+    );
+    const old = JSON.stringify({ updatedAt: now - 120_000 });
+    add.run(1, 'pinned', 'owner', 'agent/test', 'pinned', 'completed', old);
+    add.run(2, 'eligible', 'owner', 'agent/test', 'eligible', 'completed', old);
+    s.store.accountingReadbacks.add('pinned');
+    let changed = false;
+    const options = { olderThanMs: 60_000, now, owner: 'owner', batchSize: 1, live: true };
+    const first = await prune(s.store, {
+      ...options,
+      pause: async () => {
+        if (changed) return;
+        assert.ok(s.store.db.prepare("SELECT 1 FROM runs WHERE id='eligible'").get());
+        changed = true;
+        s.store.accountingReadbacks.delete('pinned');
+        add.run(3, 'appended', 'owner', 'agent/test', 'appended', 'completed', old);
+      },
+    });
+    assert.equal(changed, true);
+    assert.equal(first.runs, 1);
+    assert.equal((await prune(s.store, { ...options, dryRun: true })).runs, 2);
+    assert.equal((await prune(s.store, options)).runs, 2);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('origin retention seeks by producer ID and records only matching same-owner artifact grants', async () => {
   const s = await setup();
   try {
@@ -325,6 +388,37 @@ test('file pages recheck references committed by another connection between batc
     assert.equal((await s.request('GET', `/v1/files/${last.id}/content`)).body, 'keep');
   } finally {
     writer?.close();
+    await s.cleanup();
+  }
+});
+
+test('file batches do not reread references just because they wrote their own receipt', async (t) => {
+  const s = await setup();
+  try {
+    const db = s.store.db;
+    for (let i = 0; i < 4; i++) await s.store.addFile('owner', 'fixture-' + i, Buffer.from('old'));
+    db.prepare("UPDATE files SET payload=json_set(payload,'$.createdAt',?)").run(
+      Date.now() - 120_000,
+    );
+    const prepare = db.prepare.bind(db);
+    let referenceReads = 0;
+    t.mock.method(db, 'prepare', (sql: string) => {
+      if (sql.includes('SELECT r.owner,r.id AS run,j.value AS file FROM runs r')) referenceReads++;
+      return prepare(sql);
+    });
+    assert.equal(
+      (
+        await prune(s.store, {
+          olderThanMs: 60_000,
+          owner: 'owner',
+          batchSize: 1,
+          live: true,
+        })
+      ).files,
+      4,
+    );
+    assert.equal(referenceReads, 2, 'one scan for inputs and one for artifacts');
+  } finally {
     await s.cleanup();
   }
 });

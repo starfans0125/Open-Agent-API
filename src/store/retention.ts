@@ -101,8 +101,17 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }
 
-function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
+function scanRunCandidates(store: PrunableStore, cutoff: number, batch: number, owner?: string) {
   const { db } = store;
+  const ceiling = db.prepare('SELECT max(rowid) AS edge FROM runs');
+  ceiling.setReadBigInts(true);
+  const upper = ceiling.get()?.edge;
+  let from = -(2n ** 63n);
+  const endOfPage = db.prepare(`SELECT max(rowid) AS edge FROM (
+    SELECT rowid FROM runs WHERE rowid BETWEEN :from AND :upper
+    ORDER BY rowid LIMIT :batch
+  )`);
+  endOfPage.setReadBigInts(true);
   const readbacks = store.pendingRunReadbacks?.bind(store);
   const ledger = hasTable(db, 'platform_ledger'),
     workflows = hasTable(db, 'workflow_executions'),
@@ -121,23 +130,32 @@ function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
   const parent = (a: string) =>
     `json_extract(CASE WHEN json_valid(${a}.payload) THEN ${a}.payload END,'$.metadata."oaa.parent_run_id"')`;
   // Follow only actual delegation chains, including protected grandparents. UNION terminates legacy cycles.
-  const statement =
-    db.prepare(`SELECT r.id,r.owner FROM runs r WHERE ${eligible('r')} ${owner === undefined ? '' : 'AND r.owner=:owner'}
+  const statement = db.prepare(`SELECT r.id,r.owner FROM runs r NOT INDEXED
+    WHERE r.rowid BETWEEN :from AND :edge ${owner === undefined ? '' : 'AND r.owner=:owner'}
+    AND ${eligible('r')}
     AND (${parent('r')} IS NULL OR NOT EXISTS (
       WITH RECURSIVE ancestors(id) AS (SELECT ${parent('r')}
         UNION SELECT ${parent('p')} FROM runs p JOIN ancestors a ON p.id=a.id)
       SELECT 1 FROM ancestors a JOIN runs p ON p.id=a.id WHERE p.owner<>r.owner OR NOT coalesce((${eligible('p')}),0)
-    )) ORDER BY r.rowid LIMIT :n`);
-  return (n: number) =>
-    statement
+    )) ORDER BY r.rowid`);
+  return () => {
+    if (typeof upper !== 'bigint' || from > upper) return undefined;
+    // Advance past raw rows, even if every row in this window must be kept.
+    const edge = endOfPage.get({ from, upper, batch })?.edge;
+    if (typeof edge !== 'bigint') return undefined;
+    const runs = statement
       .all({
+        from,
+        edge,
         cutoff,
-        n,
         ...(owner === undefined ? {} : { owner }),
         // Snapshot current pins under the batch's write lock, not at the start of the sweep.
         ...(readbacks ? { readbacks: JSON.stringify([...readbacks()]) } : {}),
       })
       .map((row) => ({ id: String(row.id), owner: String(row.owner) }));
+    from = edge + 1n;
+    return runs;
+  };
 }
 
 /** File ids still listed by a run that stays. */
@@ -210,18 +228,23 @@ async function executePrune(
   // Per-run rows of optional tables (present once their feature has been used).
   const runTables = ['api_key_run_tokens', 'webhook_announced'].filter((t) => hasTable(db, t));
   const dryIds = new Set<string>();
-  const candidates = candidateQuery(store, cutoff, options.owner);
-  if (dryRun) {
-    // Count without deleting: walk the same candidate query to its end.
+  const candidates = scanRunCandidates(store, cutoff, batch, options.owner);
+  const scan = () => {
     const start = performance.now();
-    const all = candidates(Number.MAX_SAFE_INTEGER);
-    report.runs = all.length;
-    for (const run of all) dryIds.add(run.id);
-    const count = db.prepare('SELECT count(*) AS n FROM events WHERE run_id=?');
-    for (const run of all) {
-      report.events += Number(count.get(run.id)!.n);
-    }
+    const runs = candidates();
     profile?.add('candidate', start);
+    return runs;
+  };
+  if (dryRun) {
+    const count = db.prepare('SELECT count(*) AS n FROM events WHERE run_id=?');
+    for (let runs = scan(); runs; runs = scan()) {
+      report.runs += runs.length;
+      for (const run of runs) {
+        dryIds.add(run.id);
+        report.events += Number(count.get(run.id)!.n);
+      }
+      await pause();
+    }
   } else {
     const preserveOrigins = prepareArtifactOrigins(db);
     for (;;) {
@@ -230,11 +253,10 @@ async function executePrune(
         !!options.live,
         profile,
         () => {
-          const start = performance.now();
-          const runs = candidates(batch);
-          profile?.add('candidate', start);
-          if (!runs.length) return undefined;
+          const runs = scan();
+          if (!runs) return undefined;
           const ids = runs.map((r) => r.id);
+          if (!ids.length) return { ids, owners: [], events: 0 };
           const marks = ids.map(() => '?').join(',');
           const phase = performance.now();
           preserveOrigins.run(JSON.stringify(ids));
@@ -258,7 +280,7 @@ async function executePrune(
           return { ids, owners: [...new Set(runs.map((r) => r.owner))], events };
         },
         (result, held) => {
-          if (!result) return;
+          if (!result?.ids.length) return;
           pruneGeneration.value++;
           store.onRunsPruned?.(result.ids, result.owners);
           report.runs += result.ids.length;
@@ -286,13 +308,11 @@ async function executePrune(
   const revision = db.prepare(
     'SELECT total_changes() AS local, data_version AS external FROM pragma_data_version',
   );
+  revision.setReadBigInts(true);
+  const version = () => revision.get() as { local: bigint; external: bigint };
   let refs = new Set<string>(),
-    refsAt: string | undefined,
+    refsAt: ReturnType<typeof version> | undefined,
     position = 0;
-  const version = () => {
-    const r = revision.get()!;
-    return `${r.local}:${r.external}`;
-  };
   while (position < upper) {
     const scan = () => {
       const started = performance.now();
@@ -308,9 +328,12 @@ async function executePrune(
           ? dryIds.has(String(r.run_id)) || !runExists.get(String(r.run_id))
           : Number(r.created) < cutoff,
       );
-      if (candidates.length && refsAt !== version()) {
-        refs = referencedFiles(db, dryIds, options.owner);
-        refsAt = version();
+      if (candidates.length) {
+        const current = version();
+        if (refsAt?.local !== current.local || refsAt?.external !== current.external) {
+          refs = referencedFiles(db, dryIds, options.owner);
+          refsAt = current;
+        }
       }
       const doomed = candidates.filter((r) => !refs.has(`${r.owner}\0${r.id}`));
       const ids = doomed.map((r) => String(r.id));
@@ -332,7 +355,12 @@ async function executePrune(
       profile?.add('files', started);
       return { ids, bytes: doomed.reduce((n, r) => n + Number(r.bytes ?? 0), 0) };
     };
-    const result = dryRun ? scan() : await pruneWrite(db, !!options.live, profile, scan);
+    const result = dryRun
+      ? scan()
+      : await pruneWrite(db, !!options.live, profile, scan, (_result, _held, receiptChanges) => {
+          // The receipt is our own write. Do not absorb an external change after COMMIT.
+          if (refsAt) refsAt.local += BigInt(receiptChanges);
+        });
     report.files += result.ids.length;
     report.file_bytes += result.bytes;
     if (!dryRun) {

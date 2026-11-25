@@ -555,9 +555,12 @@ settlement readback; delegated descendants of a kept ancestor; files still liste
 kept run. When a producer is pruned, a retained artifact keeps its original agent read requirement, owner and subject. Continuing a run that was pruned returns 404, like any
 unknown response ID.
 
-How it runs: candidate runs are deleted in batches of 200 inside short `BEGIN IMMEDIATE`
-transactions, yielding to the event loop between batches, so requests keep being served. Each
-batch checks current readbacks, including internal runs without an API-key accounting record. Blobs
+How it runs: run selection advances in rowid windows of 200, including empty windows, up to
+the high-water mark at the start of the sweep. It does not scan retained prefixes again.
+Live deletion checks current age, scope, ancestry and readbacks inside each
+`BEGIN IMMEDIATE` transaction and yields between windows. A run that becomes eligible
+after its window was visited is picked up on a later sweep. Dry runs use the same windows
+without taking the writer lock. Blobs
 are removed after their rows commit; a crash in between leaves orphaned blobs, which the next
 prune removes. On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
 growing at the size of the retained window instead of shrinking.
@@ -566,6 +569,11 @@ A nonempty deletion batch writes a receipt in the same transaction. If the commi
 is lost, only the matching stored receipt lets the gateway publish the change, count the batch
 or unlink its blobs. Otherwise it reports `409 effect_outcome_unknown` and stops the sweep;
 earlier confirmed batches are not undone. It never reruns the uncertain delete.
+File pruning ignores its own receipt writes when tracking cached references, but still rechecks
+references when another writer has changed the database.
+
+`node dist/bench/prune-candidates.js` measures candidate-query time on a temporary database
+with a large retained prefix ahead of expired rows. It does not invoke a model.
 
 ## 5. Known limits
 
