@@ -4,8 +4,9 @@ import path from 'node:path';
 import { mkdir, stat, utimes } from 'node:fs/promises';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { agent, FixtureModel, setup, secondToken } from './helpers.js';
+import { agent, FixtureModel, principal, setup, secondToken, waitFor } from './helpers.js';
 import { makeBundle, builtin } from '../src/lang/bundle.js';
+import { invocationSchema } from '../src/gateway/protocol.js';
 import { prune } from '../src/store/retention.js';
 import { pruneChannel } from '../src/store/prune-profile.js';
 import { prepareArtifactOrigins } from '../src/store/artifact-origin.js';
@@ -49,6 +50,128 @@ function age(s: Fixture, id: string) {
 }
 const request = (s: Fixture) =>
   s.request('POST', '/v1/maintenance/prune', { older_than_ms: 60000 });
+
+test('online pruning retains a keyless run and its child until the terminal receipt is confirmed', async (t) => {
+  const s = await setup();
+  const db = s.store.db;
+  const exec = db.exec.bind(db);
+  const prepare = s.store.prepare.bind(s.store);
+  const io = () =>
+    Object.assign(new Error('fixture lost terminal commit acknowledgement'), {
+      code: 'ERR_SQLITE_ERROR',
+      errcode: 10,
+    });
+  let armed = false,
+    lost = false,
+    readable = false;
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const unrelated = await finished(s);
+    const child = await finished(s);
+    db.function('arm_terminal_receipt', () => {
+      if (!lost) armed = true;
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER arm_terminal_receipt AFTER INSERT ON events
+      WHEN NEW.type='response.completed' BEGIN SELECT arm_terminal_receipt(); END`);
+    t.mock.method(db, 'exec', (sql: string) => {
+      exec(sql);
+      if (armed && !lost && sql === 'COMMIT') {
+        lost = true;
+        throw io();
+      }
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (lost && !readable && sql.startsWith('SELECT 1 AS terminal_confirmed')) throw io();
+      return prepare(sql);
+    });
+    const { id } = s.kernel.submit(
+      principal,
+      invocationSchema.parse({ agent: 'agent/test', input: 'internal fixture', background: true }),
+    );
+    await waitFor(() => s.store.terminalPublications.issue(id)?.boundary === 'terminal');
+    const exists = db.prepare('SELECT 1 FROM runs WHERE id=?');
+    const proof = db.prepare(
+      "SELECT id,payload FROM events WHERE run_id=? AND type='response.completed'",
+    );
+    const original = proof.get(id);
+    assert.ok(original);
+    assert.equal(
+      db.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?').get(id),
+      undefined,
+    );
+    assert.equal(s.store.accountingReadbacks.has(id), false);
+    db.prepare(
+      `UPDATE runs SET payload=json_set(payload,'$.metadata."oaa.parent_run_id"',?) WHERE id=?`,
+    ).run(id, child);
+
+    // Age the runs without rewriting the exact terminal snapshot being checked.
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 120_000);
+    assert.equal((await prune(s.store, { olderThanMs: 60_000, dryRun: true })).runs, 1);
+    const preview = await s.request('POST', '/v1/maintenance/prune', {
+      older_than_ms: 60_000,
+      dry_run: true,
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    assert.equal(preview.json().runs, 1);
+    const first = await request(s);
+    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.json().runs, 1);
+    assert.equal(exists.get(unrelated), undefined);
+    assert.ok(exists.get(child) && exists.get(id));
+    assert.deepEqual(proof.get(id), original);
+
+    readable = true;
+    await waitFor(() => !s.store.terminalPublications.issue(id));
+    assert.equal((await s.kernel.wait(id)).status, 'completed');
+    const final = await request(s);
+    assert.equal(final.statusCode, 200, final.body);
+    assert.equal(final.json().runs, 2);
+    assert.equal(proof.get(id), undefined);
+    assert.equal(exists.get(child), undefined);
+    assert.equal(s.driver.calls, 3);
+  } finally {
+    readable = true;
+    await s.cleanup();
+  }
+});
+
+test('prune rechecks readback pins acquired between deletion batches', async () => {
+  const s = await setup();
+  let pinned = false;
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const first = await finished(s),
+      second = await finished(s),
+      last = await finished(s);
+    const exists = s.store.prepare('SELECT 1 FROM runs WHERE id=?');
+    const report = await prune(s.store, {
+      olderThanMs: 60_000,
+      now: Date.now() + 120_000,
+      batchSize: 1,
+      live: true,
+      pause: async () => {
+        if (pinned) return;
+        assert.equal(exists.get(first), undefined);
+        assert.ok(exists.get(second));
+        pinned = true;
+        s.store.terminalPublications.hold(
+          second,
+          'output',
+          () => 'unknown',
+          () => {},
+        );
+      },
+    });
+    assert.equal(pinned, true);
+    assert.equal(report.runs, 2);
+    assert.ok(exists.get(second));
+    assert.equal(exists.get(last), undefined);
+  } finally {
+    await s.cleanup();
+  }
+});
 
 test('origin retention seeks by producer ID and records only matching same-owner artifact grants', async () => {
   const s = await setup();

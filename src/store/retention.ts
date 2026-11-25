@@ -11,6 +11,7 @@
  * Safety rules:
  * - only terminal runs (completed / failed / cancelled / incomplete) whose last update is older
  *   than the cutoff; queued, in-progress, waiting-for-approval and interrupted runs are kept;
+ * - runs needed for an in-flight commit readback and their descendants are kept;
  * - a run whose parent (delegation) is still kept is kept too;
  * - a file listed in a kept run's inputs or inherited artifacts keeps its bytes and origin grant;
  * - work is done in short IMMEDIATE transactions of `batchSize` runs, yielding between batches,
@@ -66,9 +67,8 @@ export type PruneReport = {
 export type PrunableStore = {
   readonly db: DatabaseSync;
   readonly root: string;
-  readonly accountingReadbacks?: ReadonlySet<string>;
-  /** Drop in-memory projections of deleted runs. */
-  forget?: (runIds: string[], owners: string[]) => void;
+  pendingRunReadbacks?: () => Iterable<string>;
+  onRunsPruned?: (runIds: string[], owners: string[]) => void;
 };
 
 const TERMINAL = "('completed','failed','cancelled','incomplete')";
@@ -102,7 +102,8 @@ function hasTable(db: DatabaseSync, name: string): boolean {
 }
 
 function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
-  const { db, accountingReadbacks } = store;
+  const { db } = store;
+  const readbacks = store.pendingRunReadbacks?.bind(store);
   const ledger = hasTable(db, 'platform_ledger'),
     workflows = hasTable(db, 'workflow_executions'),
     keys = hasTable(db, 'api_key_pending_runs');
@@ -110,7 +111,7 @@ function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
     AND json_extract(CASE WHEN json_valid(${a}.payload) THEN ${a}.payload END,'$.updatedAt')<:cutoff
     ${ledger ? `AND NOT EXISTS(SELECT 1 FROM platform_ledger l WHERE l.run_id=${a}.id AND l.status='in_progress')` : ''}
     ${keys ? `AND NOT EXISTS(SELECT 1 FROM api_key_pending_runs k WHERE k.run_id=${a}.id)` : ''}
-    ${accountingReadbacks ? `AND ${a}.id NOT IN (SELECT value FROM json_each(:readbacks))` : ''}
+    ${readbacks ? `AND ${a}.id NOT IN (SELECT value FROM json_each(:readbacks))` : ''}
     ${
       workflows
         ? `AND (${a}.owner,${a}.id) NOT IN (SELECT w.owner,n.value FROM workflow_executions w,
@@ -133,7 +134,8 @@ function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
         cutoff,
         n,
         ...(owner === undefined ? {} : { owner }),
-        ...(accountingReadbacks ? { readbacks: JSON.stringify([...accountingReadbacks]) } : {}),
+        // Snapshot current pins under the batch's write lock, not at the start of the sweep.
+        ...(readbacks ? { readbacks: JSON.stringify([...readbacks()]) } : {}),
       })
       .map((row) => ({ id: String(row.id), owner: String(row.owner) }));
 }
@@ -250,7 +252,7 @@ async function executePrune(
         (result, held) => {
           if (!result) return;
           pruneGeneration.value++;
-          store.forget?.(result.ids, result.owners);
+          store.onRunsPruned?.(result.ids, result.owners);
           report.runs += result.ids.length;
           report.events += result.events;
           if (profile) {

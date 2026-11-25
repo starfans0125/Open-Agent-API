@@ -5,25 +5,11 @@ import type { Store } from '../store/store.js';
 import type { GatewayConfig } from '../config/config.js';
 import { isOwnerWide } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
-import { prune, type PrunableStore, type PruneOptions } from '../store/retention.js';
+import { prune, type PruneOptions } from '../store/retention.js';
 
 const DAY = 86_400_000;
 /** Yield to the event loop between prune batches so requests keep flowing. */
 const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-/** The Store keeps per-run caches; evict deleted runs from them. */
-function prunable(store: Store): PrunableStore {
-  return {
-    db: store.db,
-    root: store.root,
-    accountingReadbacks: store.accountingReadbacks,
-    forget: (ids, owners) => {
-      store.forgetRunCaches(ids);
-      // The same notification a run change sends: overview and activity caches recompute.
-      for (const owner of owners) store.events.emit('summary', { owner });
-    },
-  };
-}
 
 /**
  * `POST /v1/maintenance/prune` (owner-wide admin; prunes that owner's data) and, when
@@ -34,7 +20,6 @@ export function registerRetention(
   app: FastifyInstance,
   { auth, store, config }: { auth: Auth; store: Store; config: GatewayConfig },
 ): void {
-  const target = prunable(store);
   const workerDataDir = config.localWorker?.dataDir;
   let running: Promise<void> | undefined;
   let closing = false;
@@ -46,7 +31,7 @@ export function registerRetention(
     const idle = Promise.withResolvers<void>();
     running = idle.promise;
     try {
-      return await prune(target, {
+      return await prune(store, {
         workerDataDir,
         pause,
         live: true,

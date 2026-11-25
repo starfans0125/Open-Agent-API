@@ -91,6 +91,9 @@ export class TerminalPublications {
   issue(id: string) {
     return this.pending.get(id)?.issue ?? this.detached.get(id);
   }
+  pendingRunIds(): Iterable<string> {
+    return this.pending.keys();
+  }
   /** A live execution no longer owns this database generation. Inspection is still available. */
   detachedRun(id: string, boundary: CheckpointBoundary | 'detached' = 'detached') {
     const held = this.issue(id);

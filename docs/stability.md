@@ -315,8 +315,6 @@ Output projections retain at most 128 entries and 16 MiB of estimated bytes per 
 Completed-run reads cannot displace an active writer's cached projection. Writers can still
 evict other writers at the hard limit. A miss reconstructs the same output from committed
 events, so older reads can cost more work. The estimate is not a process memory limit.
-Online maintenance also keeps runs whose settlement receipt is still being confirmed,
-even if the durable pending marker has already been removed.
 The wait queue has 128 places per gateway, at most 32 per key and 96 per owner.
 These are wait-slot limits, not changes to byte budgets or connection limits. A caller
 that can send immediately without joining a queue does not consume a wait slot.
@@ -552,12 +550,14 @@ expires automatically. Rolling back a journaled, unclaimed input is not a retent
 
 What is never pruned: runs that are `queued`, `in_progress`, `requires_action` or `interrupted`;
 runs younger than the cutoff; a run whose developer-platform ledger line is still `in_progress`
-(it is settled from the run at the next reconciliation); delegated descendants of a kept ancestor; files still listed as inputs or artifacts by a
+(it is settled from the run at the next reconciliation); runs with an active checkpoint or
+settlement readback; delegated descendants of a kept ancestor; files still listed as inputs or artifacts by a
 kept run. When a producer is pruned, a retained artifact keeps its original agent read requirement, owner and subject. Continuing a run that was pruned returns 404, like any
 unknown response ID.
 
 How it runs: candidate runs are deleted in batches of 200 inside short `BEGIN IMMEDIATE`
-transactions, yielding to the event loop between batches, so requests keep being served. Blobs
+transactions, yielding to the event loop between batches, so requests keep being served. Each
+batch checks current readbacks, including internal runs without an API-key accounting record. Blobs
 are removed after their rows commit; a crash in between leaves orphaned blobs, which the next
 prune removes. On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
 growing at the size of the retained window instead of shrinking.

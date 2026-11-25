@@ -370,6 +370,14 @@ export class Store {
       this.runOwners.delete(id);
     }
   }
+  *pendingRunReadbacks(): Iterable<string> {
+    yield* this.accountingReadbacks;
+    yield* this.terminalPublications.pendingRunIds();
+  }
+  onRunsPruned(ids: readonly string[], owners: readonly string[]): void {
+    this.forgetRunCaches(ids);
+    this.notices.publish(owners.map((owner) => ({ name: 'summary', value: { owner } })));
+  }
   private rememberBundle(owner: string, bundle: AgentBundle): void {
     const key = `${owner}:${bundle.digest}`;
     this.bundleCache.delete(key);
