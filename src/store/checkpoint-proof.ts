@@ -22,16 +22,46 @@ type Evidence =
   | { step: ExecutionStep; artifacts: string[] }
   | { steps: ExecutionStep[]; approvals?: Map<string, string> }
   | { rawSteps: ReadonlyMap<string, string>; approvals: ReadonlyMap<string, string> };
+type EventRow = readonly [id: number, type: RunEvent['type'], time: number, payload: string];
+type EventRows = string | readonly EventRow[];
 const eventRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
       SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=$run
       AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`;
 const stepRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($stepRows) j WHERE NOT EXISTS(
       SELECT 1 FROM steps s WHERE s.run_id=$run AND s.id=json_extract(j.value,'$[0]') AND s.payload=json_extract(j.value,'$[1]')))`;
+function bindEventProof(rows: EventRows, facts: Record<string, string | number>) {
+  // A short seal/terminal batch may contain megabytes of text. Compare the original serialized
+  // payloads directly; the fixed bound keeps both SQL shapes and statement bindings bounded.
+  if (typeof rows !== 'string' && rows.length <= 4)
+    return rows
+      .map(([id, type, time, payload], index) => {
+        const prefix = 'event' + index;
+        facts[prefix + 'Id'] = id;
+        facts[prefix + 'Type'] = type;
+        facts[prefix + 'Time'] = time;
+        facts[prefix + 'Payload'] = payload;
+        return (
+          ' AND EXISTS(SELECT 1 FROM events e WHERE e.run_id=$run' +
+          ' AND e.id=$' +
+          prefix +
+          'Id AND e.type=$' +
+          prefix +
+          'Type' +
+          ' AND e.time=$' +
+          prefix +
+          'Time AND e.payload=$' +
+          prefix +
+          'Payload)'
+        );
+      })
+      .join('');
+  facts.events = typeof rows === 'string' ? rows : JSON.stringify(rows);
+  return ' AND ' + eventRowsMatch;
+}
 const common = ` FROM runs r JOIN run_summaries m ON m.run_id=r.id AND m.owner=r.owner AND m.subject=r.subject
     AND m.agent_id=r.agent_id AND m.status=r.status AND m.ordinal=r.rowid AND m.total_tokens=$tokens AND m.usage_known=$known
   WHERE r.id=$run AND r.owner=$owner AND r.subject=$subject AND r.agent_id=$agent AND r.status=$status
-    AND r.payload=$snapshot AND m.payload=$summary
-    AND ${eventRowsMatch}`;
+    AND r.payload=$snapshot AND m.payload=$summary`;
 const stepProof =
   'SELECT 1 AS confirmed' +
   common +
@@ -121,13 +151,12 @@ const outputProof =
   ')';
 
 /** Freeze the intended values; later verification is one read snapshot, never a write. */
-export const encodeCheckpointEvents = (
-  events: RunEvent[],
-  prior: readonly [number, string, number, string][] = [],
-) =>
-  JSON.stringify([...prior, ...events.map((e) => [e.id, e.type, e.time, JSON.stringify(e.data)])]);
-export function decodeCheckpointEvents(runId: string, encoded: string): RunEvent[] {
-  const rows = JSON.parse(encoded) as [number, RunEvent['type'], number, string][];
+export const freezeCheckpointEvents = (events: RunEvent[]): EventRow[] =>
+  events.map((e) => [e.id, e.type, e.time, JSON.stringify(e.data)]);
+export const encodeCheckpointEvents = (events: RunEvent[], prior: readonly EventRow[] = []) =>
+  JSON.stringify([...prior, ...freezeCheckpointEvents(events)]);
+export function decodeCheckpointEvents(runId: string, encoded: EventRows): RunEvent[] {
+  const rows = typeof encoded === 'string' ? (JSON.parse(encoded) as EventRow[]) : encoded;
   return rows.map(([id, type, time, payload]) => ({
     id,
     runId,
@@ -141,7 +170,7 @@ export function checkpointProof(
   run: Run,
   snapshot: string,
   summary: string,
-  events: string,
+  events: EventRows,
   evidence: Evidence,
 ) {
   let sql: string;
@@ -155,8 +184,8 @@ export function checkpointProof(
     summary,
     tokens: run.usage?.total_tokens ?? 0,
     known: run.usage === null ? 0 : run.metadata['oaa.usage_complete'] === 'false' ? 2 : 1,
-    events,
   };
+  const checkEvents = bindEventProof(events, facts);
   if (
     evidence === 'model' ||
     'start' in evidence ||
@@ -207,6 +236,7 @@ export function checkpointProof(
       facts.session = run.sessionId;
       facts.start = evidence.event ?? 0;
     }
+    sql += checkEvents;
     return (first?: number) =>
       first === undefined
         ? !!store.prepare(sql).get(facts)
@@ -245,5 +275,6 @@ export function checkpointProof(
     );
     facts.approvals = JSON.stringify(evidence.approvals ? [...evidence.approvals] : []);
   }
+  sql += checkEvents;
   return () => !!store.prepare(sql).get(facts);
 }

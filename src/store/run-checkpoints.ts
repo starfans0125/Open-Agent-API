@@ -5,6 +5,7 @@ import { ElapsedRunDeadline, Fault, checkAbort, id, sha } from '../core/util.js'
 import {
   checkpointProof,
   encodeCheckpointEvents,
+  freezeCheckpointEvents,
   decodeCheckpointEvents,
   type StartCursor,
   approvalRowsMatch,
@@ -332,13 +333,15 @@ export class RunCheckpoints {
                 !approvalRowsMatch(store, live, wake.all))
             )
               throw failure();
-            const encoded = encodeCheckpointEvents(batch),
+            const eventRows = batch.some((event) => event.type === 'response.output_item.done')
+                ? freezeCheckpointEvents(batch)
+                : encodeCheckpointEvents(batch),
               matches = checkpointProof(
                 store,
                 view,
                 saved,
                 summary,
-                encoded,
+                eventRows,
                 wake && before.parked
                   ? { wake: before.parked, event: batch[0]!.id, approved: wake.approved }
                   : startEvent && before.start
@@ -384,7 +387,7 @@ export class RunCheckpoints {
               receipt = store.terminalPublications.hold(id, boundary, inspect, () => {
                 const restored = JSON.parse(saved) as Run;
                 restored.output = JSON.parse(output);
-                publish(restored, decodeCheckpointEvents(id, encoded));
+                publish(restored, decodeCheckpointEvents(id, eventRows));
               });
               throw receipt;
             }

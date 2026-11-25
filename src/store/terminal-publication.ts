@@ -5,7 +5,7 @@ import { AbortableWait } from '../core/abortable-wait.js';
 import { UnconfirmedRunCommit } from './run-creation.js';
 import {
   checkpointProof,
-  encodeCheckpointEvents,
+  freezeCheckpointEvents,
   decodeCheckpointEvents,
 } from './checkpoint-proof.js';
 import { alignSummaryScope } from './run-snapshot.js';
@@ -145,7 +145,7 @@ export class TerminalPublications {
       run.status === 'interrupted' ? 'response.incomplete' : 'response.' + run.status;
     const terminalEvent =
       last === expected || (run.status === 'interrupted' && last === 'run.interrupted');
-    const eventRows = encodeCheckpointEvents(data.events);
+    const eventRows = freezeCheckpointEvents(data.events);
     const matches = checkpointProof(this.store, run, data.saved, data.summary, eventRows, {
       steps: data.failedSteps ?? [],
       approvals: data.approvals,

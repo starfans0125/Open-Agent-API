@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RunEvent } from '../src/core/contracts.js';
+import { sha } from '../src/core/util.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { RunTextSink } from '../src/kernel/text-sink.js';
 import { FixtureModel, setup, agent, token, waitFor, principal } from './helpers.js';
@@ -78,6 +79,84 @@ for (const mode of ['commit', 'rollback', 'unreadable', 'delayed-rollback', 'can
       1,
     );
   });
+
+test('large seal readback withholds the whole batch when one same-size event changed', async (t) => {
+  const text = 'x\u4e2d\u{1f600}\n"\\\u0001'.repeat(60_000);
+  const driver = new FixtureModel();
+  driver.call = async (_agent, _messages, _signal, emit) => {
+    driver.calls++;
+    emit(text);
+    return {
+      text,
+      calls: [],
+      finish: 'stop',
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    };
+  };
+  const s = await setup(driver);
+  t.after(() => s.cleanup());
+  s.store.publish('owner', makeBundle(agent()));
+  const db = s.store.db;
+  const exec = db.exec.bind(db);
+  const append = s.store.recordOutput.bind(s.store);
+  let id = '';
+  let armed = false;
+  let damaged: { id: number; payload: string } | undefined;
+  const observed: RunEvent[] = [];
+  t.mock.method(s.store, 'recordOutput', (...args: Parameters<typeof append>) => {
+    if (!id) {
+      id = args[0].id;
+      s.store.events.on(id, (event) => observed.push(event));
+    }
+    return append(...args);
+  });
+  db.function('arm_large_seal', () => {
+    if (!damaged) armed = true;
+    return 1;
+  });
+  db.exec(`CREATE TEMP TRIGGER arm_large_seal AFTER INSERT ON events
+    WHEN NEW.type='response.output_item.done' BEGIN SELECT arm_large_seal(); END`);
+  t.mock.method(db, 'exec', (sql: string) => {
+    exec(sql);
+    if (!armed || sql !== 'COMMIT') return;
+    armed = false;
+    const row = db
+      .prepare("SELECT id,payload FROM events WHERE run_id=? AND type='response.output_text.done'")
+      .get(id)!;
+    damaged = { id: Number(row.id), payload: String(row.payload) };
+    db.prepare(
+      "UPDATE events SET payload=json_set(payload,'$.text','y' || substr(json_extract(payload,'$.text'),2)) WHERE id=?",
+    ).run(damaged.id);
+    throw storageError();
+  });
+  try {
+    const response = await s.request('POST', '/v1/responses', {
+      model: 'agent/test',
+      input: 'large seal fixture',
+    });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().error.run_id, id);
+    assert.equal(s.store.terminalPublications.issue(id)?.boundary, 'model');
+    assert.ok(damaged);
+    const changed = db.prepare('SELECT payload FROM events WHERE id=?').get(damaged.id)!;
+    assert.notEqual(changed.payload, damaged.payload);
+    assert.equal(Buffer.byteLength(String(changed.payload)), Buffer.byteLength(damaged.payload));
+    assert.ok(!observed.some((event) => event.type.endsWith('.done')));
+    db.prepare('UPDATE events SET payload=? WHERE id=?').run(damaged.payload, damaged.id);
+    await waitFor(() => observed.some((event) => event.type === 'response.completed'));
+    const done = observed.filter((event) => event.type === 'response.output_text.done');
+    assert.deepEqual(
+      done.map((event) => event.id),
+      [damaged.id],
+    );
+    assert.equal(sha(String(done[0]?.data.text)), sha(text));
+    assert.equal(sha(s.store.run(id).output[0]!.text), sha(text));
+    assert.equal(driver.calls, 1);
+  } finally {
+    if (damaged)
+      db.prepare('UPDATE events SET payload=? WHERE id=?').run(damaged.payload, damaged.id);
+  }
+});
 
 const message = 'four durable stream chunks only!';
 const firstChunk = message.slice(0, 8);
