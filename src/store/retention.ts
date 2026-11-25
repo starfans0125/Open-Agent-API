@@ -22,7 +22,7 @@
 import { lstat, opendir, readdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { sha } from '../core/util.js';
+import { Fault, sha } from '../core/util.js';
 import { RECOVERABLE_WORKFLOW_STATES } from './task-workflows.js';
 import { isStagingArtifact } from './large-artifacts.js';
 import { PruneProfile, pruneChannel } from './prune-profile.js';
@@ -245,7 +245,15 @@ async function executePrune(
             db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`).run(...ids);
           for (const table of runTables)
             db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`).run(...ids);
-          db.prepare(`DELETE FROM runs WHERE id IN (${marks})`).run(...ids);
+          if (
+            Number(db.prepare(`DELETE FROM runs WHERE id IN (${marks})`).run(...ids).changes) !==
+            ids.length
+          )
+            throw new Fault(
+              'persistence_failed',
+              'The maintenance batch did not delete all planned runs.',
+              500,
+            );
           profile?.add('delete', phase);
           return { ids, owners: [...new Set(runs.map((r) => r.owner))], events };
         },
@@ -307,7 +315,18 @@ async function executePrune(
       const doomed = candidates.filter((r) => !refs.has(`${r.owner}\0${r.id}`));
       const ids = doomed.map((r) => String(r.id));
       if (!dryRun && ids.length) {
-        db.prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+        if (
+          Number(
+            db
+              .prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`)
+              .run(...ids).changes,
+          ) !== ids.length
+        )
+          throw new Fault(
+            'persistence_failed',
+            'The maintenance batch did not delete all planned files.',
+            500,
+          );
         refsAt = version();
       }
       profile?.add('files', started);

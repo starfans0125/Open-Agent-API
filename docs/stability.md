@@ -562,6 +562,11 @@ are removed after their rows commit; a crash in between leaves orphaned blobs, w
 prune removes. On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
 growing at the size of the retained window instead of shrinking.
 
+A nonempty deletion batch writes a receipt in the same transaction. If the commit acknowledgement
+is lost, only the matching stored receipt lets the gateway publish the change, count the batch
+or unlink its blobs. Otherwise it reports `409 effect_outcome_unknown` and stops the sweep;
+earlier confirmed batches are not undone. It never reruns the uncertain delete.
+
 ## 5. Known limits
 
 - The soak uses a fake model server and the offline sample agent. Real providers and real agent
