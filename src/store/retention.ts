@@ -66,6 +66,7 @@ export type PruneReport = {
 export type PrunableStore = {
   readonly db: DatabaseSync;
   readonly root: string;
+  readonly accountingReadbacks?: ReadonlySet<string>;
   /** Drop in-memory projections of deleted runs. */
   forget?: (runIds: string[], owners: string[]) => void;
 };
@@ -100,7 +101,8 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }
 
-function candidateQuery(db: DatabaseSync, cutoff: number, owner?: string) {
+function candidateQuery(store: PrunableStore, cutoff: number, owner?: string) {
+  const { db, accountingReadbacks } = store;
   const ledger = hasTable(db, 'platform_ledger'),
     workflows = hasTable(db, 'workflow_executions'),
     keys = hasTable(db, 'api_key_pending_runs');
@@ -108,6 +110,7 @@ function candidateQuery(db: DatabaseSync, cutoff: number, owner?: string) {
     AND json_extract(CASE WHEN json_valid(${a}.payload) THEN ${a}.payload END,'$.updatedAt')<:cutoff
     ${ledger ? `AND NOT EXISTS(SELECT 1 FROM platform_ledger l WHERE l.run_id=${a}.id AND l.status='in_progress')` : ''}
     ${keys ? `AND NOT EXISTS(SELECT 1 FROM api_key_pending_runs k WHERE k.run_id=${a}.id)` : ''}
+    ${accountingReadbacks ? `AND ${a}.id NOT IN (SELECT value FROM json_each(:readbacks))` : ''}
     ${
       workflows
         ? `AND (${a}.owner,${a}.id) NOT IN (SELECT w.owner,n.value FROM workflow_executions w,
@@ -126,7 +129,12 @@ function candidateQuery(db: DatabaseSync, cutoff: number, owner?: string) {
     )) ORDER BY r.rowid LIMIT :n`);
   return (n: number) =>
     statement
-      .all({ cutoff, n, ...(owner === undefined ? {} : { owner }) })
+      .all({
+        cutoff,
+        n,
+        ...(owner === undefined ? {} : { owner }),
+        ...(accountingReadbacks ? { readbacks: JSON.stringify([...accountingReadbacks]) } : {}),
+      })
       .map((row) => ({ id: String(row.id), owner: String(row.owner) }));
 }
 
@@ -200,7 +208,7 @@ async function executePrune(
   // Per-run rows of optional tables (present once their feature has been used).
   const runTables = ['api_key_run_tokens', 'webhook_announced'].filter((t) => hasTable(db, t));
   const dryIds = new Set<string>();
-  const candidates = candidateQuery(db, cutoff, options.owner);
+  const candidates = candidateQuery(store, cutoff, options.owner);
   if (dryRun) {
     // Count without deleting: walk the same candidate query to its end.
     const start = performance.now();

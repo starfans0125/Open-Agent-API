@@ -124,6 +124,126 @@ test('failed final accounting keeps its marker and survives a prune and restart 
   }
 });
 
+for (const mode of [
+  'committed',
+  'rolled-back',
+  'unreadable',
+  'delayed-rollback',
+  'mismatched',
+] as const)
+  test(`final accounting verifies a lost savepoint receipt: ${mode}`, async (t) => {
+    const s = await setup(undefined, { platform: { owner: 'owner', registration: 'open' } });
+    const db = s.store.db;
+    const exec = db.exec.bind(db);
+    const prepare = s.store.prepare.bind(s.store);
+    const rollback = mode === 'rolled-back' || mode === 'delayed-rollback';
+    const held = mode === 'unreadable' || mode === 'delayed-rollback' || mode === 'mismatched';
+    let armed = false,
+      lost = false,
+      readable = mode !== 'unreadable' && mode !== 'delayed-rollback';
+    let restore: { run: string; receipt: string } | undefined;
+    try {
+      s.store.publish('owner', makeBundle(agent()));
+      const platform = s.platform!;
+      platform.putListing({ agentId: 'agent/test', price: { perRun: 1, per1kTokens: 0.2 } });
+      const acct = await platform.createAccount({
+        email: 'settlement@example.test',
+        password: 'test-password',
+        credits: 10,
+      });
+      const key = platform.createKey(acct.id, 'test');
+      const keyId = s.auth.authenticate('Bearer ' + key.token).keyId!;
+      const pending = db.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?');
+      const ledger = db.prepare('SELECT status,tokens,amount FROM platform_ledger WHERE run_id=?');
+      db.function('arm_accounting_ack', () => {
+        if (!lost) armed = true;
+        return 1;
+      });
+      db.exec(`CREATE TEMP TRIGGER arm_accounting_ack AFTER DELETE ON api_key_pending_runs
+        BEGIN SELECT arm_accounting_ack(); END`);
+      t.mock.method(db, 'exec', (sql: string) => {
+        if (!armed || lost || sql !== 'RELEASE oaa_change') return exec(sql);
+        armed = false;
+        lost = true;
+        exec(rollback ? 'ROLLBACK' : sql);
+        if (mode === 'mismatched') {
+          const row = db.prepare('SELECT run_id,settlement FROM api_key_run_tokens').get()!;
+          restore = { run: String(row.run_id), receipt: String(row.settlement) };
+          db.prepare('UPDATE api_key_run_tokens SET settlement=? WHERE run_id=?').run(
+            'a-different-receipt',
+            restore.run,
+          );
+        }
+        throw Object.assign(new Error('fixture lost accounting RELEASE acknowledgement'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      });
+      t.mock.method(s.store, 'prepare', (sql: string) => {
+        if (lost && !readable && sql.includes('AS pending,') && sql.includes('tokens,settlement'))
+          throw new Error('fixture cannot read accounting witness');
+        return prepare(sql);
+      });
+      const invoke = () =>
+        s.request('POST', '/v1/responses', { model: 'agent/test', input: 'fixture' }, key.token);
+      const result = await invoke();
+      assert.equal(result.statusCode, 200, result.body);
+      const id = result.json().id as string;
+      await waitFor(() => lost);
+      assert.equal(s.store.run(id).status, 'completed');
+      assert.equal(!!pending.get(id), rollback);
+      if (mode !== 'committed')
+        assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
+      if (rollback) {
+        assert.deepEqual(
+          { ...ledger.get(id) },
+          { status: 'in_progress', tokens: 0, amount: -1_000_000 },
+        );
+      }
+      if (held) {
+        const denied = await invoke();
+        assert.equal(denied.statusCode, 409, denied.body);
+        assert.equal(denied.json().error.code, 'effect_outcome_unknown');
+        assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
+          code: 'effect_outcome_unknown',
+        });
+        s.auth.accounting.beforeReset('second', keyId);
+        assert.deepEqual(platform.reconcile(), {
+          settled: 0,
+          interrupted: 0,
+          pending: rollback ? 1 : 0,
+        });
+        assert.equal(
+          (await prune(s.store, { olderThanMs: 60_000, now: Date.now() + 120_000 })).runs,
+          0,
+        );
+        s.auth.accounting.recover();
+        assert.equal(s.auth.keyUsage(keyId).activeRuns, 1);
+      }
+      readable = true;
+      if (restore)
+        db.prepare('UPDATE api_key_run_tokens SET settlement=? WHERE run_id=?').run(
+          restore.receipt,
+          restore.run,
+        );
+      s.auth.accounting.recover();
+      s.auth.accounting.recover();
+      assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 15, activeRuns: 0 });
+      assert.deepEqual(
+        { ...ledger.get(id) },
+        { status: 'completed', tokens: 15, amount: -1_003_000 },
+      );
+      assert.equal(platform.account(acct.id).balance, 8.997);
+      assert.equal(platform.ledgerSum(acct.id), 8.997);
+      assert.equal(pending.get(id), undefined);
+      assert.equal(s.driver.calls, 1);
+      assert.equal((await s.request('GET', '/health')).statusCode, 200);
+    } finally {
+      readable = true;
+      await s.cleanup();
+    }
+  });
+
 test('accounting recovery moves past a full page of unconfirmed checkpoints', async () => {
   const s = await setup();
   let readable = false;
@@ -167,6 +287,41 @@ test('accounting recovery moves past a full page of unconfirmed checkpoints', as
     assert.equal(s.driver.calls, 1);
   } finally {
     readable = true;
+    await s.cleanup();
+  }
+});
+
+test('an existing usage catalog gains settlement receipts without changing old counters', async () => {
+  const s = await setup();
+  let next: Awaited<ReturnType<typeof createGateway>> | undefined;
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const key = s.auth.authenticate('Bearer ' + token).keyId!;
+    const body = { model: 'agent/test', input: 'migration fixture' };
+    const first = await s.request('POST', '/v1/responses', body);
+    assert.equal(first.statusCode, 200, first.body);
+    const firstId = first.json().id as string;
+    s.store.db.exec('ALTER TABLE api_key_run_tokens DROP COLUMN settlement');
+    await s.app.close();
+    next = await createGateway(s.config, s.runtime);
+    await next.app.ready();
+    const read = next.store.db.prepare(
+      'SELECT tokens,settlement FROM api_key_run_tokens WHERE run_id=?',
+    );
+    assert.deepEqual({ ...read.get(firstId) }, { tokens: 15, settlement: null });
+    assert.deepEqual(next.auth.keyUsage(key), { usedRuns: 1, usedTokens: 15, activeRuns: 0 });
+    const second = await next.app.inject({
+      method: 'POST',
+      url: '/v1/responses',
+      headers: { authorization: 'Bearer ' + token },
+      payload: body,
+    });
+    assert.equal(second.statusCode, 200, second.body);
+    assert.equal(read.get(second.json().id)?.tokens, 15);
+    assert.equal(typeof read.get(second.json().id)?.settlement, 'string');
+    assert.deepEqual(next.auth.keyUsage(key), { usedRuns: 2, usedTokens: 30, activeRuns: 0 });
+  } finally {
+    await next?.app.close();
     await s.cleanup();
   }
 });

@@ -18,8 +18,15 @@ export class KeyUsage {
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='api_key_run_tokens'")
       .get();
     store.db.exec(
-      'CREATE TABLE IF NOT EXISTS api_key_usage(key_id TEXT PRIMARY KEY,owner TEXT NOT NULL,used_tokens INTEGER NOT NULL DEFAULT 0,used_runs INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS api_key_run_tokens(run_id TEXT PRIMARY KEY,key_id TEXT NOT NULL,tokens INTEGER NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS api_key_usage(key_id TEXT PRIMARY KEY,owner TEXT NOT NULL,used_tokens INTEGER NOT NULL DEFAULT 0,used_runs INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS api_key_run_tokens(run_id TEXT PRIMARY KEY,key_id TEXT NOT NULL,tokens INTEGER NOT NULL,settlement TEXT)',
     );
+    if (
+      !store.db
+        .prepare('PRAGMA table_info(api_key_run_tokens)')
+        .all()
+        .some((c) => c.name === 'settlement')
+    )
+      store.db.exec('ALTER TABLE api_key_run_tokens ADD COLUMN settlement TEXT');
     store.db.exec(
       'CREATE TABLE IF NOT EXISTS api_key_pending_runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,key_id TEXT NOT NULL)',
     );
@@ -114,22 +121,32 @@ export class KeyUsage {
     active.add(runId);
   }
   /** `totalTokens` is the run's cumulative usage; only what was not counted before is added. */
-  stageFinish(keyId: string, owner: string, runId: string, totalTokens: number): () => void {
+  stageFinish(
+    keyId: string,
+    owner: string,
+    runId: string,
+    totalTokens: number,
+    settlement?: string,
+  ): () => void {
     const release = () => {
       this.activeByKey.get(keyId)?.delete(runId);
     };
     const total = Math.max(0, Math.floor(totalTokens));
     const row = this.store
-      .prepare('SELECT tokens FROM api_key_run_tokens WHERE run_id=?')
+      .prepare('SELECT key_id,tokens FROM api_key_run_tokens WHERE run_id=?')
       .get(runId);
+    if (row && row.key_id !== keyId)
+      throw new Fault('persistence_failed', 'Run usage belongs to a different key.', 500);
     const counted = Number(row?.tokens ?? 0);
     const delta = total - counted;
+    if (delta > 0 || settlement)
+      this.store
+        .prepare(
+          `INSERT INTO api_key_run_tokens(run_id,key_id,tokens,settlement) VALUES(?,?,?,?)
+           ON CONFLICT(run_id) DO UPDATE SET tokens=excluded.tokens,settlement=excluded.settlement`,
+        )
+        .run(runId, keyId, Math.max(total, counted), settlement ?? null);
     if (delta <= 0) return release;
-    this.store
-      .prepare(
-        'INSERT INTO api_key_run_tokens(run_id,key_id,tokens) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET tokens=excluded.tokens',
-      )
-      .run(runId, keyId, total);
     const totals = this.store
       .prepare(
         'INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at) VALUES(?,?,?,0,?) ON CONFLICT(key_id) DO UPDATE SET used_tokens=api_key_usage.used_tokens+excluded.used_tokens,updated_at=excluded.updated_at RETURNING used_tokens,used_runs',
@@ -142,6 +159,10 @@ export class KeyUsage {
       });
       release();
     };
+  }
+  confirmSettlement(keyId: string, runId: string, usedRuns: number, usedTokens: number) {
+    this.usageCache.set(keyId, { usedRuns, usedTokens });
+    this.activeByKey.get(keyId)?.delete(runId);
   }
   reset(keyId: string, owner: string): void {
     this.store

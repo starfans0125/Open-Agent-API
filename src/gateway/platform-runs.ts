@@ -89,7 +89,10 @@ export class PlatformRuns {
   reconcile(): ReconcileResult {
     const result: ReconcileResult = { settled: 0, interrupted: 0, pending: 0 };
     for (const runId of this.billing.unsettledRuns()) {
-      if (this.store.terminalPublications.issue(runId)) {
+      if (
+        this.store.terminalPublications.issue(runId) ||
+        this.store.accountingReadbacks.has(runId)
+      ) {
         result.pending++;
         continue;
       }

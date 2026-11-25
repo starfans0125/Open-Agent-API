@@ -154,6 +154,8 @@ export class Store {
   readonly modelTurns: ModelTurns;
   readonly runCheckpoints: RunCheckpoints;
   readonly terminalPublications: TerminalPublications;
+  /** Runs whose accounting evidence cannot yet be pruned. */
+  readonly accountingReadbacks = new Set<string>();
   readonly provisionalInputs: ProvisionalInputs;
   readonly events = new EventEmitter();
   /** Synchronous database-only sink; public notifications and network I/O follow commit. */
