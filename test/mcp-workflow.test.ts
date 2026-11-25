@@ -52,6 +52,70 @@ async function bridge(url: string, key = token) {
   };
 }
 
+test('bounded prefixes agree with serialized JSON at escape and UTF-16 boundaries', () => {
+  const alphabet = [
+    ...Array.from({ length: 32 }, (_, index) => index),
+    0x20,
+    0x22,
+    0x2f,
+    0x5c,
+    0x7f,
+    0x80,
+    0x7ff,
+    0x800,
+    0x2028,
+    0x2029,
+    0x4e2d,
+    0xd7ff,
+    0xd800,
+    0xd83d,
+    0xdbff,
+    0xdc00,
+    0xde00,
+    0xdfff,
+    0xe000,
+    0xffff,
+  ];
+  const fixtures = [
+    '',
+    String.fromCharCode(...alphabet),
+    '\ud800\ud800\udc00\udc00x',
+    '\udc00\u{1f600}\ud800',
+    'q\u{1f600}\u4e2d\n"\\\u0001'.repeat(64),
+    'plain ASCII'.repeat(800),
+  ];
+  let seed = 29;
+  for (let i = 0; i < 128; i++) {
+    const units = Array.from({ length: i % 64 }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return alphabet[seed % alphabet.length]!;
+    });
+    fixtures.push(String.fromCharCode(...units));
+  }
+  for (const input of fixtures) {
+    const offsets = [0];
+    const sizes = [2];
+    for (const point of input) {
+      offsets.push(offsets.at(-1)! + point.length);
+      sizes.push(sizes.at(-1)! + Buffer.byteLength(JSON.stringify(point)) - 2);
+    }
+    const budgets = [
+      ...Array.from({ length: 128 }, (_, bytes) => bytes),
+      256,
+      2_000,
+      8_000,
+      16_000,
+    ];
+    for (const bytes of budgets) {
+      const fit = Math.max(
+        0,
+        sizes.findLastIndex((size) => size <= bytes),
+      );
+      assert.equal(textPrefix(input, bytes), input.slice(0, offsets[fit]), `budget ${bytes}`);
+    }
+  }
+});
+
 test('output cursors preserve escaped Unicode text, message boundaries, and post-interruption tails', () => {
   const text = '\ud83d\ude00\u4e2d\u6587\n"\\\u0001'.repeat(900);
   const run = {

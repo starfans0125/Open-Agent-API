@@ -5,6 +5,7 @@ import type { RunEvent } from '../src/core/contracts.js';
 import { AGENT_LIMITS } from '../src/core/limits.js';
 import { sha } from '../src/core/util.js';
 import { makeBundle } from '../src/lang/bundle.js';
+import { outputPage, textPrefix } from '../src/store/inspection.js';
 import { agent, FixtureModel, setup, token } from '../test/helpers.js';
 
 const { values } = parseArgs({
@@ -12,6 +13,7 @@ const { values } = parseArgs({
     chars: { type: 'string', default: '990000' },
     'chunk-chars': { type: 'string', default: '512' },
     trials: { type: 'string', default: '3' },
+    'profile-pagination': { type: 'boolean' },
   },
 });
 const limit = (v: string | undefined, min: number, max: number) => {
@@ -31,6 +33,39 @@ const text =
 const expected = sha(text);
 const chunkCount = Math.ceil(chars / chunkChars);
 const pageBytes = 8000;
+
+function profilePagination(run: Parameters<typeof outputPage>[0], parts: string[]) {
+  const content = run.output[0]!.text;
+  let offset = 0;
+  const suffixes = parts.map((part) => {
+    const suffix = content.slice(offset);
+    offset += part.length;
+    return suffix;
+  });
+  const prefix = () =>
+    suffixes.reduce((size, suffix) => size + textPrefix(suffix, pageBytes).length, 0);
+  const walk = () => {
+    let cursor: string | undefined;
+    let count = 0;
+    let size = 0;
+    for (;;) {
+      const page = outputPage(run, cursor, pageBytes);
+      size += page.text.length;
+      if (page.done) return size;
+      assert.ok(count++ < parts.length && page.next_cursor !== null && page.next_cursor !== cursor);
+      cursor = page.next_cursor;
+    }
+  };
+  const measure = (run: () => number) => {
+    const samples = 24;
+    for (let i = 0; i < 3; i++) assert.equal(run(), chars);
+    const start = performance.now();
+    for (let i = 0; i < samples; i++) assert.equal(run(), chars);
+    return (performance.now() - start) / samples;
+  };
+  assert.equal(sha(suffixes.map((suffix) => textPrefix(suffix, pageBytes)).join('')), expected);
+  return { in_process_ms: measure(walk), prefix_ms: measure(prefix) };
+}
 
 async function trial() {
   const driver = new FixtureModel();
@@ -149,7 +184,13 @@ async function trial() {
     return {
       generation_ms: generationMs,
       writer: phases,
-      pagination: { pages: parts.length, ms: paginationMs },
+      pagination: {
+        pages: parts.length,
+        ms: paginationMs,
+        ...(values['profile-pagination']
+          ? profilePagination(s.store.runOutput(run, 'owner'), parts)
+          : {}),
+      },
       replay: { remaining_chunks: suffix.length, bytes: Buffer.byteLength(wire), ms: replayMs },
     };
   } finally {

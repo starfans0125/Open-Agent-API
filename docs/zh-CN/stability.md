@@ -124,6 +124,7 @@ npm run soak -- --minutes 30 --concurrency 8 --retention-minutes 5 [--dir DIR] [
 `node dist/bench/output-checkpoints.js --runs 512` 分别测量流式输出的开项、正文和封口写入。开项可以和已收到的首段正文一起落盘，但不合并或重排对外事件。压测报告持锁时间以及从第一次尝试落盘到首条增量确认的间隔，不包含模型提供方或网络延迟。
 
 接近输出上限的压测可运行 `node dist/bench/large-output.js --chars 990000 --chunk-chars 512`。它用混合 Unicode 和 JSON 转义字符的模拟文本测量各写入阶段，遍历输出游标，并通过本机 SSE 从正文中段重连校验，不调用模型服务。
+加上 `--profile-pagination` 可以分别测量进程内游标遍历、前缀截断计算和完整 HTTP 分页。
 
 通过 HTTP 创建运行时（包括媒体任务和工作流草稿），网关异步等写锁，不让整个事件循环停下来。等待时间不超过连接超时和 5 秒中的较短者。
 等待队列先进先出，每个 owner 最多 8 个请求，全网关最多 64 个；请求体另按每个 owner 32 MiB、全网关 64 MiB 限制。

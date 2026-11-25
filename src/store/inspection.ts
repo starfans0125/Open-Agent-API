@@ -28,21 +28,27 @@ const low = (value: number) => value >= 0xdc00 && value <= 0xdfff;
 
 // Bound the serialized JSON string, including escapes, rather than assuming characters are bytes.
 export function textPrefix(text: string, bytes: number): string {
-  const ends = [0];
+  let available = bytes - 2; // The surrounding JSON quotes also count.
+  if (!(available >= 0)) return '';
+  if (text.length * 6 <= available) return text;
   let offset = 0;
-  for (const point of text.slice(0, bytes + 1)) {
-    offset += point.length;
-    if (offset > bytes) break;
-    ends.push(offset);
+  while (offset < text.length) {
+    const code = text.charCodeAt(offset);
+    let units = 1;
+    let cost: number;
+    if (code < 0x20) cost = code >= 8 && code <= 13 && code !== 11 ? 2 : 6;
+    else if (code < 0x80) cost = code === 0x22 || code === 0x5c ? 2 : 1;
+    else if (code < 0x800) cost = 2;
+    else if (code < 0xd800 || code > 0xdfff) cost = 3;
+    else if (high(code) && low(text.charCodeAt(offset + 1))) {
+      units = 2;
+      cost = 4;
+    } else cost = 6; // JSON.stringify uses a Unicode escape for a lone surrogate.
+    if (cost > available) break;
+    available -= cost;
+    offset += units;
   }
-  let left = 0,
-    right = ends.length - 1;
-  while (left < right) {
-    const middle = Math.ceil((left + right) / 2);
-    if (Buffer.byteLength(JSON.stringify(text.slice(0, ends[middle]))) <= bytes) left = middle;
-    else right = middle - 1;
-  }
-  return text.slice(0, ends[left]);
+  return text.slice(0, offset);
 }
 export function outputPage(
   run: { id: string; status: RunStatus; output: OutputMessage[] },
@@ -70,6 +76,7 @@ export function outputPage(
   if (item && closed && next.offset === item.text.length)
     next = { ...at, index: at.index + 1, offset: 0 };
   const done = terminal(run.status) && next.index >= run.output.length;
+  const tailCursor = encodeCursor(next);
   return {
     response_id: run.id,
     status: run.status,
@@ -85,8 +92,8 @@ export function outputPage(
           : 'in_progress'
         : null),
     text,
-    next_cursor: done ? null : encodeCursor(next),
-    tail_cursor: encodeCursor(next),
+    next_cursor: done ? null : tailCursor,
+    tail_cursor: tailCursor,
     waiting_for_output:
       !done &&
       (next.index >= run.output.length ||

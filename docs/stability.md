@@ -267,6 +267,8 @@ from the first persistence attempt to the first durable delta, not provider or n
 For near-limit output, run `node dist/bench/large-output.js --chars 990000 --chunk-chars 512`.
 It validates a mixed Unicode and JSON-escaped fixture, times each writer phase, walks the paged
 output cursor, and reconnects over loopback SSE after a middle delta. No model service is called.
+Add `--profile-pagination` to separate the in-process cursor walk and prefix calculation
+from the full HTTP pagination measurement.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
