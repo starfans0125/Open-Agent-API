@@ -25,6 +25,7 @@ import { Fault } from '../core/util.js';
 import { PRODUCT_VERSION } from '../core/version.js';
 
 const log = (line: string) => process.stderr.write(`oaa mcp-relay: ${line}\n`);
+const connectionLost = 'The relay lost its connection to the worker.';
 export const RELAY_PROGRESS_INTERVAL_MS = 15_000;
 const progressInterval = (value?: string) => {
   const n = Number(value ?? process.env.OAA_MCP_RELAY_PROGRESS_MS);
@@ -43,31 +44,51 @@ export async function runMcpRelay(
   const token = (await readFile(tokenFile, 'utf8')).trim();
   const socket = net.connect(socketPath);
   let seq = 0;
-  const waiting = new Map<number, (answer: Record<string, unknown>) => void>();
+  const waiting = new Map<
+    number,
+    { resolve: (answer: Record<string, unknown>) => void; timer?: NodeJS.Timeout }
+  >();
+  let outgoing: string[] = [];
+  let batchTimer: NodeJS.Timeout | undefined;
   let onTools!: (tools: Tool[]) => void;
   const listed = new Promise<Tool[]>((resolve) => (onTools = resolve));
-  let finished!: (code: number) => void;
-  const done = new Promise<number>((resolve) => (finished = resolve));
+  const done = Promise.withResolvers<number>();
   let ready = false;
+  let closed = false;
+  const settle = (id: number, answer: Record<string, unknown>) => {
+    const pending = waiting.get(id);
+    if (!pending) return;
+    waiting.delete(id);
+    if (pending.timer) clearInterval(pending.timer);
+    pending.resolve(answer);
+  };
+  const finish = (code: number) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(batchTimer);
+    batchTimer = undefined;
+    outgoing = [];
+    for (const id of waiting.keys()) settle(id, { error: connectionLost });
+    done.resolve(code);
+  };
 
   socket.on('error', (error) => log(`socket error: ${error.message}`));
   socket.on('close', () => {
-    log(ready ? 'socket closed' : 'connection refused by the worker');
-    finished(ready ? 2 : 3);
+    if (!closed) log(ready ? 'socket closed' : 'connection refused by the worker');
+    finish(ready ? 2 : 3);
   });
   readRelayLines(socket, (message) => {
     if (message.type === 'tools' && Array.isArray(message.tools)) {
       ready = true;
       onTools(message.tools as Tool[]);
     } else if (message.type === 'result' && typeof message.id === 'number') {
-      waiting.get(message.id)?.(message);
-      waiting.delete(message.id);
+      settle(message.id, message);
     }
   });
   socket.once('connect', () => socket.write(JSON.stringify({ type: 'hello', token }) + '\n'));
 
-  const tools = await Promise.race([listed, done.then(() => undefined)]);
-  if (!tools) return await done;
+  const tools = await Promise.race([listed, done.promise.then(() => undefined)]);
+  if (!tools || closed) return await done.promise;
 
   const server = new Server(
     { name: CALLER_RELAY_NAME, version: PRODUCT_VERSION },
@@ -75,23 +96,27 @@ export async function runMcpRelay(
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   // Calls that arrive together leave in one write, so the worker announces them together.
-  let outgoing: string[] = [];
   const forward = (line: string) => {
-    if (!outgoing.length)
-      setTimeout(() => {
+    if (!batchTimer)
+      batchTimer = setTimeout(() => {
+        batchTimer = undefined;
         const batch = outgoing.join('');
         outgoing = [];
-        if (!socket.destroyed) socket.write(batch);
+        if (!closed && !socket.destroyed) socket.write(batch);
       }, 5);
     outgoing.push(line);
   };
-  const timers = new Set<NodeJS.Timeout>();
-  void done.then(() => {
-    for (const t of timers) clearInterval(t);
-    timers.clear();
-  });
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    if (closed || socket.destroyed)
+      return { content: [{ type: 'text' as const, text: connectionLost }], isError: true };
     const callId = ++seq;
+    const line =
+      JSON.stringify({
+        type: 'call',
+        id: callId,
+        name: request.params.name,
+        arguments: request.params.arguments ?? {},
+      }) + '\n';
     const progressToken = request.params._meta?.progressToken ?? extra._meta?.progressToken;
     let timer: NodeJS.Timeout | undefined;
     if (progressToken !== undefined) {
@@ -110,34 +135,26 @@ export async function runMcpRelay(
           .catch(() => {});
       }, interval);
       timer.unref();
-      timers.add(timer);
     }
     const answer = await new Promise<Record<string, unknown>>((resolve) => {
-      waiting.set(callId, resolve);
-      forward(
-        JSON.stringify({
-          type: 'call',
-          id: callId,
-          name: request.params.name,
-          arguments: request.params.arguments ?? {},
-        }) + '\n',
-      );
-      void done.then(() => resolve({ error: 'The relay lost its connection to the worker.' }));
-    }).finally(() => {
-      if (timer) {
-        clearInterval(timer);
-        timers.delete(timer);
-      }
+      waiting.set(callId, { resolve, timer });
+      forward(line);
     });
     return typeof answer.output === 'string'
       ? { content: [{ type: 'text' as const, text: answer.output }] }
       : { content: [{ type: 'text' as const, text: String(answer.error) }], isError: true };
   });
   const transport = new StdioServerTransport();
-  transport.onclose = () => finished(0);
-  process.stdin.once('end', () => finished(0));
-  await server.connect(transport);
-  const code = await done;
-  socket.destroy();
-  return code;
+  const finishInput = () => finish(0);
+  transport.onclose = finishInput;
+  process.stdin.once('end', finishInput);
+  try {
+    await server.connect(transport);
+    return await done.promise;
+  } finally {
+    process.stdin.off('end', finishInput);
+    finish(0);
+    socket.destroy();
+    await server.close();
+  }
 }

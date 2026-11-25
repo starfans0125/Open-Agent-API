@@ -83,6 +83,60 @@ test('mcp-relay: a waiting tools/call with a progressToken receives progress not
   }
 });
 
+test('mcp-relay: a worker disconnect settles pending calls without rewriting completed results', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-relay-disconnect-'));
+  const hold = Promise.withResolvers<Record<string, unknown>>();
+  const seen: string[] = [];
+  const relay = await openCallerRelay(
+    dir,
+    [{ name: 'echo', parameters: { type: 'object' } }],
+    async (event) => {
+      const arguments_ = event.data.arguments as { value?: string };
+      const value = String(arguments_.value);
+      seen.push(value);
+      return value === 'completed' ? { output: value } : await hold.promise;
+    },
+  );
+  const client = new Client({ name: 'relay-disconnect-test', version: '1.0.0' });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: relay.server.command,
+        args: [...relay.server.args, '--progress-interval-ms', '30'],
+        stderr: 'pipe',
+      }),
+    );
+    const completed = await client.callTool({ name: 'echo', arguments: { value: 'completed' } });
+    const progress = new Set<string>();
+    const pending = Promise.allSettled(
+      ['one', 'two'].map((value) =>
+        client.callTool({ name: 'echo', arguments: { value } }, undefined, {
+          onprogress: () => void progress.add(value),
+          timeout: 5_000,
+        }),
+      ),
+    );
+    await waitFor(() => progress.size === 2 && seen.length === 3);
+    await relay.close();
+
+    for (const settled of await pending) {
+      if (settled.status === 'fulfilled') {
+        assert.equal(settled.value.isError, true);
+        assert.deepEqual(settled.value.content, [
+          { type: 'text', text: 'The relay lost its connection to the worker.' },
+        ]);
+      } else assert.match(String(settled.reason), /Connection closed/i);
+    }
+    assert.deepEqual(completed.content, [{ type: 'text', text: 'completed' }]);
+    assert.deepEqual(seen.sort(), ['completed', 'one', 'two']);
+  } finally {
+    hold.resolve({ output: 'late' });
+    await client.close().catch(() => {});
+    await relay.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('acp bridge: an agent that abandons a waiting call ends that call, not the run', async () => {
   const s = await setup(undefined, { approvalTimeoutMs: 15_000 });
   try {
