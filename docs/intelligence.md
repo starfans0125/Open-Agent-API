@@ -32,7 +32,7 @@ To inspect how the gateway plans to decompose a task and which routes it would p
 }
 ```
 
-You can also pass the `X-OAA-Orchestration: recommend` header or check **Recommend plan only** in `#workbench`. The gateway runs a tool-free planning turn (`toolsDisabled`) and returns structured JSON containing `agent`, `mode`, `stages`, and `executed: false`.
+You can also pass the `X-OAA-Orchestration: recommend` header or check **Recommend plan only** in `#workbench`. The gateway requests a planning turn (`toolsDisabled`) and returns structured JSON containing `agent`, `mode`, `stages`, and `executed: false`. This flag means OAA did not dispatch the plan's execution stages. For a generic ACP adapter, OAA exposes no caller tools and denies permission requests, but this does not certify the adapter's own actions as read-only. If a planning turn or its delegated child was started and its outcome is unconfirmed, reconcile it before resuming. A saved completed result can be reused.
 
 ---
 
@@ -41,7 +41,7 @@ You can also pass the `X-OAA-Orchestration: recommend` header or check **Recomme
 Orchestration works across built-in kernel agents as well as external engines such as Codex, Antigravity, and ACP presets:
 
 1. **Single-agent model pool (`scope: "agent"`)**: Splits `plan`, `execute`, and `review` stages across the published agent's own discovered or configured model routes.
-2. **Dedicated planner agent (`orchestration.planner`)**: Binds an authorized planner agent to handle tool-free `plan` and `review` turns while keeping `execute` on the primary external engine.
+2. **Dedicated planner agent (`orchestration.planner`)**: Binds an authorized planner agent to handle `plan` and `review` turns while keeping `execute` on the primary external engine. Use a kernel planner when OAA must control the tool set directly.
 3. **Multi-agent helper pipelines (`scope: "helpers"`)**: Chains authorized `helpers` agents across stages, passing context and file deliverables via structured `handoff` envelopes.
 
 ### Publication Example (Live Discovery + Orchestration)

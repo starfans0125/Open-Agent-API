@@ -318,7 +318,7 @@ export function workPlacement(
     return [
       reason(
         'tool_free_reasoning_unsupported',
-        'This worker cannot enforce tool-free reasoning for this engine.',
+        'This worker does not support planning mode for this engine.',
       ),
     ];
   return work.kind === 'tool'

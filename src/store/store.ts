@@ -39,6 +39,7 @@ import { putPrivateMemory, deletePrivateMemory } from './private-memory.js';
 import { installRunOutcomes } from './run-outcomes.js';
 import { installArtifactOrigins } from './artifact-origin.js';
 import { indexRecoveryCandidates } from './recovery-candidates.js';
+import { interruptRunningStep } from './step-recovery.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
 import { ModelTurns } from './model-turns.js';
@@ -1512,8 +1513,7 @@ export class Store {
     for (const run of this.allRuns(['in_progress', 'requires_action'])) {
       if (keepParkedOnRestart(this, run)) continue;
       for (const step of this.steps(run.id).filter((s) => s.status === 'running')) {
-        step.status = ['write', 'unknown'].includes(step.effect) ? 'uncertain' : 'pending';
-        this.step(step);
+        this.step(interruptRunningStep(step));
       }
       run.status = 'interrupted';
       run.error = {

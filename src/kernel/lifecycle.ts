@@ -13,6 +13,7 @@ import { supportsReasoning } from '../fabric/model-pool.js';
 import { workflowAllowsChildRecovery } from '../store/task-workflows.js';
 import { delegateRecoveryBlock } from '../store/run-creation.js';
 import { registrationIsIntact } from '../store/parked-decisions.js';
+import { recoveryNeedsReconciliation } from '../store/step-recovery.js';
 
 export function start(rt: KernelRuntime): void {
   recoverDurable(rt, (principal, id) => resume(rt, principal, id, undefined, 'automatic'));
@@ -189,7 +190,8 @@ export function resume(
       'This run uses a caller-supplied provider key; resume it with the X-OAA-Provider-Key header.',
       409,
     );
-  if (rt.store.steps(runId).some((s) => s.status === 'uncertain'))
+  const steps = rt.store.steps(runId);
+  if (steps.some((s) => s.status === 'uncertain'))
     throw new Fault(
       'reconciliation_required',
       'Resolve uncertain side effects before resuming.',
@@ -216,6 +218,12 @@ export function resume(
     agentId: run.agentId,
     ...(run.checkpoint.keyId ? { keyId: run.checkpoint.keyId } : {}),
   });
+  if (recoveryNeedsReconciliation(rt.store, steps))
+    throw new Fault(
+      'reconciliation_required',
+      'Resolve uncertain side effects before resuming.',
+      409,
+    );
   run.status = 'queued';
   run.error = null;
   delete run.checkpoint.suspension;

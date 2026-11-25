@@ -31,6 +31,7 @@ import { stepIdFor } from './run-state.js';
 import { contractInstruction } from './output-contract.js';
 import type { DelegateAdmission } from './types.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
+import { planningEffect } from '../store/step-recovery.js';
 
 /** 委托需要的内核能力。由 Kernel 显式提供，不暴露它的私有字段。 */
 export interface DelegateRuntime {
@@ -79,6 +80,19 @@ export function delegateEffect(store: Store, owner: string, agentId: string): Ef
   return 'unknown';
 }
 
+function delegatedPlanningEffect(
+  store: Store,
+  owner: string,
+  agentId: string,
+  digest?: string,
+): Effect {
+  try {
+    return planningEffect(store.bundle(owner, agentId, digest).agent.engine);
+  } catch {
+    return 'unknown';
+  }
+}
+
 const ACTIVE: readonly Run['status'][] = ['queued', 'in_progress', 'requires_action'];
 
 /** 子运行以「结果未知」结束：被中断，或错误码就是 effect_outcome_unknown。 */
@@ -111,6 +125,13 @@ export async function callDelegate(
   const stepId = stepIdFor(run.id, run.checkpoint.turn, call.id);
   const existing = store.getStep(stepId);
   if (existing?.status === 'completed') return existing.result?.value;
+  if (existing?.status === 'uncertain')
+    throw new Fault(
+      'reconciliation_required',
+      'Reconcile the original delegated step before resuming.',
+      409,
+      true,
+    );
 
   const taskInput = call.arguments.task ?? call.arguments.input;
   if (typeof taskInput !== 'string' || !taskInput.trim()) {
@@ -142,15 +163,15 @@ export async function callDelegate(
     );
   }
 
+  const planning = options.metadata?.['oaa.tools_disabled'] === 'true';
   const step: ExecutionStep = existing ?? {
     id: stepId,
     runId: run.id,
     callId: call.id,
     name: delegate.name,
-    effect:
-      options.metadata?.['oaa.tools_disabled'] === 'true'
-        ? 'read'
-        : delegateEffect(store, run.owner, delegate.agent),
+    effect: planning
+      ? delegatedPlanningEffect(store, run.owner, delegate.agent)
+      : delegateEffect(store, run.owner, delegate.agent),
     status: 'running',
     arguments: call.arguments,
   };
@@ -194,6 +215,7 @@ export async function callDelegate(
     try {
       prior = store.run(existing.childRunId, run.owner, run.subject ?? LEGACY_SUBJECT);
     } catch (error) {
+      if (planning && step.effect === 'read') step.effect = 'unknown';
       // An unreadable receipt is not evidence that no execution took place. Even a
       // confirmed missing child can be replayed without reconciliation only for a read.
       if (!(error instanceof Fault && error.code === 'run_not_found'))
@@ -207,6 +229,9 @@ export async function callDelegate(
         (prior.checkpoint.parentStepId !== undefined && prior.checkpoint.parentStepId !== stepId)
       )
         unconfirmed('invalid_step_checkpoint', prior.id);
+      // A legacy `read` receipt is not authority to replace a child whose pinned planner was opaque.
+      if (step.effect === 'read' && (planning || prior.metadata['oaa.tools_disabled'] === 'true'))
+        step.effect = delegatedPlanningEffect(store, prior.owner, prior.agentId, prior.digest);
       const decision = replayDecision(step.effect, prior);
       if (decision === 'reuse') return finish(store, run, delegate, step, prior, slice);
       if (decision === 'uncertain')
@@ -214,6 +239,8 @@ export async function callDelegate(
       if (decision === 'wait') childRun = prior;
     }
   }
+  if (planning && existing && !existing.childRunId && step.effect === 'read')
+    step.effect = delegatedPlanningEffect(store, run.owner, delegate.agent);
 
   step.status = 'running';
   if (childRun)
@@ -316,7 +343,8 @@ export async function callDelegate(
     let f: Fault;
     if (timeout.signal.aborted && !signal.aborted) {
       f = faultOf(timeout.signal.reason);
-      fail('failed', f.code, child.id);
+      if (planning && step.effect === 'unknown') f.uncertain = true;
+      fail(f.uncertain ? 'uncertain' : 'failed', f.code, child.id);
     } else {
       const interrupted = signal.aborted || rt.closing();
       // 子运行可能已经做了事：等级不是 read 的步骤不能当成失败重放。

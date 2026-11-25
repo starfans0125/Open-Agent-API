@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Interrupted planning turns on generic adapters and their delegated steps now require reconciliation when effects are unconfirmed. Confirmed planning results are still reused.
 - A2A task receipts can be recorded sooner after brief SQLite write contention without changing writer order or acknowledging an uncommitted receipt.
 - A saved A2A task receipt remains usable for readback after a local output write failure. A task already known to be terminal is not cancelled again.
 - A2A requires replies to match the current JSON-RPC request and task. An error without a confirmed outcome leaves the run interrupted, rather than assuming that the peer did not act.

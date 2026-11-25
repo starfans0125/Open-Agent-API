@@ -377,6 +377,18 @@ test('2. nodes advertising toolFreeReasoning for codex and adapter/<acp> orchest
         { engine, model: 'deep-route', toolsDisabled: false },
         { engine, model: 'fast-route', toolsDisabled: true },
       ]);
+      const planning = s.store
+        .steps(run.id)
+        .filter((step) => ['orchestrate_plan', 'orchestrate_review'].includes(step.name));
+      assert.equal(planning.length, 2);
+      const effect = engine === 'codex' ? 'read' : 'unknown';
+      for (const step of planning) {
+        assert.equal(step.effect, effect);
+        assert.equal(
+          s.store.steps(step.childRunId!).find((child) => child.callId === 'native')?.effect,
+          effect,
+        );
+      }
     }
   } finally {
     await s.cleanup();

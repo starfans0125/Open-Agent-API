@@ -20,6 +20,7 @@ import { mediaInstruction } from '../core/media.js';
 import { callerToolChoiceInstruction } from '../core/tool-choice.js';
 import { a2aReceiptObservation } from '../core/a2a-receipt.js';
 import { recordA2ATaskReceipt } from '../store/a2a-task-receipts.js';
+import { adapterPlanningRecoveryStep, planningEffect } from '../store/step-recovery.js';
 
 /**
  * 运行一个外部智能体（Claude Code、Codex、Antigravity、ACP、A2A、适配器）的一整轮：
@@ -48,10 +49,21 @@ export async function runNativeAgent(
   },
 ): Promise<string> {
   const prior = rt.store.getStep(nativeStepId(run));
-  if (run.metadata['oaa.tools_disabled'] === 'true' && prior?.status === 'completed') {
+  const planning = run.metadata['oaa.tools_disabled'] === 'true';
+  if (planning && prior?.status === 'completed') {
     const value = prior.result?.value as { text?: unknown } | undefined;
     if (typeof value?.text === 'string') return value.text;
   }
+  // A run can already be queued by an older gateway. Recheck the step before handing it off.
+  const corrected = planning && prior ? adapterPlanningRecoveryStep(prior) : undefined;
+  if (corrected) rt.store.step(corrected);
+  if ((corrected ?? prior)?.status === 'uncertain')
+    throw new Fault(
+      'reconciliation_required',
+      'Reconcile the original native step before resuming.',
+      409,
+      true,
+    );
   const nativeKey = run.checkpoint.byok ? rt.byokKeys.get(run.id) : undefined;
   if (run.checkpoint.byok && nativeKey === undefined)
     throw new Fault(
@@ -64,7 +76,7 @@ export async function runNativeAgent(
     runId: run.id,
     callId: 'native',
     name: agent.engine,
-    effect: run.metadata['oaa.tools_disabled'] === 'true' ? 'read' : 'unknown',
+    effect: planning ? planningEffect(agent.engine) : 'unknown',
     status: 'pending',
     arguments: { model: agent.model },
   };
@@ -78,7 +90,7 @@ export async function runNativeAgent(
     .execute(
       {
         kind: 'native',
-        ...(run.metadata['oaa.tools_disabled'] === 'true' ? { toolsDisabled: true } : {}),
+        ...(planning ? { toolsDisabled: true } : {}),
         agent,
         input:
           (session.input ??
@@ -189,7 +201,7 @@ export async function runNativeAgent(
   );
   checkAbort(signal);
   nativeStep.status = 'completed';
-  if (run.checkpoint.orchestration || run.metadata['oaa.tools_disabled'] === 'true')
+  if (run.checkpoint.orchestration || planning)
     nativeStep.result = { value: { text: native.text } };
   try {
     await rt.store.checkpointNativeStep(

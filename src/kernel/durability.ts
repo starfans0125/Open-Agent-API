@@ -13,6 +13,7 @@ import { projects } from '../store/projects.js';
 import { workflowAllowsChildRecovery } from '../store/task-workflows.js';
 import { recoveryCandidates, isRecoveryCause } from '../store/recovery-candidates.js';
 import { delegateRecoveryBlock } from '../store/run-creation.js';
+import { recoveryNeedsReconciliation } from '../store/step-recovery.js';
 
 export function durability(
   agent: AgentDefinition,
@@ -68,11 +69,11 @@ export function recoverDurable(
           409,
         );
       const agent = rt.store.bundle(run.owner, run.agentId, run.digest).agent;
-      const safe =
+      const supportsResume =
         requiredExecution(agent) === 'workspace' ||
         (run.metadata['oaa.tools_disabled'] === 'true' &&
           supportsReasoning(rt.hub, run.owner, agent));
-      if (!safe || rt.store.steps(run.id).some((s) => s.status === 'uncertain'))
+      if (!supportsResume || recoveryNeedsReconciliation(rt.store, rt.store.steps(run.id)))
         throw new Fault(
           'reconciliation_required',
           'Unconfirmed host effects require reconciliation; they were not replayed.',

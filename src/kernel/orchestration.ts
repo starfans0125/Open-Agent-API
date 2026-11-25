@@ -220,7 +220,7 @@ export async function runOrchestration(
     } else if (state.maxStages < 2 || (!primaryReasoning && !planner)) {
       throw new Fault(
         'capability_unavailable',
-        'This engine cannot yet provide a verified tool-free planning call. Connect a compatible EverythingACP adapter, configure an authorized planner, or use a fixed model.',
+        'This engine does not support planning mode. Connect a compatible adapter, configure an authorized planner, or use a fixed model.',
         503,
       );
     } else {
