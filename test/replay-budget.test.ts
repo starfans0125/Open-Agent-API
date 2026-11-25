@@ -48,6 +48,69 @@ test('large replay cancellation and deadlines remove waiters and permit legal si
   assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
 });
 
+test('wait slots are bounded by key and owner even when the owner rotates keys', async () => {
+  const budget = new ReplayBudget({
+    gateway: 16,
+    subject: 8,
+    waiters: 6,
+    waitMs: 1000,
+    subjectWaiters: 2,
+    ownerWaiters: 4,
+  });
+  const held = await budget.reserve('holder', 16, signal);
+  const one = new AbortController();
+  const rest = new AbortController();
+  const a1 = Promise.resolve(budget.reserve('a', 8, one.signal, undefined, 'tenant a'));
+  const occupiers = [
+    budget.reserve('a', 8, rest.signal, undefined, 'tenant a'),
+    budget.reserve('b', 8, rest.signal, undefined, 'tenant a'),
+    budget.reserve('b', 8, rest.signal, undefined, 'tenant a'),
+  ].map((job) => Promise.resolve(job));
+  assert.throws(() => budget.reserve('a', 8, signal, undefined, 'tenant a'), {
+    code: 'too_many_streams',
+  });
+  assert.throws(() => budget.reserve('rotated key', 8, signal, undefined, 'tenant a'), {
+    code: 'too_many_streams',
+  });
+  const peer = budget.reserve('peer', 8, signal, undefined, 'tenant b');
+  assert.deepEqual(budget.usage(), { bytes: 16, waiting: 5 });
+  one.abort();
+  await assert.rejects(a1, { code: 'cancelled' });
+  const rotated = Promise.resolve(
+    budget.reserve('rotated key', 8, rest.signal, undefined, 'tenant a'),
+  );
+  assert.deepEqual(budget.usage(), { bytes: 16, waiting: 5 });
+  rest.abort();
+  for (const job of [...occupiers, rotated]) await assert.rejects(job, { code: 'cancelled' });
+  held();
+  (await peer)();
+  assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
+});
+
+test('a full wait queue does not reject a different key that can send immediately', async () => {
+  const budget = new ReplayBudget({
+    gateway: 16,
+    subject: 8,
+    waiters: 2,
+    waitMs: 1000,
+    subjectWaiters: 2,
+    ownerWaiters: 2,
+  });
+  const held = await budget.reserve('blocked key', 8, signal, undefined, 'tenant');
+  const ctl = new AbortController();
+  const blocked = Array.from({ length: 2 }, () =>
+    Promise.resolve(budget.reserve('blocked key', 8, ctl.signal, undefined, 'tenant')),
+  );
+  assert.deepEqual(budget.usage(), { bytes: 8, waiting: 2 });
+  const ready = budget.reserve('ready key', 8, signal, undefined, 'tenant');
+  assert.equal(typeof ready, 'function');
+  (await ready)();
+  ctl.abort();
+  for (const job of blocked) await assert.rejects(job, { code: 'cancelled' });
+  held();
+  assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
+});
+
 test('gateway pressure interrupts an idle lease, but cannot account those bytes until transport closes', async () => {
   const budget = new ReplayBudget({
     gateway: 12,

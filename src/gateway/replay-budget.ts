@@ -8,10 +8,13 @@ type Limits = {
   waitMs: number;
   pressureMs?: number;
   retryMs?: number;
+  subjectWaiters?: number;
+  ownerWaiters?: number;
 };
 type PressureSource = { stalledSince: () => number | undefined; disconnect: () => void };
 type Active = { bytes: number; since: number; source: PressureSource };
 type Waiter = {
+  owner: string;
   bytes: number;
   since: number;
   source?: PressureSource;
@@ -25,6 +28,8 @@ const DEFAULT_LIMITS: Limits = {
   waiters: 128,
   waitMs: 5000,
 };
+const WAITERS_PER_SUBJECT = 32;
+const WAITERS_PER_OWNER = 96;
 const busy = () =>
   new Fault(
     'too_many_streams',
@@ -37,6 +42,7 @@ export class ReplayBudget {
   private held = 0;
   private readonly heldBySubject = new Map<string, number>();
   private readonly queues = new Map<string, Waiter[]>();
+  private readonly waitingByOwner = new Map<string, number>();
   private readonly active = new Set<Active>();
   private readonly recentStalls = new Map<string, number>();
   private waiting = 0;
@@ -55,14 +61,23 @@ export class ReplayBudget {
     bytes: number,
     signal: AbortSignal,
     source?: PressureSource,
+    owner = subject,
   ): Release | Promise<Release> {
     checkAbort(signal);
-    if (!this.queues.has(subject) && this.fits(subject, bytes)) {
+    const existing = this.queues.get(subject);
+    if (!existing && this.fits(subject, bytes)) {
       const release = this.take(subject, bytes, source);
       if (this.waiting) this.scheduleWake();
       return release;
     }
-    if (this.waiting >= this.limits.waiters) throw busy();
+    // Queue admission is separate from byte admission; direct sends need no wait slot.
+    const ownerWaiting = this.waitingByOwner.get(owner) ?? 0;
+    if (
+      this.waiting >= this.limits.waiters ||
+      (existing?.length ?? 0) >= (this.limits.subjectWaiters ?? WAITERS_PER_SUBJECT) ||
+      ownerWaiting >= (this.limits.ownerWaiters ?? WAITERS_PER_OWNER)
+    )
+      throw busy();
     return new Promise((resolve, reject) => {
       const cancel = (error: unknown) => {
         this.remove(subject, waiter);
@@ -73,6 +88,7 @@ export class ReplayBudget {
       const abort = () => cancel(abortError());
       const timeout = setTimeout(() => cancel(busy()), this.limits.waitMs);
       const waiter = {
+        owner,
         bytes,
         since: performance.now(),
         source,
@@ -82,10 +98,10 @@ export class ReplayBudget {
           signal.removeEventListener('abort', abort);
         },
       };
-      const queue = this.queues.get(subject);
-      if (queue) queue.push(waiter);
+      if (existing) existing.push(waiter);
       else this.queues.set(subject, [waiter]);
       this.waiting++;
+      this.waitingByOwner.set(owner, ownerWaiting + 1);
       signal.addEventListener('abort', abort, { once: true });
       this.scheduleWake();
     });
@@ -153,6 +169,9 @@ export class ReplayBudget {
     queue.splice(queue.indexOf(waiter), 1);
     if (!queue.length) this.queues.delete(subject);
     this.waiting--;
+    const ownerWaiting = this.waitingByOwner.get(waiter.owner)! - 1;
+    if (ownerWaiting) this.waitingByOwner.set(waiter.owner, ownerWaiting);
+    else this.waitingByOwner.delete(waiter.owner);
     waiter.cleanup();
   }
 

@@ -302,6 +302,11 @@ alone. Waiters do not materialize the page; they recheck access and size before 
 leave on disconnect or after five seconds. An expired or full replay queue returns a stream
 capacity error without advancing the cursor. Small replay pages and live events do not use
 this budget, which is not a limit on all process memory.
+The wait queue has 128 places per gateway, at most 32 per key and 96 per owner.
+These are wait-slot limits, not changes to byte budgets or connection limits. A caller
+that can send immediately without joining a queue does not consume a wait slot.
+`node dist/bench/replay-queue-pressure.js` checks admission with two keys each offering
+64 local requests while a fixture holds the byte budget.
 If a caller that fits its own budget waits on gateway capacity for 1.5 seconds, the gateway
 can disconnect a replay transport whose write queue has made no progress for at least
 1.5 seconds. It reclaims only one at a time, and accounts the bytes as free only when the

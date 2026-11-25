@@ -23,6 +23,7 @@ export function attachRunReplay(
   observer: {
     native?: boolean;
     subject: string;
+    owner?: string;
     revalidate: () => void;
     cursor: () => number;
     event: (event: RunEvent) => void;
@@ -57,6 +58,7 @@ export function attachRunReplay(
       initial.bytes,
       cancellation.signal,
       stream.replayPressure,
+      observer.owner,
     );
     const release = typeof reservation === 'function' ? reservation : await reservation;
     if (stream.closed) {

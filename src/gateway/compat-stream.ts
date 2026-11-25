@@ -560,6 +560,7 @@ export function streamEvents(
   attachRunReplay(store, runId, stream, {
     native: mode === 'native',
     subject: req.principal.keyId ?? `${req.principal.owner}\n${req.principal.name}`,
+    owner: req.principal.owner,
     revalidate: () => revalidateObservation(auth, req),
     cursor: () => last,
     event: onEvent,
