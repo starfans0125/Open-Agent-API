@@ -10,22 +10,38 @@ type Entry = {
   run: string;
   type: string;
   time: number;
-  payload: string;
-  buffer: Buffer;
+  payload: string | Buffer;
+  parts: readonly Buffer[];
   weight: number;
   users: number;
 };
 type Cache = { entries: Map<number, Entry>; weight: number };
 const caches = new WeakMap<Store, Cache>();
+const wireTail = Buffer.from('}\n\n');
+const payloadWeight = (payload: string | Buffer) =>
+  typeof payload === 'string' ? payload.length * 2 : payload.length;
+const equalPayload = (a: string | Buffer, b: string | Buffer) =>
+  typeof a === 'string' ? a === b : Buffer.isBuffer(b) && a.equals(b);
+
+function canonicalHead({ id, runId, type, time }: RunEvent) {
+  return (
+    `id: ${id}\nevent: ${type}\ndata: ` +
+    JSON.stringify({ id, runId, time, type }).slice(0, -1) +
+    ',"data":'
+  );
+}
 
 export function nativeEventWire(event: RunEvent) {
   const payload = canonicalReplayPayloadOf(event);
-  const { id, runId, type, time } = event;
-  const data =
-    payload === undefined
-      ? JSON.stringify(event)
-      : JSON.stringify({ id, runId, time, type }).slice(0, -1) + ',"data":' + payload + '}';
-  return `id: ${id}\nevent: ${type}\ndata: ${data}\n\n`;
+  if (payload !== undefined) return canonicalHead(event) + payload.toString() + '}\n\n';
+  return `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+function eventParts(event: RunEvent): readonly Buffer[] {
+  const payload = canonicalReplayPayloadOf(event);
+  return Buffer.isBuffer(payload)
+    ? [Buffer.from(canonicalHead(event)), payload, wireTail]
+    : [Buffer.from(nativeEventWire(event))];
 }
 
 export function writeNativeReplay(
@@ -36,7 +52,13 @@ export function writeNativeReplay(
 ) {
   if (
     replayPayloadOf(event) !== undefined &&
-    stream.writeEncoded(() => leaseNativeReplayWire(store, owner, event)) !== undefined
+    stream.writeEncoded(() => {
+      const shared = leaseNativeReplayWire(store, owner, event);
+      if (shared) return shared;
+      if (Buffer.isBuffer(canonicalReplayPayloadOf(event)))
+        return { parts: eventParts(event), release: () => {} };
+      return undefined;
+    }) !== undefined
   )
     return;
   stream.write(nativeEventWire(event));
@@ -60,21 +82,23 @@ export function leaseNativeReplayWire(store: Store, owner: string, event: RunEve
       entry.run !== event.runId ||
       entry.type !== event.type ||
       entry.time !== event.time ||
-      entry.payload !== payload
+      !equalPayload(entry.payload, payload)
     )
       return;
   } else {
-    if (entries.size >= CACHE_ENTRIES || cache.weight + payload.length * 2 > CACHE_BYTES) return;
-    const buffer = Buffer.from(nativeEventWire(event));
-    const weight = buffer.length + payload.length * 2;
-    if (cache.weight + weight > CACHE_BYTES) return { buffer, release: () => {} };
+    const evidenceBytes = payloadWeight(payload);
+    if (entries.size >= CACHE_ENTRIES || cache.weight + evidenceBytes > CACHE_BYTES) return;
+    const parts = eventParts(event);
+    // Count the evidence and frame conservatively, even when they refer to the same bytes.
+    const weight = parts.reduce((size, part) => size + part.length, evidenceBytes);
+    if (cache.weight + weight > CACHE_BYTES) return { parts, release: () => {} };
     entry = {
       owner,
       run: event.runId,
       type: event.type,
       time: event.time,
       payload,
-      buffer,
+      parts,
       weight,
       users: 0,
     };
@@ -87,7 +111,7 @@ export function leaseNativeReplayWire(store: Store, owner: string, event: RunEve
   active.users++;
   let released = false;
   return {
-    buffer: active.buffer,
+    parts: active.parts,
     release: () => {
       if (released) return;
       released = true;

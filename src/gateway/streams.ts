@@ -3,6 +3,7 @@ import type { Auth } from './auth.js';
 import { canonical, Fault } from '../core/util.js';
 
 const WRITE_CHUNK_BYTES = 128 * 1024;
+type Fragment = { parts: readonly Buffer[]; index: number; offset: number; release?: () => void };
 
 export function revalidateObservation(auth: Auth, req: FastifyRequest): void {
   const current = auth.revalidate(req.headers.authorization);
@@ -53,7 +54,7 @@ export function openEventStream(
   let transportDone = false;
   let pendingChunks: string[] = [];
   let pendingBytes = 0;
-  let fragment: { buffer: Buffer; offset: number; release?: () => void } | undefined;
+  let fragment: Fragment | undefined;
   let blocked = false;
   let flushScheduled = false;
   let watchdog: NodeJS.Timeout | undefined;
@@ -97,17 +98,23 @@ export function openEventStream(
           }
           const buffer = Buffer.from(payload);
           pendingBytes = buffer.length;
-          fragment = { buffer, offset: 0 };
+          fragment = { parts: [buffer], index: 0, offset: 0 };
         }
         // Slice the encoded frame, not the SSE event. One large write otherwise hides partial
         // socket progress until Node finishes that entire write.
-        const { buffer, offset } = fragment;
+        const { parts, index, offset } = fragment;
+        const buffer = parts[index]!;
         const end = Math.min(offset + WRITE_CHUNK_BYTES, buffer.length);
         const part = buffer.subarray(offset, end);
         pendingBytes -= part.length;
         if (end === buffer.length) {
-          fragment.release?.();
-          fragment = undefined;
+          if (index + 1 === parts.length) {
+            fragment.release?.();
+            fragment = undefined;
+          } else {
+            fragment.index++;
+            fragment.offset = 0;
+          }
         } else fragment.offset = end;
         if (!raw.write(part)) backpressure();
       }
@@ -207,7 +214,9 @@ export function openEventStream(
     }
     return !closed;
   };
-  const writeEncoded = (load: () => { buffer: Buffer; release: () => void } | undefined) => {
+  const writeEncoded = (
+    load: () => { parts: readonly Buffer[]; release: () => void } | undefined,
+  ) => {
     if (closed) return false;
     // Only take a shared frame when it can enter the queue without copying or overtaking text.
     if (pendingBytes) return undefined;
@@ -217,8 +226,13 @@ export function openEventStream(
     }
     const frame = load();
     if (!frame) return undefined;
-    pendingBytes = frame.buffer.length;
-    fragment = { buffer: frame.buffer, offset: 0, release: frame.release };
+    const parts = frame.parts.filter((part) => part.length !== 0);
+    if (!parts.length) {
+      frame.release();
+      return true;
+    }
+    pendingBytes = parts.reduce((bytes, part) => bytes + part.length, 0);
+    fragment = { parts, index: 0, offset: 0, release: frame.release };
     flush();
     return !closed;
   };

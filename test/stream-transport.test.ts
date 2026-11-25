@@ -11,7 +11,9 @@ import { openEventStream } from '../src/gateway/streams.js';
 import { principal, setup } from './helpers.js';
 
 const frame =
-  'event: response.completed\ndata: ' + JSON.stringify('\u0001'.repeat(1_000_000)) + '\n\n';
+  'event: response.completed\ndata: ' +
+  JSON.stringify('\u4e2d\u{1f600}' + '\u0001'.repeat(999_997)) +
+  '\n\n';
 const idleByteCap = 8 * 1024 * 1024;
 
 async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number, encoded = false) {
@@ -65,7 +67,14 @@ async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number, en
       });
     });
     if (encoded)
-      stream.writeEncoded(() => ({ buffer: Buffer.from(frame), release: () => frameReleases++ }));
+      stream.writeEncoded(() => {
+        const bytes = Buffer.from(frame);
+        const split = bytes.indexOf(Buffer.from('\u4e2d')) + 1;
+        return {
+          parts: [bytes.subarray(0, split), bytes.subarray(split, -2), bytes.subarray(-2)],
+          release: () => frameReleases++,
+        };
+      });
     else stream.write(frame);
     if (mode === 'terminal') stream.close();
     else if (mode === 'replay') void stream.drained(1024).then(drained.resolve);

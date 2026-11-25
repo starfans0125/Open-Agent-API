@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { leaseNativeReplayWire, nativeEventWire } from '../src/gateway/native-replay-wire.js';
 import { makeBundle } from '../src/lang/bundle.js';
+import { canonicalReplayPayloadOf, readEventHistory } from '../src/store/event-history.js';
 import { agent, setup, secondToken } from './helpers.js';
 
 const text = 'x\u4e2d\u{1f600}\n"\\\u0001'.repeat(40_000);
@@ -42,6 +44,63 @@ test('canonical replay can avoid decoding while keeping exactly the normal nativ
       },
     });
     assert.equal(nativeEventWire(replay), expected);
+    const body = canonicalReplayPayloadOf(replay);
+    assert.ok(Buffer.isBuffer(body));
+    const wire = leaseNativeReplayWire(s.store, 'owner', replay);
+    assert.ok(wire);
+    assert.equal(wire.parts[1], body);
+    assert.equal(Buffer.concat(wire.parts).toString('utf8'), expected);
+    wire.release();
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('non-UTF-8 databases keep the text replay path and exact SSE bytes', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(
+      "PRAGMA encoding='UTF-16le'; CREATE TABLE events(id INTEGER PRIMARY KEY,run_id TEXT,type TEXT,time INTEGER,payload TEXT,wire_json INTEGER)",
+    );
+    const payload = JSON.stringify({ text });
+    db.prepare("INSERT INTO events VALUES(1,'resp_utf16','tool.progress',7,?,1)").run(payload);
+    assert.equal(db.prepare('PRAGMA encoding').get()?.encoding, 'UTF-16le');
+    const [replayed] = readEventHistory(db, 'resp_utf16', 0, 1, true);
+    const [plain] = readEventHistory(db, 'resp_utf16', 0, 1);
+    assert.ok(replayed && plain);
+    assert.equal(canonicalReplayPayloadOf(replayed), payload);
+    assert.equal(
+      nativeEventWire(replayed),
+      'id: 1\nevent: tool.progress\ndata: ' + JSON.stringify(plain) + '\n\n',
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test('invalid bytes in marked text fall back to the normal decoded SSE frame', async () => {
+  const { s, run, eventAt } = await fixture();
+  try {
+    const payload = Buffer.concat([
+      Buffer.from('{"text":"' + 'x'.repeat(128 * 1024)),
+      Buffer.from([0xff]),
+      Buffer.from('"}'),
+    ]);
+    const id = Number(
+      s.store.db
+        .prepare(
+          "INSERT INTO events(run_id,type,time,payload,wire_json) VALUES(?,'tool.progress',7,CAST(? AS TEXT),1)",
+        )
+        .run(run, payload).lastInsertRowid,
+    );
+    const event = eventAt(id);
+    assert.equal(canonicalReplayPayloadOf(event), undefined);
+    const plain = s.store.history(run, id - 1, 1)[0]!;
+    assert.equal(
+      nativeEventWire(event),
+      `id: ${id}\nevent: tool.progress\ndata: ${JSON.stringify(plain)}\n\n`,
+    );
+    assert.ok(String(event.data.text).endsWith('\ufffd'));
   } finally {
     await s.cleanup();
   }
@@ -97,7 +156,7 @@ test('native replay shares an exact active frame and drops it after the last lea
     const event = eventAt(id);
     const first = leaseNativeReplayWire(s.store, 'owner', event);
     assert.ok(first);
-    assert.equal(first.buffer.toString('utf8'), nativeEventWire(event));
+    assert.equal(Buffer.concat(first.parts).toString('utf8'), nativeEventWire(event));
     const another = eventAt(id);
     Object.defineProperty(another, 'data', {
       get() {
@@ -105,19 +164,19 @@ test('native replay shares an exact active frame and drops it after the last lea
       },
     });
     const second = leaseNativeReplayWire(s.store, 'owner', another);
-    assert.equal(second?.buffer, first.buffer);
+    assert.equal(second?.parts, first.parts);
     assert.equal(leaseNativeReplayWire(s.store, 'second', another), undefined);
     first.release();
     first.release();
     const third = leaseNativeReplayWire(s.store, 'owner', another);
-    assert.equal(third?.buffer, first.buffer);
+    assert.equal(third?.parts, first.parts);
     second?.release();
     third?.release();
 
     const fresh = leaseNativeReplayWire(s.store, 'owner', eventAt(id));
     assert.ok(fresh);
-    assert.notEqual(fresh.buffer, first.buffer);
-    assert.deepEqual(fresh.buffer, first.buffer);
+    assert.notEqual(fresh.parts, first.parts);
+    assert.deepEqual(fresh.parts, first.parts);
     fresh.release();
   } finally {
     await s.cleanup();
@@ -141,12 +200,13 @@ test('a changed stored payload with the same event ID cannot reuse the earlier f
       );
       const current = eventAt(id);
       assert.equal(leaseNativeReplayWire(s.store, 'owner', current), undefined);
-      assert.equal(Buffer.byteLength(nativeEventWire(current)), original.buffer.length);
+      const previous = Buffer.concat(original.parts);
+      assert.equal(Buffer.byteLength(nativeEventWire(current)), previous.length);
       const path = '/v1/runs/' + run + '/events?after=' + String(id - 1);
       const reply = await s.request('GET', path);
       assert.equal(reply.statusCode, 200);
       assert.equal(reply.body, nativeEventWire(current));
-      assert.notEqual(reply.body, original.buffer.toString('utf8'));
+      assert.notEqual(reply.body, previous.toString('utf8'));
       assert.equal((await s.request('GET', path, undefined, secondToken)).statusCode, 404);
     } finally {
       original.release();
@@ -166,7 +226,7 @@ test('the active cache refuses extra entries without evicting a pending frame', 
     assert.ok(leases.every(Boolean));
     assert.equal(leaseNativeReplayWire(s.store, 'owner', eventAt(ids[4]!)), undefined);
     const same = leaseNativeReplayWire(s.store, 'owner', eventAt(ids[0]!));
-    assert.equal(same?.buffer, leases[0]!.buffer);
+    assert.equal(same?.parts, leases[0]!.parts);
     same?.release();
     leases[0]!.release();
     const next = leaseNativeReplayWire(s.store, 'owner', eventAt(ids[4]!));
@@ -181,21 +241,21 @@ test('the active cache refuses extra entries without evicting a pending frame', 
 test('large unique frames fall back without overrunning the active cache byte budget', async () => {
   const { s, add, eventAt } = await fixture();
   try {
-    const escaped = '\u0001'.repeat(500_000);
+    const escaped = '\u0001'.repeat(750_000);
     const first = leaseNativeReplayWire(s.store, 'owner', eventAt(add(escaped)));
     assert.ok(first);
     const id = add('other' + escaped);
     const second = leaseNativeReplayWire(s.store, 'owner', eventAt(id));
     const other = leaseNativeReplayWire(s.store, 'owner', eventAt(id));
     assert.ok(second && other);
-    assert.notEqual(second.buffer, other.buffer, 'only one large entry fits the byte budget');
+    assert.notEqual(second.parts, other.parts, 'only one large entry fits the byte budget');
     second.release();
     other.release();
     first.release();
     const next = leaseNativeReplayWire(s.store, 'owner', eventAt(id));
     const shared = leaseNativeReplayWire(s.store, 'owner', eventAt(id));
     assert.ok(next && shared);
-    assert.equal(next.buffer, shared.buffer);
+    assert.equal(next.parts, shared.parts);
     next.release();
     shared.release();
   } finally {
