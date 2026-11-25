@@ -339,11 +339,13 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 
 `POST /v1/agents/publish-native` 接受 `{id, engine, models, approvals?}`，需要 `admin`。`approvals` 为 `"ask"`（默认）或 `"auto"`；智能体定义上有同样的可选字段（能力包、`.oaa` 源码里的 `approvals = auto`、`publish-native` 与 `expose` 上的命令行 `--approvals ask|auto`）。它只对外部智能体有意义：带 `approvals: "auto"` 的 `kernel` 智能体会通不过校验，因为内核的工具审批由各工具的 `requiresApproval` 决定。字段缺失（或为 `ask`）时不写进定义，所以已有的摘要不变。
 
-用 `auto` 时，智能体发来的权限请求仍然先受限制（超过 256 KiB 的详情照旧被拒绝）。之后它不进入 `requires_action`，也不等待：内核存下一条 `status: "approved"`、`kind: "native"`、`response: {"auto": true}` 的审批记录，发出 `approval.resolved`（`{approval_id, decision: "approve", actor: "policy:auto"}`），并答复智能体批准。运行保持 `in_progress`，不写 `run.requires_action`，所以每一种流看起来都像没有发生过权限请求。`approval.resolved` 的 `actor`，对 owner 的决定是批准的那把密钥的名字，对这些策略批准是 `policy:auto`。只有这样的智能体，`GET /v1/agents` 与概览里的智能体条目才带 `approvals: "auto"`；其他条目不变。发布或更新这样的智能体（经任何发布端点）会写一条审计记录，错误码为 `approval_policy_auto`，带 `agent_id`（`GET /v1/audit`）。
+用 `auto` 时仍先检查[审批详情上限](adapters.md)。符合要求的请求不会进入 `requires_action`：内核存下一条 `status: "approved"`、`kind: "native"`、`response: {"auto": true}` 的审批记录，发出 `approval.resolved`（`{approval_id, decision: "approve", actor: "policy:auto"}`），并把决定返回适配器。若请求已经失效，适配器仍可不放行。运行保持 `in_progress`，不写 `run.requires_action`。`approval.resolved` 的 `actor`，对 owner 的决定是批准的那把密钥的名字，对策略批准是 `policy:auto`。只有这样的智能体，`GET /v1/agents` 与概览里的智能体条目才带 `approvals: "auto"`；其他条目不变。发布或更新这样的智能体（经任何发布端点）会写一条审计记录，错误码为 `approval_policy_auto`，带 `agent_id`（`GET /v1/audit`）。
 
 执行等级与授权并没有放宽：外部智能体仍然需要 `host` 执行等级的调用方密钥，沙箱、BYOK 与节点授权检查都不变。**风险**：自动批准让调用方以 owner 自己在那台机器上的权限驱动智能体；命令或文件修改在执行之前没有人审阅。只对受信任的调用方使用，配一把只限定这个智能体的专用 API 密钥，并尽量使用沙箱执行等级。
 
 一次审批决定与它的 `approval.resolved` 事件在同一个 SQLite 事务里提交；观察者只在提交之后才收到通知。对账过的步骤与它的 `step.reconciled` 事件同理。审计写入失败会回滚状态变化，也不授予执行。重复一次已经处理过的审批或对账，返回 409，而不是改变已记录的决定。丢失的 HTTP 响应不能证明失败：采取下一步动作之前，请先读取审批/步骤记录。
+
+`approval.resolved` 只记录决定，不证明已送达智能体、工具已执行或外部状态已改变。正文和工具事件描述的是网关观察到的活动，不是宿主上的完整审计。进程清理不能证明未观测的独立进程已经停止，也不能证明其写入已撤销。
 
 <a id="bounded-inspection-and-mcp-delivery"></a>
 

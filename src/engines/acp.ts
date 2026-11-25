@@ -1,13 +1,9 @@
 /**
  * Minimal Agent Client Protocol (ACP v1) client for owner-enabled stdio agents.
  *
- * ACP is JSON-RPC 2.0 over newline-delimited stdio. This client implements only what the OAA
- * worker needs: initialize → session/new (or session/resume / session/load) → optional model
- * selection → session/prompt, streaming `agent_message_chunk` text into durable output, bridging
- * `session/request_permission` to the owner approval flow, and session/cancel on abort.
- * It advertises no client file-system or terminal capabilities. It injects no MCP servers unless
- * the caller's tools are bridged (docs/harness.md): then the session gets one stdio MCP server,
- * `oaa-caller` (see caller-relay.ts). It never authenticates on the agent's behalf. Field names follow the published ACP schema (protocol version 1).
+ * JSON-RPC over stdio, with one owner-scoped prompt at a time. No client file-system,
+ * terminal or subagent capabilities, and no authentication on the agent's behalf.
+ * Caller tools use a separate stdio MCP relay (docs/harness.md).
  */
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -34,6 +30,7 @@ const MAX_FRAME_BYTES = AGENT_IO_LIMITS.frameBytes;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
 
 type Json = Record<string, unknown>;
+type ResponseReceipt = { received: boolean };
 export type AcpTimings = {
   /** Bound for initialize, session creation/restoration and model selection. */
   handshakeTimeoutMs?: number;
@@ -126,7 +123,12 @@ export class AcpPeer {
   private seq = 0;
   private readonly pending = new Map<
     number,
-    { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }
+    {
+      method: string;
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      receipt?: ResponseReceipt;
+    }
   >();
   private buffered: Buffer[] = [];
   private bufferedBytes = 0;
@@ -263,6 +265,8 @@ export class AcpPeer {
       const pending = this.pending.get(id);
       if (!pending) return;
       this.pending.delete(id);
+      // The read loop may dispatch another frame before any promise continuation runs.
+      if (pending.receipt) pending.receipt.received = true;
       if (message.error && typeof message.error === 'object') {
         const error = record(message.error);
         pending.reject(
@@ -290,17 +294,17 @@ export class AcpPeer {
       // The child may close stdin at any moment; the exit handler reports it.
     }
   }
-  request(method: string, params: Json): Promise<unknown> {
+  request(method: string, params: Json, receipt?: ResponseReceipt): Promise<unknown> {
     if (this.failure) return Promise.reject(this.failure);
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
+      this.pending.set(id, { method, resolve, reject, receipt });
       this.write({ jsonrpc: '2.0', id, method, params });
     });
   }
   /** Race a request against process/protocol failure. */
-  call(method: string, params: Json): Promise<unknown> {
-    return Promise.race([this.request(method, params), this.failed]);
+  call(method: string, params: Json, receipt?: ResponseReceipt): Promise<unknown> {
+    return Promise.race([this.request(method, params, receipt), this.failed]);
   }
   notify(method: string, params: Json): void {
     this.write({ jsonrpc: '2.0', method, params });
@@ -377,6 +381,8 @@ export async function runAcp(
   const prompt = reasoningPrompt(agent.instructions, input, toolsDisabled);
 
   let phase: 'starting' | 'session' | 'prompting' | 'finished' = 'starting';
+  const promptReceipt: ResponseReceipt = { received: false };
+  const promptOpen = () => phase === 'prompting' && !promptReceipt.received;
   let sessionId: string | undefined;
   let text = '';
   let denied = 0;
@@ -402,7 +408,7 @@ export async function runAcp(
 
   const permission = async (params: Json): Promise<unknown> => {
     const cancelled = { outcome: { outcome: 'cancelled' } };
-    if (phase !== 'prompting' || params.sessionId !== sessionId || signal.aborted) return cancelled;
+    if (!promptOpen() || params.sessionId !== sessionId || signal.aborted) return cancelled;
     const options = (Array.isArray(params.options) ? params.options : []).map(record);
     const ids = options.map((option) => option.optionId);
     const rejectChoices = options.filter((o) => o.kind === 'reject_once');
@@ -468,7 +474,7 @@ export async function runAcp(
     } finally {
       pendingPermissions.delete(evidence.id);
     }
-    if (phase !== 'prompting' || signal.aborted) return cancelled;
+    if (!promptOpen() || signal.aborted) return cancelled;
     if (!stillCurrent()) return refuse('permission_evidence_changed');
     if (answer?.decision === 'approve')
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
@@ -486,7 +492,7 @@ export async function runAcp(
     },
     notification: (method, params) => {
       // Replayed history (session/load) and pre-prompt chatter are not part of this turn's output.
-      if (method !== 'session/update' || phase !== 'prompting') return;
+      if (method !== 'session/update' || !promptOpen()) return;
       if (params.sessionId !== sessionId) throw protocolFault(ACP_TEXT.foreignUpdate);
       const update = record(params.update);
       const kind = update.sessionUpdate;
@@ -557,7 +563,7 @@ export async function runAcp(
   cancelledRun.catch(() => {});
   const onAbort = () => {
     cancelling ??= (async () => {
-      if (phase === 'prompting' && sessionId && !peer.failure) {
+      if (promptOpen() && sessionId && !peer.failure) {
         peer.notify('session/cancel', { sessionId });
         if (promptSettled) await settlesWithin(promptSettled, cancelGraceMs);
       }
@@ -665,13 +671,13 @@ export async function runAcp(
       images,
     );
     phase = 'prompting';
-    const promptRequest = peer.call('session/prompt', {
-      sessionId,
-      prompt: [{ type: 'text', text: prompt }, ...imageBlocks],
-    });
+    const promptRequest = peer.call(
+      'session/prompt',
+      { sessionId, prompt: [{ type: 'text', text: prompt }, ...imageBlocks] },
+      promptReceipt,
+    );
     promptSettled = promptRequest;
     const response = record(await Promise.race([promptRequest, cancelledRun]));
-    phase = 'finished';
     const stopReason = response.stopReason;
     usage = acpPromptUsage(stopReason, response.usage);
     if (stopReason === 'cancelled' || signal.aborted)
@@ -680,6 +686,8 @@ export async function runAcp(
         : new Fault('native_incomplete', ACP_TEXT.unrequestedCancel, 502);
     if (stopReason !== 'end_turn')
       throw new Fault('native_incomplete', ACP_TEXT.stopped(String(stopReason).slice(0, 60)), 502);
+    if (pendingPermissions.size)
+      throw new Fault('native_protocol_error', ACP_TEXT.incompleteApproval, 502, true);
     if (denied) throw new Fault('permission_denied', ACP_TEXT.denied(denied), 403);
     const delivery = drain();
     if (delivery) await Promise.race([delivery, cancelledRun]);

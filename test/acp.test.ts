@@ -19,6 +19,7 @@ import {
 import { conversionProfile } from '../src/engines/conformance.js';
 import { createGateway } from '../src/gateway/server.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
+import { makeBundle } from '../src/lang/bundle.js';
 import type { WorkEvent } from '../src/core/contracts.js';
 import { Fault, sha } from '../src/core/util.js';
 import { agent, principal, setup, token, waitFor } from './helpers.js';
@@ -155,6 +156,72 @@ for (const mode of ['delivered', 'rejected', 'cancelled'] as const)
       await result;
     }
   });
+
+test('ACP closes approval, text and usage at the matched prompt response even in one pipe write', async () => {
+  const dir = await tempDir();
+  try {
+    const r = recorder(() => assert.fail('A post-response request must not reach the owner'));
+    const result = await runAcp(
+      acpAgent(),
+      acpWorker(dir, 'after-prompt'),
+      dir,
+      'test the prompt boundary',
+      AbortSignal.timeout(15_000),
+      async (event) => {
+        await r.emit(event);
+        if (event.type === 'text' && event.data.delta === 'before-response')
+          await waitFor(async () =>
+            (await fixtureLog(dir)).includes('terminal-permissions:cancelled,cancelled'),
+          );
+      },
+      undefined,
+      fast,
+    );
+    assert.equal(result.text, 'before-response');
+    assert.deepEqual(r.deltas(), ['before-response']);
+    assert.equal(
+      r.events.some((e) => e.type === 'approval'),
+      false,
+    );
+    assert.deepEqual(result.nativeState.contextUsage, { used: 5, size: 500 });
+    assert.ok((await fixtureLog(dir)).includes('subagents-advertised:false'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP cannot claim successful completion while an owner decision is still pending', async () => {
+  const dir = await tempDir();
+  const owner = Promise.withResolvers<{ decision: string }>();
+  try {
+    const r = recorder();
+    await assert.rejects(
+      runAcp(
+        acpAgent(),
+        acpWorker(dir, 'prompt-with-pending-permission'),
+        dir,
+        'test premature completion',
+        AbortSignal.timeout(15_000),
+        async (event) => {
+          await r.emit(event);
+          return event.type === 'approval' ? owner.promise : undefined;
+        },
+        undefined,
+        fast,
+      ),
+      (error) => {
+        code('native_protocol_error', /审批|approval/i)(error);
+        assert.equal((error as Fault).uncertain, true);
+        return true;
+      },
+    );
+    assert.equal(r.events.filter((e) => e.type === 'approval').length, 1);
+    assert.deepEqual(r.deltas(), ['before-response']);
+  } finally {
+    owner.resolve({ decision: 'deny' });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('ACP continuation uses session/load and does not replay history into new output', async () => {
   const dir = await tempDir();
@@ -461,6 +528,63 @@ test('ACP invalidates an approval when a second permission for the same call is 
     assert.ok((await fixtureLog(dir)).includes('duplicate-permission:cancelled'));
     assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP cancels a foreign permission without invalidating a pending parent call with the same ID', async () => {
+  const dir = await tempDir();
+  try {
+    const r = recorder();
+    const result = await runAcp(
+      acpAgent(),
+      acpWorker(dir, 'permission-foreign-session'),
+      dir,
+      'write it',
+      AbortSignal.timeout(15_000),
+      async (event) => {
+        await r.emit(event);
+        if (event.type !== 'approval') return;
+        await waitFor(async () => (await fixtureLog(dir)).includes('foreign-permission:cancelled'));
+        assert.deepEqual(event.data.locations, ['outputs/approved.txt']);
+        return { decision: 'approve' };
+      },
+      undefined,
+      fast,
+    );
+    assert.equal(result.text, 'Permission granted; file written.');
+    assert.equal(r.events.filter((e) => e.type === 'approval').length, 1);
+    assert.doesNotMatch(JSON.stringify(r.events), /Foreign detail/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP rejects foreign tool updates during a parent prompt rather than mixing evidence', async () => {
+  const dir = await tempDir();
+  const owner = Promise.withResolvers<{ decision: string }>();
+  try {
+    const r = recorder();
+    await assert.rejects(
+      runAcp(
+        acpAgent(),
+        acpWorker(dir, 'permission-foreign-update'),
+        dir,
+        'write it',
+        AbortSignal.timeout(15_000),
+        async (event) => {
+          await r.emit(event);
+          return event.type === 'approval' ? owner.promise : undefined;
+        },
+        undefined,
+        fast,
+      ),
+      code('native_protocol_error', /不属于本次会话|another session/),
+    );
+    assert.doesNotMatch(JSON.stringify(r.events), /Foreign detail/);
+    assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
+  } finally {
+    owner.resolve({ decision: 'deny' });
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1116,6 +1240,44 @@ test('gateway ACP approvals reach the owner, and approved outputs become artifac
     } finally {
       await s.cleanup();
     }
+  }
+});
+
+test('gateway expires the pending approval when an ACP agent completes prematurely', async () => {
+  const s = await setup(undefined, { approvalTimeoutMs: 15_000 });
+  const gate = path.join(s.dir, 'finish-fixture');
+  try {
+    s.runtime.config.adapters.fixture = {
+      transport: 'acp',
+      command: process.execPath,
+      args: [fixture, 'prompt-with-pending-permission', gate],
+      enabled: true,
+    };
+    s.runtime.acpTimings = fast;
+    s.store.publish(
+      principal.owner,
+      makeBundle(acpAgent({ id: 'agent/premature', approvals: 'ask' })),
+    );
+    const run = await s.kernel.submit(
+      principal,
+      invocationSchema.parse({ agent: 'agent/premature', input: 'write it', background: true }),
+    );
+    await waitFor(() => s.store.approvals(run.id).some((a) => a.status === 'pending'), 10_000);
+    const pending = s.store.approvals(run.id)[0]!;
+    await writeFile(gate, '');
+    const final = await s.kernel.wait(run.id);
+    assert.equal(final.status, 'interrupted');
+    assert.equal(final.error?.code, 'effect_outcome_unknown');
+    assert.equal(s.store.approvals(run.id)[0]?.status, 'expired');
+    assert.equal(s.store.steps(run.id)[0]?.status, 'uncertain');
+    assert.equal(final.artifactIds.length, 0);
+    assert.equal(
+      (await s.request('POST', `/v1/runs/${run.id}/actions/${pending.id}`, { decision: 'approve' }))
+        .statusCode,
+      409,
+    );
+  } finally {
+    await s.cleanup();
   }
 });
 

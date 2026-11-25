@@ -9,8 +9,8 @@ import path from 'node:path';
 const mode = process.argv[2] ?? 'stream';
 const statePath = path.join(process.cwd(), '.acp-fixture.json');
 const log = (line) => appendFileSync(path.join(process.cwd(), '.acp-fixture.log'), `${line}\n`);
-const send = (message) =>
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+const frame = (message) => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n';
+const send = (message) => process.stdout.write(frame(message));
 const update = (sessionId, value) =>
   send({ method: 'session/update', params: { sessionId, update: value } });
 const say = (sessionId, text, kind = 'agent_message_chunk') =>
@@ -20,14 +20,15 @@ const load = () =>
 const save = (state) => writeFileSync(statePath, JSON.stringify(state));
 
 let seq = 0;
+let subagentsAdvertised = false;
 let model = 'fixture-small';
 const outgoing = new Map();
 const prompts = new Map();
-const ask = (method, params) =>
+const ask = (method, params, write = send) =>
   new Promise((resolve) => {
     const id = `fixture-${++seq}`;
     outgoing.set(id, resolve);
-    send({ id, method, params });
+    write({ id, method, params });
   });
 const modelOption = () => ({
   id: 'model',
@@ -82,6 +83,7 @@ async function handle(message) {
   const reply = (result) => send({ id, result });
   const error = (code, text) => send({ id, error: { code, message: text } });
   if (method === 'initialize') {
+    subagentsAdvertised = params.clientCapabilities?.subagents !== undefined;
     log(
       `initialize:${params.protocolVersion}:fs=${params.clientCapabilities?.fs?.readTextFile}/${params.clientCapabilities?.fs?.writeTextFile}:terminal=${params.clientCapabilities?.terminal}:client=${params.clientInfo?.name}`,
     );
@@ -166,6 +168,57 @@ async function prompt(id, params) {
     say(sessionId, 'I refuse.');
     return reply({ stopReason: 'refusal' });
   }
+  if (turnMode === 'after-prompt' || turnMode === 'prompt-with-pending-permission') {
+    log(`subagents-advertised:${subagentsAdvertised}`);
+    const batch = [];
+    const enqueue = (packet) => batch.push(packet);
+    const askToWrite = (target) =>
+      ask(
+        'session/request_permission',
+        {
+          sessionId: target,
+          toolCall: { toolCallId: 'call-1', title: 'Fixture permission', kind: 'edit' },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+        enqueue,
+      );
+    const notice = (target, sessionUpdate, data) =>
+      enqueue({
+        method: 'session/update',
+        params: { sessionId: target, update: { sessionUpdate, ...data } },
+      });
+    enqueue({ id: id + 5000, result: { stopReason: 'end_turn' } });
+    notice(sessionId, 'agent_message_chunk', {
+      content: { type: 'text', text: 'before-response' },
+    });
+    notice(sessionId, 'usage_update', { used: 5, size: 500 });
+    const early = turnMode === 'prompt-with-pending-permission' ? askToWrite(sessionId) : undefined;
+    const end = { id, result: { stopReason: 'end_turn' } };
+    if (early) {
+      const gate = process.argv[3];
+      if (!gate) enqueue(end);
+      process.stdout.write(batch.map(frame).join(''));
+      if (gate) {
+        while (!existsSync(gate)) await new Promise((resolve) => setTimeout(resolve, 10));
+        send(end);
+      }
+      await early;
+      return;
+    }
+    enqueue(end);
+    notice(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'after-response' } });
+    notice(sessionId, 'usage_update', { used: 490, size: 500 });
+    const late = [askToWrite(sessionId), askToWrite(`${sessionId}-child`)];
+    notice(`${sessionId}-child`, 'tool_call_update', {
+      toolCallId: 'call-1',
+      title: 'Foreign detail',
+    });
+    // Force the response and its trailing frames onto the same pipe write.
+    process.stdout.write(batch.map(frame).join(''));
+    const outcomes = await Promise.all(late);
+    log(`terminal-permissions:${outcomes.map((r) => r.result?.outcome?.outcome).join(',')}`);
+    return;
+  }
   if (turnMode === 'hang' || turnMode === 'hang-usage' || turnMode === 'stubborn') {
     update(sessionId, { sessionUpdate: 'usage_update', used: 1234, size: 200000 });
     say(sessionId, 'working...');
@@ -191,6 +244,8 @@ async function prompt(id, params) {
       'permission-too-large',
       'permission-missing',
       'permission-inflight-duplicate',
+      'permission-foreign-session',
+      'permission-foreign-update',
     ].includes(turnMode)
   ) {
     const toolCall = {
@@ -245,6 +300,20 @@ async function prompt(id, params) {
           : toolCall,
       options,
     });
+    if (turnMode === 'permission-foreign-session') {
+      const foreign = await ask('session/request_permission', {
+        sessionId: `${sessionId}-child`,
+        toolCall: { ...toolCall, title: 'Foreign detail' },
+        options,
+      });
+      log(`foreign-permission:${foreign.result?.outcome?.outcome}`);
+    }
+    if (turnMode === 'permission-foreign-update')
+      update(`${sessionId}-child`, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: toolCall.toolCallId,
+        title: 'Foreign detail',
+      });
     if (turnMode === 'permission-changed')
       update(sessionId, {
         sessionUpdate: 'tool_call_update',

@@ -55,6 +55,10 @@ export const ACP_TEXT = {
     'ACP 智能体发送了不属于本次会话的更新，已停止。',
     'The ACP agent sent an update for another session; stopped.',
   ),
+  incompleteApproval: bi(
+    'ACP 智能体在操作审批尚未结束时声称本轮已完成；操作结果无法确认。',
+    'The ACP agent reported completion while a permission request was still pending; the outcome is unconfirmed.',
+  ),
   approvalTitle: bi('ACP 智能体请求操作许可', 'The ACP agent requests permission'),
   cancelled: bi('ACP 任务已取消。', 'The ACP task was cancelled.'),
   badVersion: (got: string, supported?: number) =>
