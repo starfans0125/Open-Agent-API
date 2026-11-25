@@ -43,6 +43,7 @@ import {
   type EventInput,
 } from './output.js';
 import { OutputPublications } from './output-publication.js';
+import { OutputProjectionCache } from './output-projection-cache.js';
 import { markOversizedEvent } from './event-replay-size.js';
 import { putPrivateMemory, deletePrivateMemory } from './private-memory.js';
 import { installRunOutcomes } from './run-outcomes.js';
@@ -169,9 +170,8 @@ export class Store {
   /** Synchronous database-only sink; public notifications and network I/O follow commit. */
   stageWebhook?: (run: Run, event: RunEvent) => (() => void) | undefined;
   private lease = new GatewayLease();
-  private projections = new Map<string, Projection>();
+  private projections = new OutputProjectionCache();
   private runOwners = new Map<string, string>();
-  private eventRing = new Map<string, { fromZero: boolean; events: RunEvent[] }>();
   private notices = new CommitNotifications(this.events);
   private stmts = new Map<string, StatementSync>();
   private filePayloadCache = new Map<string, { sha256: string; payload: FilePayload }>();
@@ -197,10 +197,9 @@ export class Store {
       this,
       (id) => this.output(id),
       (run, next, batch) => {
-        this.remember(run.id, next);
+        this.projections.set(run.id, next, run.status === 'in_progress');
         run.output = next.messages.map((m) => ({ ...m }));
         run.updatedAt = next.updatedAt;
-        this.appendHotEvents(run.id, batch);
         this.notices.publish(batch.map((value) => ({ name: run.id, value })));
       },
     );
@@ -208,7 +207,6 @@ export class Store {
     this.modelTurns = new ModelTurns(this.runCheckpoints);
     this.terminalPublications = new TerminalPublications(this, (issue) => {
       this.projections.delete(issue.runId);
-      this.eventRing.delete(issue.runId);
       this.notices.single(terminalNotice(issue.runId), issue);
     });
     this.provisionalInputs = new ProvisionalInputs(this.db, root, this.fileWriter);
@@ -345,12 +343,6 @@ export class Store {
       CREATE INDEX IF NOT EXISTS run_owner_subject_status ON runs(owner,subject,status);
       CREATE INDEX IF NOT EXISTS memory_scope_ns ON memories(owner,subject,namespace,updated_at DESC);`);
   }
-  private remember(runId: string, projection: Projection): void {
-    this.projections.delete(runId);
-    this.projections.set(runId, projection);
-    if (this.projections.size > LIMITS.projectionCacheRuns)
-      this.projections.delete(this.projections.keys().next().value!);
-  }
   private rememberOwner(runId: string, owner: string): void {
     this.runOwners.delete(runId);
     this.runOwners.set(runId, owner);
@@ -365,36 +357,18 @@ export class Store {
     this.rememberOwner(runId, owner);
     return owner;
   }
-  private appendHotEvents(runId: string, committed: RunEvent[], createdFresh = false): void {
-    if (!committed.length && !createdFresh) return;
-    let ring = this.eventRing.get(runId);
-    if (createdFresh) {
-      this.eventRing.delete(runId);
-      ring = { fromZero: true, events: [...committed] };
-      this.eventRing.set(runId, ring);
-      if (this.eventRing.size > 64) this.eventRing.delete(this.eventRing.keys().next().value!);
-      return;
-    }
-    if (!ring) {
-      ring = { fromZero: false, events: [] };
-      this.eventRing.set(runId, ring);
-      if (this.eventRing.size > 64) this.eventRing.delete(this.eventRing.keys().next().value!);
-    }
-    ring.events.push(...committed);
-    if (ring.events.length > 512) {
-      ring.events.splice(0, ring.events.length - 512);
-      ring.fromZero = false;
-    }
-  }
   private output(runId: string): Projection {
     const cached = this.projections.get(runId);
-    if (cached) {
-      this.remember(runId, cached);
-      return cached;
-    }
+    if (cached) return cached;
     const projection = replayOutput(this, runId);
-    this.remember(runId, projection);
+    this.projections.set(runId, projection);
     return projection;
+  }
+  forgetRunCaches(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.projections.delete(id);
+      this.runOwners.delete(id);
+    }
   }
   private rememberBundle(owner: string, bundle: AgentBundle): void {
     const key = `${owner}:${bundle.digest}`;
@@ -531,15 +505,17 @@ export class Store {
       this.provisionalInputs.adopt(run.fileIds);
       publishAdmission?.();
       this.rememberOwner(run.id, run.owner);
-      this.remember(run.id, {
-        messages: run.output.map((m) => ({ ...m })),
-        updatedAt: run.updatedAt,
-        base: 0,
-        cursor: 0,
-        baseline: JSON.stringify(run.output),
-      });
-      this.appendHotEvents(run.id, event ? [event] : [], true);
-      if (parentEvent) this.appendHotEvents(parentEvent.runId, [parentEvent]);
+      this.projections.set(
+        run.id,
+        {
+          messages: run.output.map((m) => ({ ...m })),
+          updatedAt: run.updatedAt,
+          base: 0,
+          cursor: 0,
+          baseline: JSON.stringify(run.output),
+        },
+        run.status === 'in_progress',
+      );
       this.notices.publish([
         ...(parentEvent ? [{ name: parentEvent.runId, value: parentEvent }] : []),
         ...(event ? [{ name: run.id, value: event }] : []),
@@ -988,10 +964,7 @@ export class Store {
         run,
         step,
         work,
-        () => {
-          this.projections.delete(run.id);
-          this.eventRing.delete(run.id);
-        },
+        () => this.projections.delete(run.id),
         quarantineFailure,
       ),
     );
@@ -1060,13 +1033,16 @@ export class Store {
       }
       publishAdmission?.();
       committed?.();
-      this.remember(run.id, {
-        ...prior,
-        messages,
-        updatedAt: result.updatedAt,
-        cursor: batch.findLast((e) => isOutputEvent(e.type))?.id ?? prior.cursor,
-      });
-      this.appendHotEvents(run.id, batch);
+      this.projections.set(
+        run.id,
+        {
+          ...prior,
+          messages,
+          updatedAt: result.updatedAt,
+          cursor: batch.findLast((e) => isOutputEvent(e.type))?.id ?? prior.cursor,
+        },
+        result.status === 'in_progress',
+      );
       run.output = result.output;
       run.updatedAt = result.updatedAt;
       run.artifactIds = result.artifactIds;
@@ -1236,28 +1212,8 @@ export class Store {
     if (isOutputEvent(type))
       throw new Fault('invalid_output_event', 'Use the durable output writer.', 500);
     const event = this.insertEvent(runId, { type, data });
-    this.appendHotEvents(runId, [event]);
     this.notices.single(runId, event);
     return event;
-  }
-  recentHistory(runId: string, after = 0, limit = 1000): RunEvent[] {
-    const ring = this.eventRing.get(runId);
-    if (ring) {
-      const coversStart =
-        (after === 0 && ring.fromZero) ||
-        (ring.events.length > 0 && ring.events[0]!.id <= after + 1);
-      if (coversStart) {
-        const out: RunEvent[] = [];
-        for (const ev of ring.events) {
-          if (ev.id > after) {
-            out.push(ev);
-            if (out.length >= limit) break;
-          }
-        }
-        return out;
-      }
-    }
-    return this.history(runId, after, limit);
   }
   planReplayHistory(runId: string, after: number, limit: number, maxBytes: number) {
     return planReplayPage(this, runId, after, limit, maxBytes);
@@ -1307,10 +1263,8 @@ export class Store {
     this.mutation(step.runId, () => writeStepRow(this, step), event);
   }
   private readonly journal = {
-    invalidate: (runId: string) => this.eventRing.delete(runId),
     insert: (runId: string, event: EventInput) => this.insertEvent(runId, event),
     publish: (runId: string, events: RunEvent[], extra: CommitNotice[] = []) => {
-      this.appendHotEvents(runId, events);
       this.notices.publish([...events.map((value) => ({ name: runId, value })), ...extra]);
     },
   };
@@ -1530,7 +1484,6 @@ export class Store {
     this.events.removeAllListeners();
     this.projections.clear();
     this.runOwners.clear();
-    this.eventRing.clear();
     this.notices.clear();
     this.stmts.clear();
     this.filePayloadCache.clear();

@@ -167,8 +167,8 @@ for (const mode of [
       prepare = s.store.prepare.bind(s.store);
     let armed = false,
       acks = 0,
-      inserts = 0,
-      notices = 0;
+      inserts = 0;
+    const notices: RunEvent[] = [];
     const io = () =>
       Object.assign(new Error('fixture lost acknowledgement'), {
         code: 'ERR_SQLITE_ERROR',
@@ -211,7 +211,7 @@ for (const mode of [
     const run = submit();
     s.store.events.on(run.id, (e: RunEvent) => {
       if (e.type === 'tool.started') {
-        notices++;
+        notices.push(e);
         if (mode === 'handoff')
           exec(
             "UPDATE steps SET payload=json_set(payload,'$.status','uncertain','$.result',json('{\"value\":\"other evidence\"}'))",
@@ -223,17 +223,13 @@ for (const mode of [
     assert.equal(db.isTransaction, false);
     assert.equal(calls(), mode === 'committed' ? 1 : 0);
     assert.equal(sends(), calls());
-    assert.equal(notices, mode === 'committed' || mode === 'handoff' ? 1 : 0);
+    const notified = mode === 'committed' || mode === 'handoff';
+    assert.equal(notices.length, notified ? 1 : 0);
     const step = s.store.steps(run.id)[0]!,
-      events = s.store.history(run.id);
-    assert.equal(
-      events.filter((e) => e.type === 'tool.started').length,
-      ['rolled-back', 'removed'].includes(mode) ? 0 : 1,
-    );
-    assert.deepEqual(
-      s.store.recentHistory(run.id).map((e) => e.id),
-      events.map((e) => e.id),
-    );
+      events = s.store.history(run.id),
+      starts = events.filter((e) => e.type === 'tool.started');
+    assert.equal(starts.length, ['rolled-back', 'removed'].includes(mode) ? 0 : 1);
+    if (notified) assert.deepEqual(notices, starts);
     if (mode === 'committed') {
       assert.equal(done.status, 'completed');
       assert.equal(step.status, 'completed');

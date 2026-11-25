@@ -33,7 +33,6 @@ type Storage = {
 type Hooks = {
   insert: (runId: string, event: EventInput) => RunEvent;
   publish: (runId: string, events: RunEvent[]) => void;
-  invalidate: (runId: string) => void;
 };
 export class DispatchStateConflict extends Fault {
   constructor() {
@@ -223,7 +222,6 @@ export function prepareDispatchSteps(
       .get(facts.run, facts.agent);
   const owns = () => !!store.prepare(scope).get(facts);
   const conflict = (registered = false) => {
-    hooks.invalidate(facts.run);
     for (const entry of writes)
       retainRefusedStep(
         run,
@@ -290,16 +288,14 @@ export function prepareDispatchSteps(
     } else expected.steps = JSON.stringify(writes.map((w) => [w.id, w.payload]));
     const matches = () =>
       !!store.prepare(writes.length === 1 ? singleProof : batchProof).get(expected);
-    const unproved = () => {
-      hooks.invalidate(facts.run);
-      return new UnprovedDispatch((id, stored) => {
+    const unproved = () =>
+      new UnprovedDispatch((id, stored) => {
         const intended = writes.find((w) => w.id === id);
         if (!intended) return false;
         if (!stored) return !prior.has(id);
         const payload = JSON.stringify(stored);
         return payload === intended.payload || payload === prior.get(id)?.payload;
       }, owns);
-    };
     if (!matches())
       throw new Fault(
         'persistence_failed',

@@ -60,7 +60,7 @@ try {
     ]),
   );
 
-  const terminalIds = ids.map((id, i) => {
+  const cursors = ids.map((id, i) => {
     const row = s.store
       .prepare("SELECT id FROM events WHERE run_id=? AND type='response.completed'")
       .get(id)!;
@@ -78,11 +78,24 @@ try {
   const passes = 50;
   for (let pass = 0; pass < passes; pass++)
     for (const [i, id] of ids.entries()) {
-      const page = s.store.planReplayHistory(id, terminalIds[i]!, 500, REPLAY_PAGE_BYTES);
+      const page = s.store.planReplayHistory(id, cursors[i]!, 500, REPLAY_PAGE_BYTES);
       assert.equal(page.count, 1);
       assert.ok(page.bytes > REPLAY_PAGE_BYTES);
       planned += page.bytes;
     }
+  const planMs = performance.now() - planStart;
+  const read = (id: string, expected: string) => {
+    const start = performance.now();
+    const output = s.store.runOutput(id, 'owner').output;
+    const ms = performance.now() - start;
+    assert.equal(sha(output[0]!.text), expected);
+    return ms;
+  };
+  const recent = sha(text(runs + 1));
+  let recentMs = 0;
+  for (let i = 0; i < 12; i++) recentMs += read(ids.at(-1)!, recent);
+  const older = ids.slice(0, 12);
+  const olderMs = older.reduce((ms, id, i) => ms + read(id, sha(text(i + 2))), 0);
   console.log(
     JSON.stringify({
       runs,
@@ -92,7 +105,12 @@ try {
       replay_plan: {
         calls: passes * runs,
         observed_bytes: planned,
-        total_ms: performance.now() - planStart,
+        total_ms: planMs,
+      },
+      projection_reads: {
+        newest_12_reads_ms: recentMs,
+        oldest_count: older.length,
+        oldest_total_ms: olderMs,
       },
     }),
   );

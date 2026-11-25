@@ -186,6 +186,8 @@ for (const mode of [
       });
       const invoke = () =>
         s.request('POST', '/v1/responses', { model: 'agent/test', input: 'fixture' }, key.token);
+      const pruneOnline = (dry_run: boolean) =>
+        s.request('POST', '/v1/maintenance/prune', { older_than_ms: 60_000, dry_run });
       const result = await invoke();
       assert.equal(result.statusCode, 200, result.body);
       const id = result.json().id as string;
@@ -217,6 +219,20 @@ for (const mode of [
           (await prune(s.store, { olderThanMs: 60_000, now: Date.now() + 120_000 })).runs,
           0,
         );
+        if (mode === 'unreadable') {
+          assert.ok(s.store.accountingReadbacks.has(id));
+          assert.equal(pending.get(id), undefined);
+          db.prepare("UPDATE runs SET payload=json_set(payload,'$.updatedAt',?) WHERE id=?").run(
+            Date.now() - 120_000,
+            id,
+          );
+          for (const dry of [true, false]) {
+            const report = await pruneOnline(dry);
+            assert.equal(report.statusCode, 200, report.body);
+            assert.equal(report.json().runs, 0);
+          }
+          assert.ok(db.prepare('SELECT settlement FROM api_key_run_tokens WHERE run_id=?').get(id));
+        }
         s.auth.accounting.recover();
         assert.equal(s.auth.keyUsage(keyId).activeRuns, 1);
       }
@@ -236,6 +252,11 @@ for (const mode of [
       assert.equal(platform.account(acct.id).balance, 8.997);
       assert.equal(platform.ledgerSum(acct.id), 8.997);
       assert.equal(pending.get(id), undefined);
+      if (mode === 'unreadable') {
+        const report = await pruneOnline(true);
+        assert.equal(report.statusCode, 200, report.body);
+        assert.equal(report.json().runs, 1, 'a confirmed run is eligible again');
+      }
       assert.equal(s.driver.calls, 1);
       assert.equal((await s.request('GET', '/health')).statusCode, 200);
     } finally {

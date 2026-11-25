@@ -303,14 +303,20 @@ leave on disconnect or after five seconds. An expired or full replay queue retur
 capacity error without advancing the cursor. The size pass uses SQLite's stored byte lengths
 without loading each event body. `node --expose-gc dist/bench/event-retention.js --runs 32`
 measures size planning after 32 large fixture runs, apart from output generation and retained
-process memory. A native SSE event with a committed payload above
-256 KiB uses the same cursor and budget even for already-connected readers. It leaves the
+process memory. It also compares reads of recent and older output. A native SSE event with a
+committed payload above 256 KiB uses the same cursor and budget even for already-connected readers. It leaves the
 commit notification before reading the payload, so stalled readers do not make the producer
 encode the event separately for each connection. Small pages, ordinary live events, and direct
 live delivery in compatibility formats do not use this budget. It is not a process memory cap.
 `node --expose-gc dist/bench/live-sse-fanout.js --profile-memory` measures commit latency,
 encoding and retained process memory with already-connected readers paused before a large
 fixture output. It checks cursor replay after disconnect and does not call a model provider.
+Output projections retain at most 128 entries and 16 MiB of estimated bytes per gateway.
+Completed-run reads cannot displace an active writer's cached projection. Writers can still
+evict other writers at the hard limit. A miss reconstructs the same output from committed
+events, so older reads can cost more work. The estimate is not a process memory limit.
+Online maintenance also keeps runs whose settlement receipt is still being confirmed,
+even if the durable pending marker has already been removed.
 The wait queue has 128 places per gateway, at most 32 per key and 96 per owner.
 These are wait-slot limits, not changes to byte budgets or connection limits. A caller
 that can send immediately without joining a queue does not consume a wait slot.

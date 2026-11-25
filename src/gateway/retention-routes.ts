@@ -13,17 +13,12 @@ const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /** The Store keeps per-run caches; evict deleted runs from them. */
 function prunable(store: Store): PrunableStore {
-  const caches = store as unknown as Record<
-    'projections' | 'runOwners' | 'eventRing',
-    Map<string, unknown>
-  >;
   return {
     db: store.db,
     root: store.root,
+    accountingReadbacks: store.accountingReadbacks,
     forget: (ids, owners) => {
-      for (const runId of ids)
-        for (const cache of [caches.projections, caches.runOwners, caches.eventRing])
-          cache?.delete(runId);
+      store.forgetRunCaches(ids);
       // The same notification a run change sends: overview and activity caches recompute.
       for (const owner of owners) store.events.emit('summary', { owner });
     },

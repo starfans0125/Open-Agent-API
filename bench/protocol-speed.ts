@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { setup, agent, FixtureModel, principal } from '../test/helpers.js';
 import { makeBundle } from '../src/lang/bundle.js';
@@ -22,13 +23,22 @@ async function main() {
     }
     const authMs = performance.now() - authStart;
 
-    // 2. Measure O(1) Protocol Auto-Detector throughput
+    // 2. Measure protocol detection on identifiable request shapes.
     const payloads = [
       { uap: '1.0', target: 'agent/test', input: 'hello' },
       { protocol: 'oaa/1', agent: 'agent/test', input: 'hello' },
       { model: 'agent/test', input: 'hello' },
-      { model: 'agent/test', messages: [{ role: 'user', content: 'hello' }] },
-      { model: 'agent/test', max_tokens: 512, messages: [{ role: 'user', content: 'hello' }] },
+      {
+        model: 'agent/test',
+        max_completion_tokens: 512,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+      {
+        model: 'agent/test',
+        max_tokens: 512,
+        top_k: 4,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
       { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
     ];
     const detectIterations = 100_000;
@@ -38,7 +48,7 @@ async function main() {
     }
     const detectMs = performance.now() - detectStart;
 
-    // 3. Compare HotEventRing recentHistory() vs SQLite history() and UAP-NDJSON vs SSE wire size
+    // 3. Compare streaming wire sizes and measure durable history reads.
     const url = await s.listen();
 
     const uapRes = await fetch(`${url}/v1/uap`, {
@@ -51,6 +61,7 @@ async function main() {
         delivery: { stream: true, format: 'uap-ndjson' },
       }),
     });
+    assert.equal(uapRes.status, 200);
     const runId = uapRes.headers.get('x-run-id')!;
     const uapWireBytes = Buffer.byteLength(await uapRes.text());
 
@@ -63,15 +74,10 @@ async function main() {
         messages: [{ role: 'user', content: 'stream test' }],
       }),
     });
+    assert.equal(chatRes.status, 200);
     const chatWireBytes = Buffer.byteLength(await chatRes.text());
 
     const replayIterations = 2_000;
-    const ringStart = performance.now();
-    for (let i = 0; i < replayIterations; i++) {
-      s.store.recentHistory(runId, 0, 1000);
-    }
-    const ringMs = performance.now() - ringStart;
-
     const sqliteStart = performance.now();
     for (let i = 0; i < replayIterations; i++) {
       s.store.history(runId, 0, 1000);
@@ -84,9 +90,7 @@ async function main() {
       uap_ndjson_wire_bytes_2k_output: uapWireBytes,
       openai_chat_sse_wire_bytes_2k_output: chatWireBytes,
       wire_byte_reduction_percent: Number(((1 - uapWireBytes / chatWireBytes) * 100).toFixed(1)),
-      hot_event_ring_replay_ms_2000_iters: Number(ringMs.toFixed(2)),
       sqlite_history_replay_ms_2000_iters: Number(sqliteMs.toFixed(2)),
-      replay_speedup_factor: Number((sqliteMs / Math.max(0.01, ringMs)).toFixed(1)),
     };
 
     process.stdout.write(JSON.stringify(summary, null, 2) + '\n');

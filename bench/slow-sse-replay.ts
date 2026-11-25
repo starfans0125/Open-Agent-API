@@ -111,29 +111,19 @@ async function trial() {
         return result;
       };
     });
-    const recent = gw.store.recentHistory.bind(gw.store);
-    const replay = gw.store.replayHistory?.bind(gw.store);
+    const replay = gw.store.replayHistory.bind(gw.store);
     const ranges: [string, number, number][] = [];
     let historyMs = 0,
       snapshotReads = 0;
-    gw.store.recentHistory = (...args) => {
+    gw.store.replayHistory = (...args) => {
       const start = performance.now();
-      const result = recent(...args);
+      const result = replay(...args);
       historyMs += performance.now() - start;
-      if (result.length) ranges.push([args[0], result[0]!.id, result.at(-1)!.id]);
+      const events = result.events;
+      if (events.length) ranges.push([args[0], events[0]!.id, events.at(-1)!.id]);
       profiling?.observeHistory();
       return result;
     };
-    if (replay)
-      gw.store.replayHistory = (...args) => {
-        const start = performance.now();
-        const result = replay(...args);
-        historyMs += performance.now() - start;
-        const events = result.events;
-        if (events.length) ranges.push([args[0], events[0]!.id, events.at(-1)!.id]);
-        profiling?.observeHistory();
-        return result;
-      };
     const snapshot = gw.store.run.bind(gw.store);
     gw.store.run = (...args) => {
       snapshotReads++;
@@ -203,8 +193,7 @@ async function trial() {
     requests.forEach((request) => request.destroy());
     await waitFor(() => streamSlots(gw.store).count(principal).subject === 0);
     assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
-    gw.store.recentHistory = recent;
-    if (replay) gw.store.replayHistory = replay;
+    gw.store.replayHistory = replay;
     gw.store.run = snapshot;
     const bytes = gw.store.prepare(
       'SELECT sum(length(CAST(payload AS BLOB))) AS bytes FROM events WHERE run_id=? AND id BETWEEN ? AND ?',
