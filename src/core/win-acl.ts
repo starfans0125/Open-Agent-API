@@ -8,44 +8,94 @@ import { execFile } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
-// Only used when adopting an existing credential. Mode bits on Windows cannot establish ownership.
-export async function ownerControlsOrphanKey(file: string, dir: string): Promise<boolean> {
+/** Pass fixed application code intact to Windows PowerShell; paths remain ordinary environment values. */
+export async function runWindowsProfileScript(
+  command: string,
+  extraEnv: NodeJS.ProcessEnv,
+): Promise<string> {
   const system = process.env.SystemRoot;
-  if (!system || !path.isAbsolute(system)) return false;
+  if (!system || !path.isAbsolute(system)) throw new Error('Windows system directory unavailable.');
   const ps = path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const command = `
-    $ErrorActionPreference = 'Stop'
-    $sid = [Security.Principal.SecurityIdentifier]
-    $self = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $trusted = @($self, 'S-1-5-18', 'S-1-5-32-544')
-    foreach ($target in @($env:OAA_INIT_DIR, $env:OAA_INIT_KEY)) {
-      $acl = Get-Acl -LiteralPath $target
-      if ($trusted -notcontains $acl.GetOwner($sid).Value) { exit 1 }
-      $rules = $acl.GetAccessRules($true, $true, $sid)
-      if (!$rules.Count) { exit 1 }
-      foreach ($ace in $rules) {
-        if ($ace.AccessControlType -ne 'Allow' -or ($ace.PropagationFlags -band 2) -or
-            $trusted -contains $ace.IdentityReference.Value) { continue }
-        # Generic write/all, plus create, remove, change attributes, ACL or owner.
-        if ($target -eq $env:OAA_INIT_KEY -or ([int64]$ace.FileSystemRights -band 0x500D0156)) { exit 1 }
-      }
-    }
-    exit 0`;
-  return new Promise((resolve) => {
-    execFile(
+  return new Promise((resolve, reject) => {
+    const child = execFile(
       ps,
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        Buffer.from(command, 'utf16le').toString('base64'),
+      ],
       {
-        env: { ...process.env, OAA_INIT_DIR: dir, OAA_INIT_KEY: file },
+        env: { ...process.env, ...extraEnv },
         windowsHide: true,
-        timeout: 5000,
-        maxBuffer: 4096,
+        timeout: 15000,
+        maxBuffer: 128 * 1024,
       },
-      (error) => resolve(!error),
+      (error, stdout) =>
+        error
+          ? reject(
+              Object.assign(new Error('Windows profile operation failed.'), { code: error.code }),
+            )
+          : resolve(stdout.trim()),
     );
+    child.stdin?.end();
   });
 }
 
+type Ace = { who: string; kind: number; flags: number; rights: number };
+type Descriptor = { owner: string; rules: Ace[] };
+export function classifyWindowsProfileAcl(value: { user: string; items: Descriptor[] }): string {
+  const sid = (s: unknown) => typeof s === 'string' && /^S-1-(?:\d+-)+\d+$/.test(s);
+  if (!sid(value?.user) || !Array.isArray(value.items) || value.items.length !== 2)
+    return 'unreadable';
+  const trusted = new Set([value.user, 'S-1-5-18', 'S-1-5-32-544']);
+  for (const [index, item] of value.items.entries()) {
+    if (!item || !trusted.has(item.owner)) return index === 0 ? 'directory-owner' : 'key-owner';
+    if (!Array.isArray(item.rules) || !item.rules.length) return 'empty-acl';
+    for (const ace of item.rules) {
+      if (
+        !ace ||
+        !sid(ace.who) ||
+        ![0, 1].includes(ace.kind) ||
+        !Number.isInteger(ace.flags) ||
+        !Number.isInteger(ace.rights)
+      )
+        return 'unreadable';
+      if (ace.kind === 1 || (ace.flags & 2) !== 0 || trusted.has(ace.who)) continue;
+      if (index === 1) return 'shared-key';
+      // Generic write/all, plus create, remove, change attributes, ACL or owner.
+      if ((ace.rights & 0x500d0156) !== 0) return 'shared-directory';
+    }
+  }
+  return 'private';
+}
+
+// Only used for an existing credential. Do not print SIDs, paths or ACL text in a diagnostic.
+export async function orphanKeyPrivacy(file: string, dir: string): Promise<string> {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    try {
+      $sid = [System.Security.Principal.SecurityIdentifier]
+      $list = @(foreach ($target in @($env:OAA_INIT_DIR, $env:OAA_INIT_KEY)) {
+        $acl = Get-Acl -LiteralPath $target
+        $rules = @(foreach ($ace in $acl.GetAccessRules($true, $true, $sid)) {
+          @{ who=$ace.IdentityReference.Value; kind=[int]$ace.AccessControlType; flags=[int]$ace.PropagationFlags; rights=[long]$ace.FileSystemRights }
+        })
+        @{ owner=($acl.GetOwner($sid)).Value; rules=$rules }
+      })
+      $result = @{ user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; items=$list }
+      [Console]::Out.Write((ConvertTo-Json -InputObject $result -Compress -Depth 6))
+    } catch { [Console]::Out.Write('acl-query-error'); exit 1 }`;
+  try {
+    return classifyWindowsProfileAcl(
+      JSON.parse(await runWindowsProfileScript(script, { OAA_INIT_DIR: dir, OAA_INIT_KEY: file })),
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return typeof code === 'number' ? `acl-query-exit-${code}` : 'acl-query-unavailable';
+  }
+}
 /** The `icacls` argument list that limits `file` to `user`; exported for tests. */
 export function icaclsArgs(file: string, user: string): string[] {
   return [file, '/inheritance:r', '/grant:r', `${user}:F`, '/q'];

@@ -5,15 +5,16 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { Fault, sha } from '../core/util.js';
-import { ownerControlsOrphanKey, restrictToOwner } from '../core/win-acl.js';
+import { orphanKeyPrivacy, restrictToOwner } from '../core/win-acl.js';
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
 const alreadyInitialized = () =>
   Object.assign(new Error('config.json already exists; left unchanged.'), { code: 'EEXIST' });
-const unsafeKey = () =>
+const unsafeKey = (reason?: string) =>
   new Fault(
     'profile_key_conflict',
-    'Cannot safely resume initialization from admin.token. The original was not replaced. Use a new private profile or inspect the existing one.',
+    'Cannot safely resume initialization from admin.token. The original was not replaced. Use a new private profile or inspect the existing one.' +
+      (reason ? ` (Windows ACL: ${reason}.)` : ''),
     409,
   );
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
@@ -103,7 +104,10 @@ async function verifyOrphan(dir: string, file: string): Promise<void> {
     (uid !== undefined && (parent.uid !== BigInt(uid) || (parent.mode & 0o022n) !== 0n))
   )
     throw unsafeKey();
-  if (process.platform === 'win32' && !(await ownerControlsOrphanKey(file, dir))) throw unsafeKey();
+  if (process.platform === 'win32') {
+    const privacy = await orphanKeyPrivacy(file, dir);
+    if (privacy !== 'private') throw unsafeKey(privacy);
+  }
   if (process.platform === 'darwin' && !(await darwinOrphanAclIsPrivate(dir))) throw unsafeKey();
   const handle = await open(
     file,

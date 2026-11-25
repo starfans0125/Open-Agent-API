@@ -19,7 +19,27 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { initialize, loadConfig } from '../src/config/config.js';
-import { restrictToOwner } from '../src/core/win-acl.js';
+import { classifyWindowsProfileAcl, restrictToOwner } from '../src/core/win-acl.js';
+
+test('Windows owner-key decisions distinguish readable directories from writable directories or shared keys', () => {
+  const self = 'S-1-5-21-123-1001',
+    everyone = 'S-1-1-0';
+  const own = { who: self, kind: 0, flags: 0, rights: 0x1f01ff };
+  const shared = (rights: number, flags = 0) => ({ who: everyone, kind: 0, flags, rights });
+  const check = (dir = own, key = own) =>
+    classifyWindowsProfileAcl({
+      user: self,
+      items: [
+        { owner: 'S-1-5-32-544', rules: [own, dir] },
+        { owner: self, rules: [own, key] },
+      ],
+    });
+  assert.equal(check(shared(0x20089)), 'private');
+  assert.equal(check(shared(0x40000000)), 'shared-directory');
+  assert.equal(check(own, shared(1)), 'shared-key');
+  assert.equal(check(shared(0x10000000, 2)), 'private');
+  assert.equal(classifyWindowsProfileAcl({ user: self, items: [] }), 'unreadable');
+});
 
 async function profile(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'oaa-init-test-'));
