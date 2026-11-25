@@ -8,6 +8,7 @@ import type { NodeAdvertisement, Work, WorkEvent } from '../src/core/contracts.j
 import { RemoteExecutor } from '../src/fabric/network.js';
 import { LIMITS } from '../src/core/limits.js';
 import { faultOf, sleep } from '../src/core/util.js';
+import { AcpAbortUsageFault } from '../src/core/acp-turn-usage.js';
 
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
@@ -71,6 +72,38 @@ function harness() {
   return { socket, executor, events, start };
 }
 const modelResult = { text: 'hi', calls: [], usage: null, finish: 'stop' };
+
+test('cancelled ACP usage belongs only to a valid native error on the matching lease', async () => {
+  const { socket, executor, start } = harness();
+  const usage = { input_tokens: 11, output_tokens: 7, total_tokens: 18 };
+  try {
+    for (const mode of ['valid', 'invalid', 'wrong_lease', 'tool', 'mixed'] as const) {
+      const pending = start(mode === 'tool' ? toolWork : nativeWork);
+      pending.controller.abort();
+      const error = {
+        code: 'cancelled',
+        message: 'worker stopped',
+        acpCancelledUsage: mode === 'invalid' ? { ...usage, output_tokens: 1.2 } : usage,
+      };
+      if (mode === 'wrong_lease')
+        socket.deliver({ type: 'result', id: pending.id, leaseId: 'expired', error });
+      socket.deliver({
+        type: 'result',
+        id: pending.id,
+        leaseId: pending.leaseId,
+        error: mode === 'wrong_lease' ? { code: 'cancelled' } : error,
+        ...(mode === 'mixed' ? { result: {} } : {}),
+      });
+      const end = await pending.outcome;
+      assert.equal(end.ok, false);
+      assert.equal(end.fault.code, 'cancelled');
+      assert.equal(end.fault instanceof AcpAbortUsageFault, mode === 'valid');
+      if (end.fault instanceof AcpAbortUsageFault) assert.deepEqual(end.fault.usage, usage);
+    }
+  } finally {
+    await executor.close();
+  }
+});
 
 test('valid results from older nodes are accepted with optional fields missing', async () => {
   const { socket, executor, start } = harness();

@@ -279,7 +279,7 @@ worker 配置：
 - 取消或运行截止时间到达：先发送 `session/cancel`，最多等待 3 秒让智能体以 `stopReason: "cancelled"` 确认，再终止进程组。与其它原生引擎一致，已经开始执行的原生任务被取消后记为 `interrupted`（`effect_outcome_unknown`），因为无法排除已经产生的副作用。
 - 握手阶段（initialize、会话创建/恢复、模型设置）每一步最多 60 秒，超时为 `adapter_timeout`。
 - 进程提前退出：`native_incomplete`（附脱敏后的 stderr 末尾）；stdout 出现非 JSON-RPC 内容或单条消息超过 8 MiB：`native_protocol_error`；智能体返回 JSON-RPC `-32000`：`adapter_auth_required`——请在该智能体自己的 CLI 中登录，OAA 不会调用 `authenticate`、不保存任何凭据。
-- 用量：仅当 `PromptResponse.usage`（ACP 标注为不稳定字段，单轮用量）的三项都是非负整数、且不全为 0 时记录（全为 0 的上报，如 Qoder，按「用量未知」处理，不当作用了 0 个 token）；`usage_update` 只作为上下文占用写入 `nativeState`，不当作计费，也不推算费用。
+- 用量：仅当 `PromptResponse.usage`（ACP 标注为不稳定字段，单轮用量）的三项都是非负安全整数、且不全为 0 时记录（全为 0 的上报，如 Qoder，仍按未知处理）。取消宽限期内已经收到与原提示匹配的终态响应时，有效用量会随中断运行落盘，但不确认副作用，也不授权重发。运营者后来明确核对并在同一运行中启动新回合时，分别确认的用量会累加，不覆盖原记录。未收到有效响应则本轮用量仍未知。`usage_update` 仅表示会话上下文占用和累计成本元数据，不替代单轮用量。
 
 ### 预设目录与发现
 

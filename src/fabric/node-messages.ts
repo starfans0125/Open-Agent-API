@@ -7,9 +7,11 @@
  * 对象一律 passthrough，新版节点多带的字段原样保留、不当错误。
  */
 import { z } from 'zod';
-import type { Work, WorkEvent } from '../core/contracts.js';
+import type { Usage, Work, WorkEvent } from '../core/contracts.js';
 import { LIMITS } from '../core/limits.js';
 import { a2aTaskObservation } from '../core/a2a-receipt.js';
+import { AcpAbortUsageFault, validatedAcpUsage } from '../core/acp-turn-usage.js';
+import { Fault } from '../core/util.js';
 
 const usageSchema = z
   .object({
@@ -126,6 +128,13 @@ const resultSchema = z
   })
   .passthrough();
 
+type WorkerResultError = {
+  code: string;
+  message: string;
+  uncertain: boolean;
+  acpCancelledUsage?: Usage;
+};
+
 export type NodeMessage =
   | ArtifactChunk
   | { type: 'heartbeat' }
@@ -136,7 +145,7 @@ export type NodeMessage =
       id: string;
       leaseId: string;
       result?: unknown;
-      error?: { code: string; message: string; uncertain: boolean };
+      error?: WorkerResultError;
     }
   | { type: 'unknown'; name: string };
 
@@ -185,9 +194,41 @@ export function parseNodeMessage(raw: string): NodeMessage {
         : 'worker_failed';
     const message =
       typeof error.message === 'string' ? error.message.slice(0, 4000) : 'Worker failed.';
-    return { type, id, leaseId, error: { code, message, uncertain: error.uncertain === true } };
+    const acpUsage =
+      code === 'cancelled' && result === undefined
+        ? validatedAcpUsage(error.acpCancelledUsage)
+        : null;
+    return {
+      type,
+      id,
+      leaseId,
+      error: {
+        code,
+        message,
+        uncertain: error.uncertain === true,
+        ...(acpUsage ? { acpCancelledUsage: acpUsage } : {}),
+      },
+    };
   }
   return { type: 'unknown', name: typeof type === 'string' ? type.slice(0, 64) : typeof type };
+}
+
+export function workerResultFault(
+  kind: NodeCallKind,
+  error?: WorkerResultError,
+  cancellation?: Fault,
+): Fault {
+  const fault =
+    cancellation ??
+    new Fault(
+      error!.code,
+      error!.message,
+      kind === 'a2a_lookup' && error!.code === 'a2a_receipt_unavailable' ? 409 : 502,
+      error!.uncertain,
+    );
+  return kind === 'native' && error?.acpCancelledUsage
+    ? new AcpAbortUsageFault(fault, error.acpCancelledUsage)
+    : fault;
 }
 
 /** 校验执行结果；不合规时抛 NodeProtocolError。 */

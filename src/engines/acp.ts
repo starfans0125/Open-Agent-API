@@ -19,6 +19,7 @@ import type { NativeResult } from './native.js';
 import { nativeEnvironment, ownedProcess, terminateOwned } from './process.js';
 import { pick, type LocalText } from '../core/locale.js';
 import { Fault, checkAbort, redact } from '../core/util.js';
+import { AcpAbortUsageFault, acpPromptUsage } from '../core/acp-turn-usage.js';
 import { ACP_TEXT } from './acp-text.js';
 import { AGENT_IO_LIMITS, bounded, record, type Emit } from './shared.js';
 import { acpDeliveries } from './acp-delivery.js';
@@ -327,22 +328,6 @@ export class AcpPeer {
   }
 }
 
-function usageOf(raw: unknown): Usage | null {
-  const u = record(raw);
-  const valid = ['inputTokens', 'outputTokens', 'totalTokens'].every(
-    (key) => typeof u[key] === 'number' && Number.isSafeInteger(u[key]) && Number(u[key]) >= 0,
-  );
-  // 全为 0 的上报（如 Qoder）不是真实用量：按未知处理，而不是记成用了 0 个 token。
-  const zero = valid && u.inputTokens === 0 && u.outputTokens === 0 && u.totalTokens === 0;
-  return valid && !zero
-    ? {
-        input_tokens: Number(u.inputTokens),
-        output_tokens: Number(u.outputTokens),
-        total_tokens: Number(u.totalTokens),
-      }
-    : null;
-}
-
 function selectValues(options: unknown): string[] {
   if (!Array.isArray(options)) return [];
   return options.flatMap((item) => {
@@ -581,6 +566,7 @@ export async function runAcp(
   const step = <T>(promise: Promise<T>, label: string) =>
     deadline(Promise.race([promise, cancelledRun]), handshakeMs, label);
   let relay: CallerRelay | undefined;
+  let usage: Usage | null = null;
   try {
     if (signal.aborted) onAbort();
     // Bridged caller tools: one stdio MCP server per turn. Without them the wire stays `[]`.
@@ -684,6 +670,7 @@ export async function runAcp(
     const response = record(await Promise.race([promptRequest, cancelledRun]));
     phase = 'finished';
     const stopReason = response.stopReason;
+    usage = acpPromptUsage(stopReason, response.usage);
     if (stopReason === 'cancelled' || signal.aborted)
       throw signal.aborted
         ? new Fault('cancelled', ACP_TEXT.cancelled, 409)
@@ -694,7 +681,6 @@ export async function runAcp(
     const delivery = drain();
     if (delivery) await Promise.race([delivery, cancelledRun]);
     checkAbort(signal);
-    const usage = usageOf(response.usage);
     return {
       text,
       nativeState: {
@@ -714,7 +700,10 @@ export async function runAcp(
       usage,
     };
   } catch (error) {
-    if (signal.aborted) throw new Fault('cancelled', ACP_TEXT.cancelled, 409);
+    if (signal.aborted) {
+      const cancelled = new Fault('cancelled', ACP_TEXT.cancelled, 409);
+      throw usage ? new AcpAbortUsageFault(cancelled, usage) : cancelled;
+    }
     if (error instanceof AcpRpcError) throw rpcFault(error);
     throw error;
   } finally {

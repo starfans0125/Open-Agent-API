@@ -166,12 +166,18 @@ async function prompt(id, params) {
     say(sessionId, 'I refuse.');
     return reply({ stopReason: 'refusal' });
   }
-  if (turnMode === 'hang' || turnMode === 'stubborn') {
+  if (turnMode === 'hang' || turnMode === 'hang-usage' || turnMode === 'stubborn') {
+    update(sessionId, { sessionUpdate: 'usage_update', used: 1234, size: 200000 });
     say(sessionId, 'working...');
     if (turnMode === 'stubborn') return;
     await new Promise((resolve) => prompts.set(sessionId, resolve));
     log('cancel-acknowledged');
-    return reply({ stopReason: 'cancelled' });
+    return reply({
+      stopReason: 'cancelled',
+      ...(turnMode === 'hang-usage'
+        ? { usage: { inputTokens: 11, outputTokens: 7, totalTokens: 18 } }
+        : {}),
+    });
   }
   if (
     ['permission', 'permission-always', 'permission-choices', 'permission-duplicate'].includes(

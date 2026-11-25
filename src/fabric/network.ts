@@ -43,9 +43,11 @@ import {
 } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
 import { isUncertainWhenStarted } from '../core/errors.js';
+import { AcpAbortUsageFault } from '../core/acp-turn-usage.js';
 import {
   checkWorkResult,
   parseNodeMessage,
+  workerResultFault,
   NODE_HANDSHAKE_MS,
   type NodeCallKind,
   type NodeMessage,
@@ -263,15 +265,7 @@ export class RemoteExecutor implements Executor {
       }
       if (p.cancellation || msg.error) {
         this.cleanup(key);
-        return p.reject(
-          p.cancellation ??
-            new Fault(
-              msg.error!.code,
-              msg.error!.message,
-              p.kind === 'a2a_lookup' && msg.error!.code === 'a2a_receipt_unavailable' ? 409 : 502,
-              msg.error!.uncertain,
-            ),
-        );
+        return p.reject(workerResultFault(p.kind, msg.error, p.cancellation));
       }
       let result: unknown;
       try {
@@ -1308,7 +1302,12 @@ export class NodeHub {
       let fault = faultOf(error);
       if (executionDeadline?.aborted && !job.signal.aborted) {
         const timeout = new Fault('work_timeout', 'Execution exceeded its deadline.', 504);
-        fault = fault instanceof ReceivedResultFault ? new ReceivedResultFault(timeout) : timeout;
+        fault =
+          fault instanceof AcpAbortUsageFault
+            ? new AcpAbortUsageFault(timeout, fault.usage)
+            : fault instanceof ReceivedResultFault
+              ? new ReceivedResultFault(timeout)
+              : timeout;
       }
       if (fault.code === 'cancelled' && job.signal.aborted) health.cancelled++;
       else if (started || installing) {

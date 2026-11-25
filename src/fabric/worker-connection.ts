@@ -17,6 +17,7 @@ import { type Executor, WorkerRuntime } from './worker.js';
 import { sendArtifacts } from './artifact-transfer.js';
 import { NODE_HANDSHAKE_MS } from './node-messages.js';
 import { A2A_TASK_RECOVERY, a2aTaskReceipt } from '../core/a2a-receipt.js';
+import { AcpAbortUsageFault } from '../core/acp-turn-usage.js';
 
 type Emit = (event: WorkEvent) => Promise<Record<string, unknown> | void>;
 type WorkerJob = {
@@ -392,7 +393,12 @@ async function workerConnection(
                   type: 'result',
                   id: msg.id,
                   leaseId: job.leaseId,
-                  error: { code: e.code, message: e.message, uncertain: e.uncertain },
+                  error: {
+                    code: e.code,
+                    message: e.message,
+                    uncertain: e.uncertain,
+                    ...(e instanceof AcpAbortUsageFault ? { acpCancelledUsage: e.usage } : {}),
+                  },
                 });
               } catch {
                 // The connection is gone; there is no one left to report to.

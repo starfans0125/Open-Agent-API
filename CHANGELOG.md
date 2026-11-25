@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Cancellation retains valid usage from the matching ACP prompt response received within the existing grace period, without treating the interrupted run as successful.
 - The stdio MCP bridge supports both the legacy initialization handshake and `2026-07-28` discovery, without changing gateway credential scopes.
 - Interrupted planning turns on generic adapters and their delegated steps now require reconciliation when effects are unconfirmed. Confirmed planning results are still reused.
 - A2A task receipts can be recorded sooner after brief SQLite write contention without changing writer order or acknowledging an uncommitted receipt.

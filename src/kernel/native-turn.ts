@@ -19,6 +19,7 @@ import { projectBrief } from './project-memory.js';
 import { mediaInstruction } from '../core/media.js';
 import { callerToolChoiceInstruction } from '../core/tool-choice.js';
 import { a2aReceiptObservation } from '../core/a2a-receipt.js';
+import { AcpAbortUsageFault } from '../core/acp-turn-usage.js';
 import { recordA2ATaskReceipt } from '../store/a2a-task-receipts.js';
 import { adapterPlanningRecoveryStep, planningEffect } from '../store/step-recovery.js';
 
@@ -85,6 +86,13 @@ export async function runNativeAgent(
   const nativeStarted = Date.now();
   const wantsReceipts = agent.engine.startsWith('adapter/');
   let receiptWorker: string | undefined;
+  const accountUsage = (usage: Run['usage'], acpTurn = false) => {
+    // ACP reports per turn, including a new attempt after explicit reconciliation.
+    if (acpTurn || session.input !== undefined) addUsage(run, usage);
+    else run.usage = usage;
+    session.pending(false);
+    if (!usage) run.metadata['oaa.usage_complete'] = 'false';
+  };
   session.pending(true);
   const result = await rt.hub
     .execute(
@@ -161,6 +169,7 @@ export async function runNativeAgent(
       },
     )
     .catch((error) => {
+      if (error instanceof AcpAbortUsageFault) accountUsage(error.usage, true);
       if (error instanceof UnprovedDispatch)
         retainRefusedStep(run, nativeStep, error.owns, (s) => error.accepts(nativeStep.id, s));
       rt.router.record(
@@ -186,11 +195,7 @@ export async function runNativeAgent(
   const failure = session.failure();
   if (failure) throw failure;
   run.checkpoint.nativeState = { ...native.nativeState, nodeId: result.nodeId };
-  // A correction round adds to the usage of the rounds before it.
-  if (session.input !== undefined) addUsage(run, native.usage);
-  else run.usage = native.usage;
-  session.pending(false);
-  if (!native.usage) run.metadata['oaa.usage_complete'] = 'false';
+  accountUsage(native.usage, native.nativeState.transport === 'acp');
   // 产物全部校验并落盘之后，步骤完成、产物 ID 与检查点才在同一次提交里落盘。
   const artifactIds = await storeNativeArtifacts(
     rt.store,
