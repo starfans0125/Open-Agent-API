@@ -1184,6 +1184,8 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
       'wrong-rpc',
       'diverged',
       'no-id',
+      'long-id',
+      'control-id',
       'continued',
       'conflicting-task',
       'conflicting-context',
@@ -1205,13 +1207,22 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
           ...(text ? { artifacts: [{ parts: [{ text }] }] } : {}),
         });
         if (calls.length === 1) {
-          const marked = scenario === 'no-id' ? '' : 'acknowledged';
+          const marked =
+            scenario === 'long-id'
+              ? 't'.repeat(257)
+              : scenario === 'control-id'
+                ? 't\n'
+                : 'acknowledged';
           const update = task(marked, 'working', 'some ');
           const event = (snapshot: Json) =>
             'data: ' +
             JSON.stringify(envelope(rpc.id, legacy ? snapshot : { task: snapshot })) +
             '\n\n';
-          let frame = event(update);
+          const status = { status: { state: state('working') } };
+          let frame =
+            scenario === 'no-id'
+              ? `data: ${JSON.stringify(envelope(rpc.id, legacy ? { kind: 'status-update', ...status } : { statusUpdate: status }))}\n\n`
+              : event(update);
           if (scenario === 'conflicting-task') frame += event(task('unrelated-task', 'working'));
           if (scenario === 'conflicting-context')
             frame += event({ ...update, contextId: 'other-cx' });
@@ -1256,6 +1267,8 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
           receipts.push(receipt);
         },
       );
+      const conflicting = scenario.startsWith('conflicting-');
+      const invalidId = scenario === 'long-id' || scenario === 'control-id';
       if (scenario === 'complete' || scenario === 'transport-lost') {
         const answer = await run;
         assert.equal(answer.text, 'some recovered output');
@@ -1263,11 +1276,13 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
       } else {
         await assert.rejects(
           run,
-          (e) => e instanceof Fault && e.code === 'native_incomplete' && e.uncertain,
+          (e) =>
+            e instanceof Fault &&
+            e.code === (conflicting || invalidId ? 'invalid_protocol' : 'native_incomplete') &&
+            e.uncertain,
         );
       }
-      const hasReceipt = !['no-id', 'continued'].includes(scenario);
-      const conflicting = scenario.startsWith('conflicting-');
+      const hasReceipt = !invalidId && scenario !== 'no-id' && scenario !== 'continued';
       assert.deepEqual(calls, [
         legacy ? 'message/stream' : 'SendStreamingMessage',
         ...(hasReceipt && !conflicting ? [legacy ? 'tasks/get' : 'GetTask'] : []),
@@ -1336,67 +1351,107 @@ test('A2A: 1.0 and 0.3 request forms, input-required continuation, auth and prot
     assert.equal(continued.contextId, asked.nativeState.contextId);
     assert.equal(answered.nativeState.state, 'completed');
 
-    const failing = (status: number, body: string, type = 'application/json') =>
-      stubFetch({
-        'https://a2a.test': () => new Response(body, { status, headers: { 'content-type': type } }),
-      });
-    for (const [status, body, type, expected] of [
-      [401, '{}', 'application/json', 'adapter_auth_required'],
-      [500, '{}', 'application/json', 'adapter_failed'],
-      [200, 'not json', 'application/json', 'invalid_protocol'],
-      [200, 'data: not json\n\n', 'text/event-stream', 'invalid_protocol'],
+    // A valid direct reply is not a task receipt and has nothing to look up.
+    for (const protocolVersion of ['1.0', '0.3'] as const) {
+      const legacy = protocolVersion === '0.3';
+      const direct = await runA2A(
+        a2aAgent,
+        a2aWorker({ protocolVersion }),
+        'task',
+        signal(),
+        recorder().emit,
+        undefined,
+        async (_url, init) => {
+          const message = {
+            role: legacy ? 'agent' : 'ROLE_AGENT',
+            parts: [{ text: 'direct reply' }],
+          };
+          return sse([
+            {
+              jsonrpc: '2.0',
+              id: JSON.parse(String(init?.body)).id,
+              result: legacy ? { kind: 'message', ...message } : { message },
+            },
+          ]);
+        },
+        async () => assert.fail('A message-only reply is not a task receipt'),
+      );
+      assert.equal(direct.nativeState.taskId, undefined);
+      assert.equal(direct.text, 'direct reply');
+    }
+
+    const responses: [string, Route, boolean?][] = [
+      ['adapter_auth_required', () => json({}, 401)],
+      ['adapter_failed', () => json({}, 500)],
+      ['invalid_protocol', () => new Response('not json')],
       [
-        200,
-        `data: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { kind: 'status-update', status: { state: 'working' } } })}\n\n`,
-        'text/event-stream',
-        'native_incomplete',
-      ],
-      [
-        200,
-        `data: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { kind: 'status-update', final: true, status: { state: 'working' } } })}\n\n`,
-        'text/event-stream',
-        'native_incomplete',
-      ],
-      [
-        200,
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          error: { code: -32001, message: `no task token=${SECRET}` },
-        }),
-        'application/json',
-        'adapter_failed',
-      ],
-      // 1.0 shapes: no terminal state before the stream closes; a failed task; unknown result.
-      [
-        200,
-        `data: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { statusUpdate: { status: { state: 'TASK_STATE_WORKING' } } } })}\n\n`,
-        'text/event-stream',
-        'native_incomplete',
-      ],
-      [
-        200,
-        `data: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { statusUpdate: { status: { state: 'TASK_STATE_FAILED', message: { role: 'ROLE_AGENT', parts: [{ text: `bad token=${SECRET}` }] } } } } })}\n\n`,
-        'text/event-stream',
-        'adapter_incomplete',
-      ],
-      [
-        200,
-        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { foo: 1 } }),
-        'application/json',
         'invalid_protocol',
+        () =>
+          new Response('data: not json\n\n', { headers: { 'content-type': 'text/event-stream' } }),
       ],
-    ] as const) {
-      const undo = failing(status, body, type);
-      try {
-        await assert.rejects(
-          runA2A(a2aAgent, a2aWorker(), 'task', signal(), recorder().emit),
-          (error: unknown) =>
-            error instanceof Fault && error.code === expected && !error.message.includes(SECRET),
-        );
-      } finally {
-        undo();
-      }
+    ];
+    const wrapped =
+      (fields: Json, stream = false): Route =>
+      (_url, init) => {
+        const frame = { jsonrpc: '2.0', id: JSON.parse(String(init.body)).id, ...fields };
+        return stream ? sse([frame]) : json(frame);
+      };
+    for (const final of [false, true])
+      responses.push([
+        'native_incomplete',
+        wrapped({ result: { kind: 'status-update', final, status: { state: 'working' } } }, true),
+      ]);
+    responses.push(
+      ['adapter_failed', wrapped({ error: { code: -32001, message: `no task token=${SECRET}` } })],
+      [
+        'native_incomplete',
+        wrapped({ result: { statusUpdate: { status: { state: 'TASK_STATE_WORKING' } } } }, true),
+      ],
+      [
+        'adapter_incomplete',
+        wrapped(
+          {
+            result: {
+              statusUpdate: {
+                taskId: 't',
+                status: {
+                  state: 'TASK_STATE_FAILED',
+                  message: { role: 'ROLE_AGENT', parts: [{ text: `bad token=${SECRET}` }] },
+                },
+              },
+            },
+          },
+          true,
+        ),
+        true,
+      ],
+      ['invalid_protocol', wrapped({ result: { foo: 1 } })],
+      [
+        'invalid_protocol',
+        wrapped({
+          result: { message: { role: 'ROLE_AGENT' } },
+          error: { code: -32603, message: 'error and result' },
+        }),
+      ],
+      [
+        'invalid_protocol',
+        wrapped({ result: { message: { role: 'ROLE_AGENT' }, task: { id: 't' } } }),
+      ],
+      [
+        'invalid_protocol',
+        wrapped({ result: { statusUpdate: { status: { state: 'TASK_STATE_COMPLETED' } } } }, true),
+      ],
+    );
+    for (const [expected, reply, terminal = false] of responses) {
+      const fake: typeof fetch = async (url, init) => reply(new URL(String(url)), init ?? {});
+      await assert.rejects(
+        runA2A(a2aAgent, a2aWorker(), 'task', signal(), recorder().emit, undefined, fake),
+        (error: unknown) =>
+          error instanceof Fault &&
+          error.code === expected &&
+          error.uncertain === !terminal &&
+          !error.message.includes(SECRET),
+      );
     }
     // A configured credential that is missing fails before any request is made.
     const requests = remote.a2a.requests.length;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readSseStream, readResponseText } from '../src/providers/http-stream.js';
 import { Fault } from '../src/core/util.js';
 import { probeA2A, runA2A } from '../src/engines/a2a.js';
+import type { FetchLike } from '../src/engines/a2a.js';
 import { workerSchema } from '../src/config/config.js';
 import { agent } from './helpers.js';
 
@@ -152,16 +153,26 @@ const a2aConfig = workerSchema.parse({
   adapters: { peer: { transport: 'a2a', enabled: true, url: 'https://fixture.invalid/rpc' } },
 });
 const a2aAgent = agent({ engine: 'adapter/peer', instructions: '' });
-const wire = [
-  { result: { artifactUpdate: { taskId: 't', artifact: { parts: [{ text: 'answer' }] } } } },
-  { result: { statusUpdate: { taskId: 't', status: { state: 'TASK_STATE_COMPLETED' } } } },
-]
-  .map((value) => `data: ${JSON.stringify(value)}\n\n`)
-  .join('');
+function a2aWireSource(complete = true) {
+  let source: ReturnType<typeof response> | undefined;
+  const fetch: FetchLike = async (_url, init) => {
+    const { id, method } = JSON.parse(String(init?.body));
+    if (method === 'GetTask') return new Response(null, { status: 404 });
+    const wire = [
+      { artifactUpdate: { taskId: 't', artifact: { parts: [{ text: 'answer' }] } } },
+      { statusUpdate: { taskId: 't', status: { state: 'TASK_STATE_COMPLETED' } } },
+    ]
+      .map((result) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`)
+      .join('');
+    source = complete ? response(wire, 4096, false) : response(wire.trimEnd(), 10);
+    return source.response;
+  };
+  return { fetch, cancelled: () => source?.cancelled() ?? false };
+}
 
 test('A2A waits for output persistence before returning completion', async () => {
   const gate = Promise.withResolvers<void>();
-  const source = response(wire, 4096, false);
+  const source = a2aWireSource();
   let settled = false;
   const task = runA2A(
     a2aAgent,
@@ -172,7 +183,7 @@ test('A2A waits for output persistence before returning completion', async () =>
       await gate.promise;
     },
     undefined,
-    (async () => source.response) as typeof fetch,
+    source.fetch,
   ).finally(() => {
     settled = true;
   });
@@ -187,7 +198,7 @@ test('A2A waits for output persistence before returning completion', async () =>
 });
 
 test('A2A never swallows output persistence failures or trusts an unterminated final frame', async () => {
-  const source = response(wire, 4096, false);
+  const source = a2aWireSource();
   const failure = new Fault('persistence_failed', 'Fixture store failure', 500);
   await assert.rejects(
     runA2A(
@@ -199,9 +210,9 @@ test('A2A never swallows output persistence failures or trusts an unterminated f
         throw failure;
       },
       undefined,
-      (async () => source.response) as typeof fetch,
+      source.fetch,
     ),
-    (error) => error === failure,
+    (error) => error === failure && failure.uncertain,
   );
   assert.equal(source.cancelled(), true);
   await assert.rejects(
@@ -212,7 +223,7 @@ test('A2A never swallows output persistence failures or trusts an unterminated f
       signal(),
       async () => {},
       undefined,
-      (async () => response(wire.trimEnd(), 10).response) as typeof fetch,
+      a2aWireSource(false).fetch,
     ),
     (error) => error instanceof Fault && error.code === 'native_incomplete',
   );

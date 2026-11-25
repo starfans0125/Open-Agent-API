@@ -16,7 +16,7 @@ import type { AgentDefinition } from '../core/contracts.js';
 import type { WorkerConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
 import type { NativeResult } from './native.js';
-import { Fault, checkAbort, redact, sha } from '../core/util.js';
+import { Fault, checkAbort, faultOf, redact, sha } from '../core/util.js';
 import {
   A2A_LOOKUP_MS,
   a2aTaskReceipt,
@@ -27,6 +27,14 @@ import {
 } from '../core/a2a-receipt.js';
 import { readResponseText, readSseStream } from '../providers/http-stream.js';
 import { AGENT_IO_LIMITS, bounded, record, type Emit } from './shared.js';
+import {
+  eventOf,
+  exactA2APeerId,
+  invalidA2AReply,
+  matchingA2AReply,
+  partsText,
+  stateName,
+} from './a2a-response.js';
 
 type Json = Record<string, unknown>;
 export type A2AAdapterConfig = Extract<WorkerConfig['adapters'][string], { transport: 'a2a' }>;
@@ -42,50 +50,6 @@ const TERMINAL = new Set([
   'input-required',
   'auth-required',
 ]);
-
-/** `TASK_STATE_INPUT_REQUIRED` (1.0) and `input-required` (0.3) both become `input-required`. */
-export const stateName = (value: unknown): string | null => {
-  const raw = bounded(value, 60);
-  if (!raw) return null;
-  return raw.startsWith('TASK_STATE_')
-    ? raw.slice('TASK_STATE_'.length).toLowerCase().replaceAll('_', '-')
-    : raw.toLowerCase();
-};
-/**
- * Text of A2A parts: 1.0 parts carry exactly one of `text`/`raw`/`url`/`data` (no `kind`); 0.3
- * parts are tagged `kind: "text"` (an older `type: "text"` shape is accepted too).
- */
-export function partsText(parts: unknown): string {
-  if (!Array.isArray(parts)) return '';
-  return parts
-    .map((part) => {
-      const p = record(part);
-      const tag = p.kind ?? p.type;
-      return (tag === undefined || tag === 'text') && typeof p.text === 'string' ? p.text : '';
-    })
-    .join('');
-}
-type A2AEvent =
-  | { type: 'message'; value: Json }
-  | { type: 'task'; value: Json }
-  | { type: 'status'; value: Json; final: boolean }
-  | { type: 'artifact'; value: Json };
-/** One JSON-RPC `result`: 1.0 names the member (`statusUpdate`, ...); 0.3 uses `kind`. */
-function eventOf(result: Json): A2AEvent | undefined {
-  if (result.statusUpdate)
-    return { type: 'status', value: record(result.statusUpdate), final: false };
-  if (result.artifactUpdate) return { type: 'artifact', value: record(result.artifactUpdate) };
-  if (result.task) return { type: 'task', value: record(result.task) };
-  if (result.message) return { type: 'message', value: record(result.message) };
-  if (result.kind === 'status-update')
-    return { type: 'status', value: result, final: result.final === true };
-  if (result.kind === 'artifact-update') return { type: 'artifact', value: result };
-  if (result.kind === 'task') return { type: 'task', value: result };
-  if (result.kind === 'message') return { type: 'message', value: result };
-  // A bare 1.0 Task snapshot (e.g. a CancelTask result) has an id and a status.
-  if (typeof result.id === 'string' && result.status) return { type: 'task', value: result };
-  return undefined;
-}
 
 function headers(
   adapter: A2AAdapterConfig,
@@ -145,17 +109,19 @@ async function taskSnapshot(
       await response.body?.cancel().catch(() => {});
       return undefined;
     }
-    const envelope = record(
+    const envelope = matchingA2AReply(
       JSON.parse(
         await readResponseText(response, readSignal, {
           maxBytes: MAX_STREAM_BYTES,
           limitCode: 'adapter_output_limit',
         }),
       ),
+      requestId,
     );
-    if (envelope.jsonrpc !== '2.0' || envelope.id !== requestId || envelope.error) return undefined;
+    if (!Object.hasOwn(envelope, 'result')) return undefined;
     const task = record(envelope.result);
-    return task.id === taskId && (!contextId || task.contextId === contextId) ? task : undefined;
+    const receivedContext = exactA2APeerId(task.contextId);
+    return task.id === taskId && (!contextId || receivedContext === contextId) ? task : undefined;
   } catch {
     return undefined;
   }
@@ -234,18 +200,17 @@ export async function runA2A(
   const { version } = peer;
   const v1 = version === '1.0';
   const streaming = adapter.streaming !== false;
-  let contextId = typeof state?.contextId === 'string' ? state.contextId : undefined;
+  let contextId = exactA2APeerId(state?.contextId);
   // Only an unfinished task (the agent asked for input) is continued; otherwise a new task
   // starts in the same context.
-  let taskId =
-    state?.state === 'input-required' && typeof state.taskId === 'string'
-      ? state.taskId
-      : undefined;
+  let taskId = state?.state === 'input-required' ? exactA2APeerId(state.taskId) : undefined;
   const continuingTask = taskId !== undefined;
   const sendId = randomUUID();
   let observedTask: string | undefined;
-  let conflictingTask = false;
+  let observedContext = continuingTask ? contextId : undefined;
   let acknowledged: A2ATaskReceipt | undefined;
+  let sendAttempted = false;
+  let outcomeConfirmed = false;
   const prompt = agent.instructions ? `${agent.instructions}\n\n${input}` : input;
   const controller = new AbortController();
   const rpc = rpcFor(peer, fetchImpl);
@@ -268,6 +233,8 @@ export async function runA2A(
     const current = stateName(value.state) ?? 'unknown';
     const said = partsText(record(value.message).parts);
     if (TERMINAL.has(current)) {
+      if (!observedTask)
+        throw invalidA2AReply('A2A terminal status has no confirmed task identity.');
       finalState = current;
       question = said;
     } else {
@@ -280,76 +247,69 @@ export async function runA2A(
     }
   };
   const handle = async (raw: unknown) => {
-    const message = record(raw);
-    if (message.error) {
+    const message = matchingA2AReply(raw, sendId);
+    if (Object.hasOwn(message, 'error')) {
       const error = record(message.error);
+      if (!Number.isInteger(error.code) || typeof error.message !== 'string')
+        throw invalidA2AReply('A2A agent returned an invalid JSON-RPC error.');
       throw new Fault(
         'adapter_failed',
-        `A2A agent returned an error (${String(error.code ?? 'unknown')}): ${redact(String(error.message ?? '')).slice(0, 500)}`,
+        `A2A agent returned an error (${String(error.code)}): ${redact(error.message).slice(0, 500)}`,
         502,
       );
     }
     const event = eventOf(record(message.result));
     if (!event) throw new Fault('invalid_protocol', 'A2A agent returned an unknown result.', 502);
     const value = event.value;
-    const seenId =
-      event.type === 'task' ? value.id : event.type === 'message' ? undefined : value.taskId;
+    const seenId = exactA2APeerId(event.type === 'task' ? value.id : value.taskId);
+    const seenContext = exactA2APeerId(value.contextId);
     if (
-      message.jsonrpc === '2.0' &&
-      message.id === sendId &&
-      typeof seenId === 'string' &&
-      seenId.length > 0 &&
-      seenId.length <= 256
+      (taskId && seenId && taskId !== seenId) ||
+      (observedContext && seenContext && observedContext !== seenContext)
     ) {
-      if (observedTask && observedTask !== seenId) conflictingTask = true;
+      if (remember && acknowledged) await remember({ receipt: acknowledged, invalidated: true });
+      throw invalidA2AReply('A2A reply changed the task or context within the same request.');
+    }
+    observedContext ??= seenContext;
+    contextId = observedContext ?? contextId;
+    if (event.type !== 'message') {
       observedTask ??= seenId;
-      if (
-        acknowledged &&
-        typeof value.contextId === 'string' &&
-        value.contextId !== acknowledged.contextId
-      )
-        conflictingTask = true;
-      if (remember && !continuingTask) {
-        if (conflictingTask && acknowledged) {
-          await remember({ receipt: acknowledged, invalidated: true });
-          acknowledged = undefined;
-        }
-        if (!conflictingTask && !acknowledged) {
-          const proof = a2aTaskReceipt.safeParse({
-            adapter: name,
-            taskId: seenId,
-            contextId: value.contextId,
-            peer: peer.peer,
-          });
-          if (proof.success) {
-            await remember({ receipt: proof.data });
-            acknowledged = proof.data;
-          }
+      taskId ??= seenId;
+      if (remember && !continuingTask && !acknowledged && seenId && seenContext) {
+        const proof = a2aTaskReceipt.safeParse({
+          adapter: name,
+          taskId: seenId,
+          contextId: seenContext,
+          peer: peer.peer,
+        });
+        if (proof.success) {
+          await remember({ receipt: proof.data });
+          acknowledged = proof.data;
         }
       }
     }
-    contextId = bounded(value.contextId, 256) ?? contextId;
     if (event.type === 'message') {
-      const role = String(value.role ?? '').toLowerCase();
-      if (role === 'agent' || role === 'role_agent') await append(partsText(value.parts));
+      const role = typeof value.role === 'string' ? value.role.toLowerCase() : '';
+      if (observedTask || (role !== 'agent' && role !== 'role_agent'))
+        throw invalidA2AReply('A2A direct reply was not a standalone agent message.');
+      await append(partsText(value.parts));
       finalState ??= 'completed';
     } else if (event.type === 'task') {
-      taskId = bounded(value.id, 256) ?? taskId;
+      if (!seenId) throw invalidA2AReply('A2A task reply did not identify its task.');
       if (!text)
         for (const artifact of Array.isArray(value.artifacts) ? value.artifacts : [])
           await append(partsText(record(artifact).parts));
       await status(value.status, false);
     } else if (event.type === 'artifact') {
-      taskId = bounded(value.taskId, 256) ?? taskId;
+      if (!observedTask) throw invalidA2AReply('A2A artifact has no confirmed task identity.');
       await append(partsText(record(value.artifact).parts));
     } else {
-      taskId = bounded(value.taskId, 256) ?? taskId;
       await status(value.status, event.final);
     }
   };
   const readBack = async (): Promise<boolean> => {
     // An inherited task ID cannot by itself prove delivery of this continuation.
-    if (continuingTask || conflictingTask || !observedTask || taskId !== observedTask) return false;
+    if (continuingTask || !observedTask) return false;
     const recovered = await taskSnapshot(rpc, version, observedTask, contextId, controller.signal);
     checkAbort(signal);
     if (!recovered) return false;
@@ -361,7 +321,7 @@ export async function runA2A(
       if (!completeText.startsWith(text) || completeText.length > MAX_TEXT) return false;
       await append(completeText.slice(text.length));
     }
-    contextId = bounded(recovered.contextId, 256) ?? contextId;
+    contextId = exactA2APeerId(recovered.contextId) ?? contextId;
     await status(recovered.status, true);
     return true;
   };
@@ -389,6 +349,8 @@ export async function runA2A(
       : v1
         ? 'SendMessage'
         : 'message/send';
+    checkAbort(signal);
+    sendAttempted = true;
     const response = await rpc(
       method,
       params,
@@ -458,6 +420,9 @@ export async function runA2A(
         true,
       );
     }
+    if ((finalState === 'input-required' || finalState === 'auth-required') && !text)
+      await append(question);
+    outcomeConfirmed = true;
     if (finalState === 'failed' || finalState === 'rejected')
       throw new Fault(
         'adapter_incomplete',
@@ -468,8 +433,6 @@ export async function runA2A(
       throw new Fault('native_incomplete', 'A2A agent canceled the task.', 502);
     // input-required / auth-required end this turn with the agent's question as the answer;
     // replying with previous_response_id continues the same task.
-    if ((finalState === 'input-required' || finalState === 'auth-required') && !text)
-      await append(question);
     return {
       text,
       nativeState: {
@@ -484,16 +447,19 @@ export async function runA2A(
     };
   } catch (error) {
     if (signal.aborted) {
-      if (taskId)
+      if (sendAttempted && taskId)
         await rpc(
           v1 ? 'CancelTask' : 'tasks/cancel',
           { id: taskId },
           'application/json',
           AbortSignal.timeout(5_000),
         ).catch(() => {});
-      throw new Fault('cancelled', 'A2A task cancelled.', 409);
+      throw new Fault('cancelled', 'A2A task cancelled.', 409, sendAttempted && !outcomeConfirmed);
     }
-    throw error;
+    const fault = faultOf(error);
+    // An error response can arrive after the peer has already applied the request.
+    if (sendAttempted && !outcomeConfirmed) fault.uncertain = true;
+    throw fault;
   } finally {
     signal.removeEventListener('abort', abort);
   }

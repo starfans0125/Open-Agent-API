@@ -19,8 +19,13 @@ const taskContext = 'context-durable-peer-only';
 const rpcResponse = (id: unknown, result: unknown) =>
   JSON.stringify({ jsonrpc: '2.0', id, result });
 
-for (const remote of [false, true]) {
-  test(`A2A readback survives a killed gateway without a new dispatch (remote=${remote})`, async () => {
+for (const [remote, acknowledged] of [
+  [false, true],
+  [true, true],
+  [false, false],
+  [true, false],
+] as const) {
+  test(`A2A restart never re-dispatches (remote=${remote}, acknowledged=${acknowledged})`, async () => {
     const protocolVersion = remote ? '0.3' : '1.0';
     const sendMethod = remote ? 'message/stream' : 'SendStreamingMessage';
     const getMethod = remote ? 'tasks/get' : 'GetTask';
@@ -29,6 +34,7 @@ for (const remote of [false, true]) {
     const gatewayDir = path.join(dir, 'gateway');
     const log = path.join(dir, 'downstream-writes.txt');
     const methods: string[] = [];
+    let writes = 0;
     let snapshot: 'working' | 'completed' | 'missing' | 'wrong-context' = 'working';
     const peer = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -39,6 +45,8 @@ for (const remote of [false, true]) {
       if (input.method === sendMethod) {
         // No operation-key de-duplication at this sink: a duplicate send would add a second write.
         await appendFile(log, 'write\n');
+        writes++;
+        if (!acknowledged) return; // The side effect exists but not even the response headers were sent.
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         const initial = { id: task, contextId: taskContext, status: { state: state('working') } };
         res.write(
@@ -207,12 +215,12 @@ for (const remote of [false, true]) {
         await waitFor(() => {
           const found = db
             .prepare(
-              `SELECT a.step_id FROM a2a_task_receipts a JOIN steps s ON s.id=a.step_id
-            WHERE s.run_id=? AND a.valid=1`,
+              `SELECT s.id,a.valid FROM steps s LEFT JOIN a2a_task_receipts a ON s.id=a.step_id
+                WHERE s.run_id=? AND json_extract(s.payload,'$.status')='running'`,
             )
             .get(runId);
-          stepId = String(found?.step_id ?? '');
-          return !!stepId;
+          stepId = String(found?.id ?? '');
+          return writes === 1 && !!stepId && found?.valid === (acknowledged ? 1 : null);
         }, 10000);
       } finally {
         db.close();
@@ -239,31 +247,46 @@ for (const remote of [false, true]) {
         409,
       );
       assert.equal(methods.length, wireBefore);
-      assert.deepEqual(await (await request(restarted.url, route)).json(), {
-        evidence: 'a2a_task_observation',
-        state: 'working',
-      });
-      snapshot = 'missing';
-      const missing = await request(restarted.url, route);
-      assert.equal(missing.status, 502);
-      assert.equal(
-        ((await missing.json()) as { error: { code: string } }).error.code,
-        'a2a_recovery_unconfirmed',
-      );
-      snapshot = 'wrong-context';
-      assert.equal((await request(restarted.url, route)).status, 502);
-      snapshot = 'completed';
-      const result = await request(restarted.url, route);
-      assert.equal(result.status, 200, await result.clone().text());
-      assert.deepEqual(await result.json(), {
-        evidence: 'a2a_task_observation',
-        state: 'completed',
-        text: 'original side effect confirmed',
-      });
-      assert.deepEqual(
-        methods.slice(wireBefore),
-        Array.from({ length: 4 }, () => getMethod),
-      );
+      if (acknowledged) {
+        assert.deepEqual(await (await request(restarted.url, route)).json(), {
+          evidence: 'a2a_task_observation',
+          state: 'working',
+        });
+        snapshot = 'missing';
+        const missing = await request(restarted.url, route);
+        assert.equal(missing.status, 502);
+        assert.equal(
+          ((await missing.json()) as { error: { code: string } }).error.code,
+          'a2a_recovery_unconfirmed',
+        );
+        snapshot = 'wrong-context';
+        assert.equal((await request(restarted.url, route)).status, 502);
+        snapshot = 'completed';
+        const result = await request(restarted.url, route);
+        assert.equal(result.status, 200, await result.clone().text());
+        assert.deepEqual(await result.json(), {
+          evidence: 'a2a_task_observation',
+          state: 'completed',
+          text: 'original side effect confirmed',
+        });
+        assert.deepEqual(
+          methods.slice(wireBefore),
+          Array.from({ length: 4 }, () => getMethod),
+        );
+      } else {
+        const missing = await request(restarted.url, route);
+        assert.equal(missing.status, 409);
+        assert.equal(
+          ((await missing.json()) as { error: { code: string } }).error.code,
+          'a2a_receipt_unavailable',
+        );
+        const resume = await request(restarted.url, `${prefix}/resume`, token, {});
+        assert.equal(resume.status, 409);
+        assert.equal(
+          ((await resume.json()) as { error: { code: string } }).error.code,
+          'reconciliation_required',
+        );
+      }
       const repeat = await request(restarted.url, '/v1/responses', token, input, 'operation-1');
       assert.equal(((await repeat.json()) as { id: string }).id, runId);
       const conflict = await request(
@@ -285,6 +308,10 @@ for (const remote of [false, true]) {
       assert.equal(status.status, 'interrupted');
       assert.equal(status.steps[0]?.status, 'uncertain');
       assert.equal(await readFile(log, 'utf8'), 'write\n');
+      if (!acknowledged) {
+        assert.deepEqual(methods, [sendMethod]);
+        return;
+      }
 
       await disconnectWorker();
       const done = once(restarted.child, 'exit', { signal: AbortSignal.timeout(10000) });

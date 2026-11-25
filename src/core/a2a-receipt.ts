@@ -5,19 +5,19 @@ export const A2A_TASK_RECOVERY = 'a2a-task-recovery-v1';
 export const A2A_LOOKUP_MS = 5_000;
 
 // Never truncate an identifier that will be used in a subsequent request.
-const peerId = z
+export const a2aPeerId = z
   .string()
   .min(1)
   .max(256)
-  .regex(/^[^\x00-\x1f\x7f]+$/u);
+  .refine((value) => !/[\x00-\x1f\x7f]/u.test(value));
 export const a2aTaskReceipt = z
   .object({
     adapter: z
       .string()
       .max(64)
       .regex(/^[a-z0-9_-]+$/),
-    taskId: peerId,
-    contextId: peerId,
+    taskId: a2aPeerId,
+    contextId: a2aPeerId,
     peer: z.string().regex(/^[a-f0-9]{64}$/),
   })
   .strict();

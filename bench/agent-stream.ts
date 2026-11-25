@@ -9,14 +9,15 @@ import { sha } from '../src/core/util.js';
 const out = process.argv[2];
 if (!out) throw new Error('Usage: node dist/bench/agent-stream.js NEW_REPORT.json');
 const text = 'x'.repeat(256 * 1024);
-const bytes = Buffer.from(
-  [
-    { result: { artifactUpdate: { taskId: 't', artifact: { parts: [{ text }] } } } },
-    { result: { statusUpdate: { taskId: 't', status: { state: 'TASK_STATE_COMPLETED' } } } },
-  ]
-    .map((value) => `data: ${JSON.stringify(value)}\n\n`)
-    .join(''),
-);
+const frames = [
+  { task: { id: 't', contextId: 'ctx', status: { state: 'TASK_STATE_WORKING' } } },
+  { artifactUpdate: { taskId: 't', contextId: 'ctx', artifact: { parts: [{ text }] } } },
+  { statusUpdate: { taskId: 't', contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' } } },
+];
+const wire = (id: string) =>
+  Buffer.from(
+    frames.map((result) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`).join(''),
+  );
 const config = workerSchema.parse({
   nodeId: 'fixture',
   dataDir: '/tmp/unused-oaa-stream-bench',
@@ -44,8 +45,9 @@ for (let i = 0; i < 8; i++) {
       events++;
     },
     undefined,
-    (async () => {
+    async (_url, init) => {
       requests++;
+      const bytes = wire(JSON.parse(String(init?.body)).id);
       return new Response(
         new ReadableStream({
           pull(controller) {
@@ -59,7 +61,7 @@ for (let i = 0; i < 8; i++) {
         }),
         { headers: { 'content-type': 'text/event-stream' } },
       );
-    }) as typeof fetch,
+    },
   );
   const ms = performance.now() - started;
   assert.equal(result.text, text);
@@ -74,8 +76,16 @@ const warm = samples
 const report = {
   kind: 'local-fragmented-a2a-stream',
   node: process.version,
-  workloadHash: sha(bytes),
-  sourceHash: sha(await readFile(new URL('../src/engines/a2a.js', import.meta.url))),
+  workloadHash: sha(wire('00000000-0000-0000-0000-000000000000')),
+  sourceHash: sha(
+    JSON.stringify(
+      await Promise.all(
+        ['a2a.js', 'a2a-response.js'].map((file) =>
+          readFile(new URL(`../src/engines/${file}`, import.meta.url), 'utf8'),
+        ),
+      ),
+    ),
+  ),
   coldMs: samples[0]!.ms,
   medianWarmMs: warm[Math.floor(warm.length / 2)],
   samples,

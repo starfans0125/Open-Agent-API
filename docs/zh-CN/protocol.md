@@ -360,7 +360,9 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 
 接口执行一次限时只读查询（1.0 的 `GetTask` 或 0.3 的 `tasks/get`），返回 `{evidence: "a2a_task_observation", state, text?}`；已完成任务可能附带有长度上限的文本。不返回远端标识或凭据。没有回执、回执矛盾、原授权失效或节点、对端身份发生变化，都可能使查询不可用。超时、对端 404 或不合法的响应只表示未能核实，不证明任务没有执行。查询不重发消息、不取消对端任务、不导入产物，也不修改运行状态；人工对账仍需单独操作。
 
-MCP 桥接复用这些端点。生成的启动器在免费测试套件里经官方 SDK 真实的 stdio 客户端演练过。`oaa_upload_text` 只接受显式提供的文本，从不接受本地路径。`oaa_invoke` 支持稳定的幂等键；已接受任务的回执保留 ID，而不是嵌入完整输出。`oaa_wait_run`、`oaa_read_output` 与 `oaa_list_artifacts` 补全了取回的流程。不暴露任何授予审批的 MCP 工具。
+如果对端可能已经执行，但网关没有收到匹配的任务回执，此接口返回 `a2a_receipt_unavailable`。这个响应或发送错误都不证明任务没执行。应保留原 OAA 幂等键找回同一运行，不要用新键另建运行来试探。
+
+MCP 桥接复用普通运行端点，不暴露 owner 管理员专用的 A2A 核对接口。生成的启动器在免费测试套件里经官方 SDK 真实的 stdio 客户端演练过。`oaa_upload_text` 只接受显式提供的文本，从不接受本地路径。`oaa_invoke` 支持稳定的幂等键；已接受任务的回执保留 ID，而不是嵌入完整输出。`oaa_wait_run`、`oaa_read_output` 与 `oaa_list_artifacts` 补全了取回的流程。不暴露任何授予审批的 MCP 工具。
 
 产物按标准的 [MCP 资源链接与资源读取](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)暴露。`oaa://files/{id}` 返回经鉴权的 base64 文件字节，不是公开 URL，也不是本地文件系统路径。MCP 读取限制为 4 MiB 以约束传输帧；更大的文件明确失败，请改用经鉴权的 HTTP 或 `oaa download`。资源的内容是不受信任的数据。宿主专属的界面与安装行为，并不由 SDK 的互操作性推出。[MCP 请求取消](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)会传到待处理的 HTTP 等待/读取，而任务取消仍然是显式的 `oaa_cancel` 操作。
 
