@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { LEGACY_SUBJECT, type Run, type RunEvent } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { insertOutputBatch } from './output-batch.js';
+import { markOversizedEvent } from './event-replay-size.js';
 import { isWriteUnavailable } from './checkpoint.js';
 import type { FileWriter } from './file-writer.js';
 import {
@@ -156,13 +157,18 @@ export class OutputPublications {
             'The streamed output batch did not match its events.',
             500,
           );
-        const batch = input.map((spec, i) => ({
-          id: Number(rows[i]!.output_confirmed),
-          runId: id,
-          time,
-          type: spec.type,
-          data: spec.data,
-        }));
+        const batch = input.map((spec, i) =>
+          markOversizedEvent(
+            {
+              id: Number(rows[i]!.output_confirmed),
+              runId: id,
+              time,
+              type: spec.type,
+              data: spec.data,
+            },
+            payloads[i]!,
+          ),
+        );
         const first = batch[0]!.id,
           next = {
             ...prior,
@@ -200,7 +206,9 @@ export class OutputPublications {
               this.publish(
                 run,
                 next,
-                batch.map((e, i) => ({ ...e, data: JSON.parse(payloads[i]!) })),
+                batch.map((e, i) =>
+                  markOversizedEvent({ ...e, data: JSON.parse(payloads[i]!) }, payloads[i]!),
+                ),
               ),
             );
             throw receipt;

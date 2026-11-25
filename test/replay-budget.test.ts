@@ -4,10 +4,16 @@ import { get, type ClientRequest } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { AbortableWait } from '../src/core/abortable-wait.js';
+import type { RunEvent } from '../src/core/contracts.js';
 import { Fault, sha } from '../src/core/util.js';
 import { ReplayBudget, replayBudget } from '../src/gateway/replay-budget.js';
 import { attachRunReplay } from '../src/gateway/run-replay.js';
 import { makeBundle } from '../src/lang/bundle.js';
+import {
+  isOversizedEvent,
+  markOversizedEvent,
+  REPLAY_PAGE_BYTES,
+} from '../src/store/event-replay-size.js';
 import { agent, FixtureModel, principal, setup, token, waitFor } from './helpers.js';
 
 const wait = <T>(value: Promise<T>) => new AbortableWait(value).wait(AbortSignal.timeout(8000));
@@ -352,6 +358,161 @@ test('a queued replay does not materialize the page and a different key can fini
     await waitFor(() => budget.usage().bytes === 0);
     assert.equal(model.calls, 1);
   } finally {
+    requests.forEach((request) => request.destroy());
+    await s.cleanup();
+  }
+});
+
+test('native live size uses serialized UTF-8 and deferring a frame preserves startup order', async () => {
+  const runId = 'resp_fixture';
+  const event = (id: number, delta: string): RunEvent => ({
+    id,
+    runId,
+    type: 'response.output_text.delta',
+    time: 1,
+    data: { delta },
+  });
+  const small = event(2, 'ok');
+  const large = event(1, '\u4e2d'.repeat(REPLAY_PAGE_BYTES / 2));
+  const bytes = Buffer.byteLength(JSON.stringify(large.data));
+  assert.ok(JSON.stringify(large.data).length < REPLAY_PAGE_BYTES);
+  assert.equal(markOversizedEvent(large, JSON.stringify(large.data)), large);
+  assert.equal(isOversizedEvent(large), true);
+  const atLimit = event(3, 'x'.repeat(REPLAY_PAGE_BYTES - JSON.stringify({ delta: '' }).length));
+  assert.equal(isOversizedEvent(markOversizedEvent(atLimit, JSON.stringify(atLimit.data))), false);
+
+  const observed: number[] = [],
+    durable: RunEvent[] = [];
+  const result = Promise.withResolvers<void>();
+  const events = new EventEmitter();
+  const budget = (after: number) => (after === 0 && durable.length ? bytes : 0);
+  attachRunReplay(
+    {
+      events,
+      planReplayHistory: (_run, after) => ({
+        count: after === 0 ? durable.length : 0,
+        more: false,
+        bytes: budget(after),
+      }),
+      replayHistory: (_run, after) => ({
+        events: durable.filter((e) => e.id > after),
+        more: false,
+      }),
+    },
+    runId,
+    {
+      closed: false,
+      backlog: () => 0,
+      drained: async () => true,
+      onClose: () => {},
+      onTransportClose: () => () => true,
+    },
+    {
+      native: true,
+      subject: 'key',
+      revalidate: () => {},
+      cursor: () => observed.at(-1) ?? 0,
+      event: (e) => observed.push(e.id),
+      ready: () => result.resolve(),
+      error: result.reject,
+    },
+  );
+  durable.push(large, small);
+  events.emit(runId, large);
+  events.emit(runId, small);
+  assert.deepEqual(observed, []);
+  await wait(result.promise);
+  assert.deepEqual(observed, [1, 2]);
+});
+
+test('paused native live readers use the budget without delaying the run or an authorized peer', async () => {
+  const text = '\u0001'.repeat(990_000);
+  const entered = Promise.withResolvers<void>();
+  const produce = Promise.withResolvers<void>();
+  const model = new FixtureModel();
+  model.call = async (_agent, _messages, _signal, emit) => {
+    model.calls++;
+    entered.resolve();
+    await produce.promise;
+    emit(text);
+    return {
+      text,
+      calls: [],
+      finish: 'stop',
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    };
+  };
+  const s = await setup(model);
+  const requests: ClientRequest[] = [];
+  const budget = replayBudget(s.store);
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const submitted = await s.request('POST', '/v1/responses', {
+      model: 'agent/test',
+      input: 'fixture',
+      background: true,
+    });
+    assert.equal(submitted.statusCode, 200);
+    const run = String(submitted.json().id);
+    await wait(entered.promise);
+    const url = (await s.listen()) + '/v1/runs/' + run + '/events';
+    const pause = () =>
+      new Promise<void>((resolve, reject) => {
+        const request = get(
+          url,
+          { agent: false, headers: { authorization: 'Bearer ' + token } },
+          (res) => {
+            res.on('error', reject);
+            if (res.statusCode !== 200) return reject(Error('Failed to open live fixture'));
+            res.pause();
+            res.socket.pause();
+            resolve();
+          },
+        );
+        request.on('error', reject);
+        requests.push(request);
+      });
+    await wait(Promise.all([pause(), pause()]));
+    assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
+    const key = s.auth.create(
+      principal,
+      'independent live reader',
+      ['*'],
+      ['read'],
+      undefined,
+      'owner',
+    );
+    const fast = await fetch(url, {
+      headers: { authorization: 'Bearer ' + String(key.token) },
+      signal: AbortSignal.timeout(8000),
+    });
+    assert.equal(fast.status, 200);
+    const wire = fast.text();
+    produce.resolve();
+    assert.equal((await wait(s.kernel.wait(run))).status, 'completed');
+    await waitFor(() => budget.usage().waiting === 1);
+    const frames = (await wire)
+      .split('\n')
+      .filter((line) => line.startsWith('data: '))
+      .map((line) => JSON.parse(line.slice(6)) as RunEvent);
+    assert.ok(frames.every((e, i) => !i || e.id > frames[i - 1]!.id));
+    assert.equal(
+      sha(
+        frames
+          .filter((e) => e.type === 'response.output_text.delta')
+          .map((e) => e.data.delta)
+          .join(''),
+      ),
+      sha(text),
+    );
+    assert.equal(frames.at(-1)?.type, 'response.completed');
+    assert.ok(budget.usage().bytes > 5_000_000);
+    assert.equal(budget.usage().waiting, 1);
+    requests.forEach((request) => request.destroy());
+    await waitFor(() => budget.usage().bytes === 0 && budget.usage().waiting === 0);
+    assert.equal(model.calls, 1);
+  } finally {
+    produce.resolve();
     requests.forEach((request) => request.destroy());
     await s.cleanup();
   }

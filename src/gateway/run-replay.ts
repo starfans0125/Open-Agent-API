@@ -2,11 +2,11 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RunEvent } from '../core/contracts.js';
 import type { Store } from '../store/store.js';
 import type { ReplayPagePlan } from '../store/event-history.js';
+import { isOversizedEvent, REPLAY_PAGE_BYTES } from '../store/event-replay-size.js';
 import { replayBudget } from './replay-budget.js';
 import type { openEventStream } from './streams.js';
 
 const REPLAY_BATCH = 500;
-const REPLAY_PAGE_BYTES = 256 * 1024;
 const REPLAY_HIGH_WATER = 1024 * 1024;
 
 type ReplayStream = Pick<
@@ -33,6 +33,7 @@ export function attachRunReplay(
 ) {
   let catchingUp = false;
   let behind = false;
+  let ready = false;
   const cancellation = new AbortController();
   const planPage = (after: number) =>
     store.planReplayHistory(runId, after, REPLAY_BATCH, REPLAY_PAGE_BYTES);
@@ -93,13 +94,15 @@ export function attachRunReplay(
     }
     return more;
   };
-  const pump = async () => {
-    if (catchingUp) {
-      behind = true;
-      return;
-    }
+  const pump = async (defer = false) => {
     catchingUp = true;
     try {
+      // Leave the commit observer with only a cursor, not a frame for each live connection.
+      if (defer) {
+        await nextTurn();
+        if (stream.closed) return;
+        observer.revalidate();
+      }
       do {
         behind = false;
         for (;;) {
@@ -119,15 +122,29 @@ export function attachRunReplay(
       catchingUp = false;
     }
   };
+  const catchUp = (defer?: boolean) => {
+    void pump(defer)
+      .then(() => {
+        if (ready || catchingUp) return;
+        ready = true;
+        observer.ready();
+      })
+      .catch(observer.error);
+  };
   const live = (event: RunEvent) => {
     if (stream.closed || event.id <= observer.cursor()) return;
-    if (!catchingUp && stream.backlog() <= REPLAY_HIGH_WATER) observer.event(event);
-    else void pump().catch(observer.error);
+    if (catchingUp) {
+      behind = true;
+      return;
+    }
+    const defer = observer.native === true && isOversizedEvent(event);
+    if (!defer && stream.backlog() <= REPLAY_HIGH_WATER) observer.event(event);
+    else catchUp(defer);
   };
   store.events.on(runId, live);
   stream.onClose(() => {
     store.events.off(runId, live);
     cancellation.abort();
   });
-  void pump().then(observer.ready).catch(observer.error);
+  catchUp();
 }

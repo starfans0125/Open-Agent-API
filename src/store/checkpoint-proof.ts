@@ -1,6 +1,7 @@
 import type { StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
 import { outputCursorSql, projectedTypesSql, type OutputCursor } from './output.js';
+import { markOversizedEvent } from './event-replay-size.js';
 
 export type StartCursor = { ordinal: string; cursor: number };
 type Evidence =
@@ -157,13 +158,9 @@ export const encodeCheckpointEvents = (events: RunEvent[], prior: readonly Event
   JSON.stringify([...prior, ...freezeCheckpointEvents(events)]);
 export function decodeCheckpointEvents(runId: string, encoded: EventRows): RunEvent[] {
   const rows = typeof encoded === 'string' ? (JSON.parse(encoded) as EventRow[]) : encoded;
-  return rows.map(([id, type, time, payload]) => ({
-    id,
-    runId,
-    type,
-    time,
-    data: JSON.parse(payload),
-  }));
+  return rows.map(([id, type, time, payload]) =>
+    markOversizedEvent({ id, runId, type, time, data: JSON.parse(payload) }, payload),
+  );
 }
 export function checkpointProof(
   store: { prepare(sql: string): StatementSync },

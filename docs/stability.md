@@ -296,12 +296,18 @@ write progress without changing event IDs or payloads. A backpressured write or 
 with no queue progress for 30 seconds destroys the connection. A stream slot
 is held until Node finishes handing off the response or the connection closes; this does not
 confirm receipt by the client.
-Historical replay pages above 256 KiB reserve stored payload bytes before loading the page:
+Replay pages above 256 KiB reserve stored payload bytes before loading the page:
 32 MiB per gateway and 8 MiB per caller. A legal event exceeding a limit can use that budget
 alone. Waiters do not materialize the page; they recheck access and size before reading, and
 leave on disconnect or after five seconds. An expired or full replay queue returns a stream
-capacity error without advancing the cursor. Small replay pages and live events do not use
-this budget, which is not a limit on all process memory.
+capacity error without advancing the cursor. A native SSE event with a committed payload above
+256 KiB uses the same cursor and budget even for already-connected readers. It leaves the
+commit notification before reading the payload, so stalled readers do not make the producer
+encode the event separately for each connection. Small pages, ordinary live events, and direct
+live delivery in compatibility formats do not use this budget. It is not a process memory cap.
+`node --expose-gc dist/bench/live-sse-fanout.js --profile-memory` measures commit latency,
+encoding and retained process memory with already-connected readers paused before a large
+fixture output. It checks cursor replay after disconnect and does not call a model provider.
 The wait queue has 128 places per gateway, at most 32 per key and 96 per owner.
 These are wait-slot limits, not changes to byte budgets or connection limits. A caller
 that can send immediately without joining a queue does not consume a wait slot.

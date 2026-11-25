@@ -43,6 +43,7 @@ import {
   type EventInput,
 } from './output.js';
 import { OutputPublications } from './output-publication.js';
+import { markOversizedEvent } from './event-replay-size.js';
 import { putPrivateMemory, deletePrivateMemory } from './private-memory.js';
 import { installRunOutcomes } from './run-outcomes.js';
 import { installArtifactOrigins } from './artifact-origin.js';
@@ -1220,11 +1221,15 @@ export class Store {
     );
   }
   private insertEvent(runId: string, spec: EventInput, time = Date.now()): RunEvent {
+    const payload = JSON.stringify(spec.data);
     const res = this.prepare(
       'INSERT INTO events(run_id,type,time,payload,wire_json) VALUES(?,?,?,?,1)',
-    ).run(runId, spec.type, time, JSON.stringify(spec.data));
+    ).run(runId, spec.type, time, payload);
     if (!res.changes) throw new Fault('persistence_failed', 'The run event was not recorded.', 500);
-    return { id: Number(res.lastInsertRowid), runId, type: spec.type, time, data: spec.data };
+    return markOversizedEvent(
+      { id: Number(res.lastInsertRowid), runId, type: spec.type, time, data: spec.data },
+      payload,
+    );
   }
   emit(runId: string, type: RunEventType, data: Record<string, unknown>): RunEvent {
     this.terminalPublications.requireConfirmed(runId);
