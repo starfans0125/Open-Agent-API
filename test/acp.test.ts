@@ -765,8 +765,7 @@ test('explicit ACP models are confirmed through session config before the prompt
       'no change when already selected',
     );
     await rm(path.join(dir, '.acp-fixture.log'));
-    // A restored session that echoes no model configuration keeps the model confirmed earlier,
-    // but a different explicit model cannot be confirmed and is refused before prompting.
+    // In a fresh process, the saved ID is only a way to ask for the model again.
     const resumed = await runAcp(
       acpAgent({ model: 'fixture-large' }),
       acpWorker(dir, 'models'),
@@ -777,7 +776,10 @@ test('explicit ACP models are confirmed through session config before the prompt
       large.nativeState,
       fast,
     );
-    assert.match(resumed.text, /^ACP fixture turn 2 /);
+    assert.equal(resumed.text, 'ACP fixture turn 2 (model fixture-large): r');
+    assert.equal(large.nativeState.modelConfigId, 'model');
+    const order = await fixtureLog(dir);
+    assert.ok(order.indexOf('model:fixture-large') < order.indexOf('prompt:MARKER:r'));
     await assert.rejects(
       runAcp(
         acpAgent({ model: 'fixture-small' }),
@@ -791,6 +793,43 @@ test('explicit ACP models are confirmed through session config before the prompt
       ),
       code('model_not_supported'),
     );
+    await rm(path.join(dir, '.acp-fixture.log'));
+    const drifted = await runAcp(
+      acpAgent({ model: 'fixture-large' }),
+      acpWorker(dir, 'models-resume-drift'),
+      dir,
+      'MARKER:drift',
+      AbortSignal.timeout(15_000),
+      recorder().emit,
+      large.nativeState,
+      fast,
+    );
+    assert.equal(drifted.text, 'ACP fixture turn 3 (model fixture-large): drift');
+    const driftLog = await fixtureLog(dir);
+    assert.ok(driftLog.some((line) => line.startsWith('session/resume:')));
+    assert.ok(driftLog.indexOf('model:fixture-large') < driftLog.indexOf('prompt:MARKER:drift'));
+    await rm(path.join(dir, '.acp-fixture.log'));
+    const { modelConfigId: _oldSelector, ...oldState } = large.nativeState;
+    for (const [mode, saved, reason] of [
+      ['models', oldState, 'native_model_mismatch'],
+      ['models-restore-reject', large.nativeState, 'native_protocol_error'],
+      ['models-restore-wrong-category', large.nativeState, 'native_model_mismatch'],
+    ] as const) {
+      await assert.rejects(
+        runAcp(
+          acpAgent({ model: 'fixture-large' }),
+          acpWorker(dir, mode),
+          dir,
+          'must not send',
+          AbortSignal.timeout(15_000),
+          recorder().emit,
+          saved,
+          fast,
+        ),
+        code(reason),
+      );
+    }
+    assert.ok(!(await fixtureLog(dir)).some((line) => line.startsWith('prompt:')));
     await rm(path.join(dir, '.acp-fixture.log'));
     for (const mode of ['models', 'stream'])
       await assert.rejects(
@@ -812,6 +851,32 @@ test('explicit ACP models are confirmed through session config before the prompt
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('gateway carries explicit ACP model selection across fresh continuation processes', async () => {
+  const s = await setup();
+  try {
+    const adapter = acpWorker(s.dir, 'models').adapters.fixture!;
+    s.runtime.config.adapters.fixture = adapter;
+    s.runtime.acpTimings = fast;
+    s.store.publish('owner', makeBundle(acpAgent({ id: 'agent/pinned', model: 'fixture-large' })));
+    const submit = (marker: string, prev?: string) =>
+      s.request('POST', '/v1/invoke', {
+        protocol: 'oaa/1',
+        agent: 'agent/pinned',
+        model: 'fixture-large',
+        input: `MARKER:${marker}`,
+        ...(prev ? { previous_response_id: prev } : {}),
+      });
+    const first = (await submit('f')).json();
+    assert.equal(first.status, 'completed', JSON.stringify(first.error));
+    assert.equal(first.output[0].content[0].text, 'ACP fixture turn 1 (model fixture-large): f');
+    const resumed = (await submit('r', first.id)).json();
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed.error));
+    assert.equal(resumed.output[0].content[0].text, 'ACP fixture turn 2 (model fixture-large): r');
+  } finally {
+    await s.cleanup();
   }
 });
 

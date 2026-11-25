@@ -25,6 +25,7 @@ import { acpImageBlocks, type EngineImages } from './image-blocks.js';
 import { reasoningPrompt } from './reasoning-policy.js';
 import { acpApprovalDetail, AcpApprovalEvidence } from './acp-approval.js';
 import { NdjsonFrameReader } from './ndjson-framing.js';
+import { confirmAcpModel } from './acp-model-selection.js';
 
 export const ACP_PROTOCOL_VERSION = 1;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
@@ -320,15 +321,6 @@ export class AcpPeer {
   }
 }
 
-function selectValues(options: unknown): string[] {
-  if (!Array.isArray(options)) return [];
-  return options.flatMap((item) => {
-    const entry = record(item);
-    if (Array.isArray(entry.options)) return selectValues(entry.options);
-    return typeof entry.value === 'string' ? [entry.value] : [];
-  });
-}
-
 function resumeCapability(capabilities: Json): boolean {
   const resume = record(capabilities.sessionCapabilities).resume;
   return !!resume && typeof resume === 'object' && !Array.isArray(resume);
@@ -606,51 +598,13 @@ export async function runAcp(
         throw protocolFault(ACP_TEXT.noSessionId);
       sessionId = session.sessionId;
     }
-    if (agent.model !== 'default') {
-      const requested = agent.model;
-      const options = (Array.isArray(session.configOptions) ? session.configOptions : []).map(
-        record,
-      );
-      const option = options.find(
-        (o) => o.category === 'model' && o.type === 'select' && typeof o.id === 'string',
-      );
-      const legacy = record(session.models);
-      const legacyModels = (Array.isArray(legacy.availableModels) ? legacy.availableModels : [])
-        .map((m) => record(m).modelId)
-        .filter((m): m is string => typeof m === 'string');
-      if (option && selectValues(option.options).includes(requested)) {
-        if (option.currentValue !== requested) {
-          const changed = record(
-            await step(
-              peer.call('session/set_config_option', {
-                sessionId,
-                configId: option.id,
-                value: requested,
-              }),
-              'session/set_config_option',
-            ),
-          );
-          const confirmed = (Array.isArray(changed.configOptions) ? changed.configOptions : [])
-            .map(record)
-            .find((o) => o.id === option.id);
-          if (confirmed?.currentValue !== requested)
-            throw new Fault('native_model_mismatch', ACP_TEXT.modelUnconfirmed, 409);
-        }
-      } else if (legacyModels.includes(requested)) {
-        if (legacy.currentModelId !== requested)
-          await step(
-            peer.call('session/set_model', { sessionId, modelId: requested }),
-            'session/set_model',
-          );
-      } else if (!(resumeId && !option && !legacyModels.length && state?.model === requested))
-        // A restored session that reports no model configuration keeps the model this platform
-        // confirmed for it on an earlier turn; anything else cannot be confirmed.
-        throw new Fault(
-          'model_not_supported',
-          ACP_TEXT.modelNotOffered(requested.slice(0, 120)),
-          400,
-        );
-    }
+    const modelConfigId = await confirmAcpModel(
+      agent.model,
+      sessionId,
+      session,
+      resumeId ? state : undefined,
+      (method, params) => step(peer.call(method, params), method),
+    );
     checkAbort(signal);
     // A verbatim text protocol has no workspace-path hints. Only negotiated image blocks can reach it.
     const imageBlocks = await acpImageBlocks(
@@ -689,6 +643,7 @@ export async function runAcp(
         ...(adapter.preset ? { preset: adapter.preset } : {}),
         sessionId,
         model: agent.model,
+        ...(modelConfigId ? { modelConfigId } : {}),
         protocolVersion: ACP_PROTOCOL_VERSION,
         agentName: bounded(info.name, 120),
         agentVersion: bounded(info.version, 80),

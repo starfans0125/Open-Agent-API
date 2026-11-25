@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import path from 'node:path';
 
 const mode = process.argv[2] ?? 'stream';
+const modelFixture = mode.startsWith('models');
 const statePath = path.join(process.cwd(), '.acp-fixture.json');
 const log = (line) => appendFileSync(path.join(process.cwd(), '.acp-fixture.log'), `${line}\n`);
 const frame = (message) => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n';
@@ -92,6 +93,7 @@ async function handle(message) {
       protocolVersion: mode === 'version2' ? 2 : 1,
       agentCapabilities: {
         loadSession: mode !== 'noload',
+        ...(mode === 'models-resume-drift' ? { sessionCapabilities: { resume: {} } } : {}),
         promptCapabilities: { image: mode === 'images', audio: false, embeddedContext: true },
       },
       authMethods: [{ id: 'fixture-login', name: 'Fixture login' }],
@@ -108,7 +110,12 @@ async function handle(message) {
     // Pre-prompt chatter that must not become task output.
     update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [] });
     say(sessionId, 'NOT-PART-OF-THE-TURN');
-    return reply({ sessionId, ...(mode === 'models' ? { configOptions: [modelOption()] } : {}) });
+    return reply({ sessionId, ...(modelFixture ? { configOptions: [modelOption()] } : {}) });
+  }
+  if (method === 'session/resume' && mode === 'models-resume-drift') {
+    log(`session/resume:${params.sessionId}`);
+    if (!load().sessions[params.sessionId]) return error(-32002, 'Session not found');
+    return reply({ configOptions: [modelOption()] });
   }
   if (method === 'session/load') {
     const history = load().sessions[params.sessionId];
@@ -124,6 +131,11 @@ async function handle(message) {
   if (method === 'session/set_config_option') {
     if (params.configId !== 'model' || !['fixture-small', 'fixture-large'].includes(params.value))
       return error(-32602, 'Unknown configuration value');
+    if (mode === 'models-restore-reject') return error(-32602, 'Restore setter refused');
+    if (mode === 'models-restore-wrong-category')
+      return reply({
+        configOptions: [{ ...modelOption(), category: 'mode', currentValue: params.value }],
+      });
     model = params.value;
     log(`model:${model}`);
     return reply({ configOptions: [modelOption()] });
@@ -381,7 +393,7 @@ async function prompt(id, params) {
   const marker = /MARKER:(\S+)/.exec(input)?.[1] ?? 'none';
   const parts = [
     `ACP fixture turn ${history.length + 1}`,
-    ` (model ${mode === 'models' ? model : 'default'})`,
+    ` (model ${modelFixture ? model : 'default'})`,
     `: ${marker}`,
   ];
   for (const part of parts) say(sessionId, part);
