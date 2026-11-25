@@ -3,11 +3,66 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { leaseNativeReplayWire, nativeEventWire } from '../src/gateway/native-replay-wire.js';
 import { makeBundle } from '../src/lang/bundle.js';
-import { canonicalReplayPayloadOf, readEventHistory } from '../src/store/event-history.js';
+import {
+  canonicalReplayPayloadOf,
+  planReplayPage,
+  readEventHistory,
+} from '../src/store/event-history.js';
 import { agent, setup, secondToken } from './helpers.js';
 
 const text = 'x\u4e2d\u{1f600}\n"\\\u0001'.repeat(40_000);
 const budget = 256 * 1024;
+
+for (const encoding of ['UTF-8', 'UTF-16le', 'UTF-16be'])
+  test(`replay planning keeps exact stored byte boundaries in ${encoding}`, () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(`PRAGMA encoding='${encoding}'; CREATE TABLE events (
+        id INTEGER PRIMARY KEY, run_id TEXT, payload TEXT NOT NULL
+      ); CREATE INDEX event_run ON events(run_id,id);`);
+      const insert = db.prepare('INSERT INTO events(run_id,payload) VALUES(?,?)');
+      insert.run('one', JSON.stringify({ text: '\u4e2d\u{1f600}\\' }));
+      insert.run('other', text);
+      insert.run('one', 'with\0trailing-bytes');
+      insert.run('one', JSON.stringify({ text }));
+      insert.run('one', Buffer.from([0, 0xff, 0x80, 0]));
+      assert.equal(db.prepare('PRAGMA encoding').get()?.encoding, encoding);
+      const [a, b, c, d] = db
+        .prepare(
+          "SELECT length(CAST(payload AS BLOB)) AS bytes FROM events WHERE run_id='one' ORDER BY id",
+        )
+        .all()
+        .map((r) => Number(r.bytes)) as [number, number, number, number];
+      assert.ok(c > budget);
+      assert.deepEqual(planReplayPage(db, 'one', 0, 500, a + b - 1), {
+        count: 1,
+        bytes: a,
+        more: true,
+      });
+      assert.deepEqual(planReplayPage(db, 'one', 0, 500, a + b), {
+        count: 2,
+        bytes: a + b,
+        more: true,
+      });
+      assert.deepEqual(planReplayPage(db, 'one', 3, 500, budget), {
+        count: 1,
+        bytes: c,
+        more: true,
+      });
+      assert.deepEqual(planReplayPage(db, 'one', 4, 500, budget), {
+        count: 1,
+        bytes: d,
+        more: false,
+      });
+      assert.deepEqual(planReplayPage(db, 'one', 5, 500, budget), {
+        count: 0,
+        bytes: 0,
+        more: false,
+      });
+    } finally {
+      db.close();
+    }
+  });
 
 async function fixture() {
   const s = await setup();

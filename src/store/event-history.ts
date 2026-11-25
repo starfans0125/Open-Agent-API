@@ -10,7 +10,7 @@ const replayPayloads = new WeakMap<RunEvent, string | Buffer>();
 const canonicalReplay = new WeakSet<RunEvent>();
 const utf8Stores = new WeakMap<HistoryReader, boolean>();
 const markedLargePayload =
-  "wire_json=1 AND typeof(payload)='text' AND length(CAST(payload AS BLOB))>=131072";
+  "wire_json=1 AND typeof(payload)='text' AND octet_length(payload)>=131072";
 const decode = (payload: string | Buffer): RunEvent['data'] =>
   JSON.parse(typeof payload === 'string' ? payload : payload.toString('utf8'));
 export const replayPayloadOf = (event: RunEvent) => replayPayloads.get(event);
@@ -92,7 +92,7 @@ export function readEventHistory(
     });
 }
 
-/** Plan without fetching payloads; a single oversized event can still advance. */
+/** Plan using stored byte lengths without loading the SQLite payloads. */
 export function planReplayPage(
   store: HistoryReader,
   runId: string,
@@ -105,7 +105,7 @@ export function planReplayPage(
   let more = false;
   for (const row of store
     .prepare(
-      'SELECT length(CAST(payload AS BLOB)) AS bytes FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?',
+      'SELECT octet_length(payload) AS bytes FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?',
     )
     .iterate(runId, after, limit + 1)) {
     const size = Number(row.bytes);

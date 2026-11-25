@@ -99,7 +99,21 @@ async function trial() {
       ),
     );
     assert.equal(streamSlots(s.store).count(p).subject, clients);
-    if (values['profile-memory']) profile = profileSseMemory(new Set([run]));
+    if (values['profile-memory']) {
+      profile = profileSseMemory(new Set([run]));
+      const plan = s.store.planReplayHistory.bind(s.store);
+      const read = s.store.replayHistory.bind(s.store);
+      s.store.planReplayHistory = (...args) => {
+        const result = plan(...args);
+        profile?.observeReplayPlan();
+        return result;
+      };
+      s.store.replayHistory = (...args) => {
+        const result = read(...args);
+        profile?.observeHistory();
+        return result;
+      };
+    }
     const start = performance.now();
     produce.resolve();
     const finished = await s.kernel.wait(run);

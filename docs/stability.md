@@ -300,7 +300,10 @@ Replay pages above 256 KiB reserve stored payload bytes before loading the page:
 32 MiB per gateway and 8 MiB per caller. A legal event exceeding a limit can use that budget
 alone. Waiters do not materialize the page; they recheck access and size before reading, and
 leave on disconnect or after five seconds. An expired or full replay queue returns a stream
-capacity error without advancing the cursor. A native SSE event with a committed payload above
+capacity error without advancing the cursor. The size pass uses SQLite's stored byte lengths
+without loading each event body. `node --expose-gc dist/bench/event-retention.js --runs 32`
+measures size planning after 32 large fixture runs, apart from output generation and retained
+process memory. A native SSE event with a committed payload above
 256 KiB uses the same cursor and budget even for already-connected readers. It leaves the
 commit notification before reading the payload, so stalled readers do not make the producer
 encode the event separately for each connection. Small pages, ordinary live events, and direct

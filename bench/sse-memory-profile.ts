@@ -68,6 +68,9 @@ export function profileSseMemory(runs: ReadonlySet<string>) {
     Buffer.from = from;
   };
   return {
+    observeReplayPlan() {
+      sample('history_plan');
+    },
     observeHistory() {
       sample('history_page');
     },
