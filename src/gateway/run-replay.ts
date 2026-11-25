@@ -18,6 +18,7 @@ export function attachRunReplay(
   runId: string,
   stream: ReplayStream,
   observer: {
+    native?: boolean;
     cursor: () => number;
     event: (event: RunEvent) => void;
     ready: () => void;
@@ -32,6 +33,7 @@ export function attachRunReplay(
       observer.cursor(),
       REPLAY_BATCH,
       REPLAY_PAGE_BYTES,
+      observer.native,
     );
     for (const event of events) {
       if (stream.closed) return false;

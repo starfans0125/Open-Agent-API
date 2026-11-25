@@ -14,7 +14,7 @@ const frame =
   'event: response.completed\ndata: ' + JSON.stringify('\u0001'.repeat(1_000_000)) + '\n\n';
 const idleByteCap = 8 * 1024 * 1024;
 
-async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number) {
+async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number, encoded = false) {
   const s = await setup();
   const app = Fastify();
   const requests: ClientRequest[] = [];
@@ -23,6 +23,7 @@ async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number) {
   const p = s.auth.authenticate(headers.authorization);
   const slots = streamSlots(s.store);
   let releases = 0;
+  let frameReleases = 0;
   const started = Promise.withResolvers<{
     queued: number;
     rawQueue: number;
@@ -63,7 +64,9 @@ async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number) {
         queue: stream.backlog(),
       });
     });
-    stream.write(frame);
+    if (encoded)
+      stream.writeEncoded(() => ({ buffer: Buffer.from(frame), release: () => frameReleases++ }));
+    else stream.write(frame);
     if (mode === 'terminal') stream.close();
     else if (mode === 'replay') void stream.drained(1024).then(drained.resolve);
     started.resolve({
@@ -93,6 +96,7 @@ async function fixture(mode: 'replay' | 'terminal' | 'idle', stallMs: number) {
     drained: drained.promise,
     count: () => slots.count(p).subject,
     releases: () => releases,
+    frameReleases: () => frameReleases,
     revoke: () => s.auth.revoke(principal, String(key.id)),
     close: async () => {
       requests.forEach((request) => request.destroy());
@@ -156,13 +160,14 @@ test('a stalled live stream below the byte cap is torn down even without another
 });
 
 test('a reader that resumes in time gets the entire large terminal frame', async () => {
-  const f = await fixture('terminal', 1500);
+  const f = await fixture('terminal', 1500, true);
   try {
     const response = await wait(f.pause());
     const started = await wait(f.started);
     assert.ok(started.queued > 0 && started.closed && started.slots === 1);
     await delay(35);
     assert.equal(f.count(), 1);
+    assert.equal(f.frameReleases(), 0);
     const content = new Promise<Buffer>((resolve, reject) => {
       const parts: Buffer[] = [];
       response.on('data', (part: Buffer) => parts.push(part));
@@ -175,6 +180,7 @@ test('a reader that resumes in time gets the entire large terminal frame', async
     assert.equal((await wait(f.transported)).finished, true);
     assert.equal(f.count(), 0);
     assert.equal(f.releases(), 1);
+    assert.equal(f.frameReleases(), 1);
   } finally {
     await f.close();
   }
@@ -214,7 +220,7 @@ test('a reader making steady progress can drain a frame for longer than the stal
 });
 
 test('revoking a draining terminal response discards pending transport bytes', async () => {
-  const f = await fixture('terminal', 1500);
+  const f = await fixture('terminal', 1500, true);
   try {
     assert.equal((await wait(f.pause())).statusCode, 200);
     const started = await wait(f.started);
@@ -224,6 +230,7 @@ test('revoking a draining terminal response discards pending transport bytes', a
     assert.deepEqual(await wait(f.transported), { destroyed: true, finished: false, queue: 0 });
     assert.equal(f.count(), 0);
     assert.equal(f.releases(), 1);
+    assert.equal(f.frameReleases(), 1);
     assert.equal(f.s.store.events.listenerCount('authorization'), 0);
   } finally {
     await f.close();

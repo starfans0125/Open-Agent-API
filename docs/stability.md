@@ -276,6 +276,13 @@ reports stored event bytes per replay page and the Node response queue separatel
 RSS or the operating system's TCP buffers. Replay pages are bounded by stored payload bytes;
 an oversized legal event stands alone in its page. After backpressure clears, replay continues
 after the last event queued on that connection. Reconnecting clients use the last complete ID they received.
+For process memory and CPU phase measurements, use
+`node --expose-gc dist/bench/slow-sse-replay.js --clients 24 --profile-memory`. This reports
+sampled peaks and retained bytes after GC while sockets are paused. Native SSE can share a
+large encoded replay frame while it is queued only if the freshly read payload and event
+identity match exactly. The cache is limited to four entries and 16 MiB per gateway,
+counting encoded frames and a conservative UTF-16 size for stored payload evidence.
+Each connection still checks its own authorization before replay.
 Large SSE frames are split only at the HTTP write boundary, so the gateway can observe partial
 write progress without changing event IDs or payloads. A backpressured write or closing response
 with no queue progress for 30 seconds destroys the connection. A stream slot

@@ -7,6 +7,7 @@ import { terminal, type Run, type RunEvent, type Usage } from '../core/contracts
 import { chatUsage, responseObject } from './protocol.js';
 import { claudeDelta, claudeDeltaUsage, claudeMessage } from './claude.js';
 import { openEventStream } from './streams.js';
+import { writeNativeReplay } from './native-replay-wire.js';
 import { attachRunReplay } from './run-replay.js';
 import { streamSlots } from './stream-slots.js';
 import { sseRequested } from './compat-errors.js';
@@ -282,7 +283,7 @@ export function streamEvents(
     const terminalEvent = isTerminalEvent(e.type);
     if (lines) writeProgress(e, terminalEvent);
 
-    if (mode === 'native') write(`id: ${e.id}\nevent: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    if (mode === 'native') writeNativeReplay(store, req.principal.owner, e, stream);
     else if (mode === 'responses' && e.type.startsWith('response.')) {
       writeResponses(e.type, e.data);
     } else if (mode === 'responses' && bridged && handOffEvent(e.type)) {
@@ -557,6 +558,7 @@ export function streamEvents(
       close();
   };
   attachRunReplay(store, runId, stream, {
+    native: mode === 'native',
     cursor: () => last,
     event: onEvent,
     ready: afterReplay,

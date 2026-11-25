@@ -12,11 +12,13 @@ import { streamSlots } from '../src/gateway/stream-slots.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, FixtureModel, setup, token, waitFor } from '../test/helpers.js';
 import type { ReadProbeReport } from './caller-cancel-read-probe.js';
+import { profileSseMemory } from './sse-memory-profile.js';
 
 const { values } = parseArgs({
   options: {
     clients: { type: 'string', default: '8' },
     trials: { type: 'string', default: '3' },
+    'profile-memory': { type: 'boolean' },
   },
 });
 const clients = Number(values.clients);
@@ -58,6 +60,7 @@ async function trial() {
   const s = await setup(driver);
   let next: Awaited<ReturnType<typeof createGateway>> | undefined;
   let worker: Worker | undefined;
+  let profiling: ReturnType<typeof profileSseMemory> | undefined;
   const requests: ClientRequest[] = [];
   try {
     const model = 'agent/slow-replay-fixture';
@@ -88,7 +91,9 @@ async function trial() {
       const index = Number(raw);
       const write = res.write;
       res.write = function (this: typeof res, ...args: unknown[]) {
+        const start = profiling ? performance.now() : 0;
         const result = Reflect.apply(write, this, args) as boolean;
+        profiling?.observeWrite(performance.now() - start);
         queued[index] = Math.max(queued[index]!, this.writableLength);
         return result;
       };
@@ -135,6 +140,7 @@ async function trial() {
     });
     void report.promise.catch(() => {});
     await new AbortableWait(ready.promise).wait(AbortSignal.timeout(10_000));
+    if (values['profile-memory']) profiling = profileSseMemory(run);
     const launch = Date.now();
     await new AbortableWait(
       Promise.all(
@@ -172,9 +178,11 @@ async function trial() {
     const connected = Date.now();
     await sleep(pauseMs);
     const stopped = Date.now();
-    requests.forEach((request) => request.destroy());
     worker.postMessage('stop');
     const timings = await new AbortableWait(report.promise).wait(AbortSignal.timeout(10_000));
+    const memory = profiling?.finish();
+    profiling = undefined;
+    requests.forEach((request) => request.destroy());
     await waitFor(() => streamSlots(gw.store).count(principal).subject === 0);
     gw.store.recentHistory = recent;
     if (replay) gw.store.replayHistory = replay;
@@ -223,8 +231,10 @@ async function trial() {
       per_connection_queue_bytes: queued,
       health_under_load: healthSummary(timings, launch, stopped),
       health_first_400ms: healthSummary(timings, launch, launch + 400),
+      ...(memory ? { memory } : {}),
     };
   } finally {
+    profiling?.dispose();
     requests.forEach((request) => request.destroy());
     await worker?.terminate();
     await next?.app.close();

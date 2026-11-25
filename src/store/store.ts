@@ -23,7 +23,7 @@ import {
   type SummaryRow,
 } from './run-snapshot.js';
 import { readRun } from './run-read.js';
-import { readReplayPage } from './event-history.js';
+import { readEventHistory, readReplayPage } from './event-history.js';
 import { installRunStateIndexes, runPendingActions, runStepCounts } from './run-state-rows.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
@@ -1250,23 +1250,11 @@ export class Store {
     }
     return this.history(runId, after, limit);
   }
-  replayHistory(runId: string, after: number, limit: number, maxBytes: number) {
-    return readReplayPage(this, runId, after, limit, maxBytes);
+  replayHistory(runId: string, after: number, limit: number, maxBytes: number, native = false) {
+    return readReplayPage(this, runId, after, limit, maxBytes, native);
   }
   history(runId: string, after = 0, limit = 1000): RunEvent[] {
-    return (
-      this.prepare('SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?').all(
-        runId,
-        after,
-        limit,
-      ) as Row[]
-    ).map((r) => ({
-      id: Number(r.id),
-      runId,
-      time: Number(r.time),
-      type: r.type as string,
-      data: JSON.parse(r.payload as string),
-    }));
+    return readEventHistory(this, runId, after, limit);
   }
   private mutation(
     runId: string,

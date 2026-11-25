@@ -3,8 +3,36 @@ import type { RunEvent } from '../core/contracts.js';
 
 type HistoryReader = {
   prepare(sql: string): StatementSync;
-  history(runId: string, after: number, limit: number): RunEvent[];
 };
+
+const replayPayloads = new WeakMap<RunEvent, string>();
+export const replayPayloadOf = (event: RunEvent) => replayPayloads.get(event);
+
+export function readEventHistory(
+  store: HistoryReader,
+  runId: string,
+  after: number,
+  limit: number,
+  replay = false,
+): RunEvent[] {
+  return store
+    .prepare('SELECT id,type,time,payload FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?')
+    .all(runId, after, limit)
+    .map((row) => {
+      const head = { id: Number(row.id), runId, time: Number(row.time), type: String(row.type) };
+      const payload = row.payload as string;
+      if (!replay || payload.length < 128 * 1024) return { ...head, data: JSON.parse(payload) };
+      let parsed: RunEvent['data'] | undefined;
+      const event = {
+        ...head,
+        get data() {
+          return (parsed ??= JSON.parse(payload));
+        },
+      };
+      replayPayloads.set(event, payload);
+      return event;
+    });
+}
 
 /** Bound payloads before materializing them; a single oversized event can still advance. */
 export function readReplayPage(
@@ -13,6 +41,7 @@ export function readReplayPage(
   after: number,
   limit: number,
   maxBytes: number,
+  native: boolean,
 ) {
   let count = 0;
   let bytes = 0;
@@ -34,5 +63,5 @@ export function readReplayPage(
       break;
     }
   }
-  return { events: count ? store.history(runId, after, count) : [], more };
+  return { events: count ? readEventHistory(store, runId, after, count, native) : [], more };
 }

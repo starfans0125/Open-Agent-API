@@ -53,7 +53,7 @@ export function openEventStream(
   let transportDone = false;
   let pendingChunks: string[] = [];
   let pendingBytes = 0;
-  let fragment: { buffer: Buffer; offset: number } | undefined;
+  let fragment: { buffer: Buffer; offset: number; release?: () => void } | undefined;
   let blocked = false;
   let flushScheduled = false;
   let watchdog: NodeJS.Timeout | undefined;
@@ -72,6 +72,7 @@ export function openEventStream(
   const discardWrites = () => {
     pendingChunks = [];
     pendingBytes = 0;
+    fragment?.release?.();
     fragment = undefined;
     blocked = false;
     raw.off('drain', resumeWrites);
@@ -104,7 +105,10 @@ export function openEventStream(
         const end = Math.min(offset + WRITE_CHUNK_BYTES, buffer.length);
         const part = buffer.subarray(offset, end);
         pendingBytes -= part.length;
-        fragment = end === buffer.length ? undefined : { buffer, offset: end };
+        if (end === buffer.length) {
+          fragment.release?.();
+          fragment = undefined;
+        } else fragment.offset = end;
         if (!raw.write(part)) backpressure();
       }
       if (finishing && !pendingBytes && !raw.writableEnded) raw.end();
@@ -203,6 +207,21 @@ export function openEventStream(
     }
     return !closed;
   };
+  const writeEncoded = (load: () => { buffer: Buffer; release: () => void } | undefined) => {
+    if (closed) return false;
+    // Only take a shared frame when it can enter the queue without copying or overtaking text.
+    if (pendingBytes) return undefined;
+    if (backlog() > bufferedBytes) {
+      abortClose();
+      return false;
+    }
+    const frame = load();
+    if (!frame) return undefined;
+    pendingBytes = frame.buffer.length;
+    fragment = { buffer: frame.buffer, offset: 0, release: frame.release };
+    flush();
+    return !closed;
+  };
 
   const stopAuthorization = observeAuthorization(auth, req, revoke);
   const heartbeatFrame =
@@ -269,6 +288,7 @@ export function openEventStream(
 
   return {
     write,
+    writeEncoded,
     close,
     backlog,
     drained,
