@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { processLocale } from '../core/locale.js';
 import { Fault } from '../core/util.js';
 import { validateEndpoint } from '../config/config.js';
+import { MAX_SKILL_EXPORT_FILE_BYTES } from '../core/skill-files.js';
 export type RequestOptions = {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -64,6 +65,23 @@ export class GatewayClient {
         undefined,
         options,
         maxBytes,
+      )
+    ).bytes;
+  }
+  async skillFile(
+    agent: string,
+    version: string,
+    skill: string,
+    file: string,
+    options: RequestOptions = {},
+  ) {
+    return (
+      await this.fetchBytes(
+        'GET',
+        `/v1/catalog/skill/content?${new URLSearchParams({ agent, agent_version: version, skill, file })}`,
+        undefined,
+        options,
+        MAX_SKILL_EXPORT_FILE_BYTES,
       )
     ).bytes;
   }

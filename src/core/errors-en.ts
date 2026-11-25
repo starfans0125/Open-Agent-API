@@ -57,6 +57,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   schema_too_new: ['The data directory was written by a newer gateway version (at startup).'],
   // agent
   agent_not_found: ['The agent or the requested version does not exist.'],
+  skill_export_not_found: ['The current publication does not export this skill or file.'],
   agent_version_required: ['Paging further details requires the agent_version that was returned.'],
   ambiguous_model: ['Several routes use the same model name; specify the route ID.'],
   model_not_supported: ['The selected model is not supported by this agent or backend (the task was not sent).'],

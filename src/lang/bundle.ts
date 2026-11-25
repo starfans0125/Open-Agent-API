@@ -12,6 +12,7 @@ import { canonical, Fault, readBounded, relativeName, sha, writePrivate } from '
 import { JsonSchemas } from '../core/schemas.js';
 import { compileOaaLang } from './lang.js';
 import { validateWorkflows } from './graph.js';
+import { validateSkillExports } from './skill-exports.js';
 import { builtin, builtinNames, type BuiltinToolName } from '../core/builtins.js';
 
 export { builtin } from '../core/builtins.js';
@@ -90,6 +91,7 @@ export function validateBundle(raw: unknown): AgentBundle {
   const { digest, ...content } = bundle;
   if (sha(canonical(content)) !== digest)
     throw new Fault('bundle_integrity', 'Bundle manifest digest does not match.');
+  validateSkillExports(bundle, assertPublishableMetadata);
   for (const tool of bundle.agent.tools) schemas.compile(tool.capability.inputSchema);
   if (bundle.agent.workflows?.length) {
     validateWorkflows(bundle.agent, { schemas });

@@ -4,6 +4,7 @@ import type { Store } from '../store/store.js';
 import type { Catalog } from './catalog.js';
 import { textPrefix } from '../store/inspection.js';
 import { Fault, canonical, sha } from '../core/util.js';
+import { exportedSkillName } from '../core/skill-files.js';
 
 export const directoryQuery = z
   .object({
@@ -22,6 +23,7 @@ export const definitionQuery = z.object({
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
 });
+export const skillExportQuery = definitionQuery.extend({ skill: exportedSkillName }).strict();
 export const inspectionQuery = definitionQuery
   .extend({
     section: z.enum(['overview', 'routes', 'tools', 'skills']).default('overview'),
@@ -126,7 +128,7 @@ export function publicMetadata(agent: AgentDefinition, digest: string) {
       required: tool.required === true,
       ...tool.capability,
     })),
-    skills: agent.skills,
+    skills: agent.skills.map(({ name, description, path }) => ({ name, description, path })),
   };
 }
 export function inspectAgent(

@@ -116,6 +116,7 @@ const ROWS: Row[] = [
   ['schema_too_new', 409, 'request', _, '数据目录来自更新版本的网关（启动时）'],
   // agent
   ['agent_not_found', 404, 'agent', _, '智能体或指定版本不存在'],
+  ['skill_export_not_found', 404, 'agent', _, '当前发布未导出该技能或文件'],
   ['agent_version_required', 400, 'agent', _, '后续详情分页需要带上返回的 agent_version'],
   ['ambiguous_model', 400, 'agent', _, '多条路由使用同一模型名，请指定路由 ID'],
   ['model_not_supported', 400, 'agent', _, '所选模型不受该智能体/后端支持（未发送任务）'],

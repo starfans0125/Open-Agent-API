@@ -285,6 +285,12 @@ Every detail page links to `metadata_uri` and an authenticated `metadata_url`. `
 
 MCP `oaa_list_agents` uses the bounded summary endpoint; `oaa_inspect_agent` exposes the detail sections. Read its `oaa://agents/{encoded_agent}/versions/{digest}` resource only when full descriptions or schemas are needed. MCP resource reads are capped at 4 MiB and fail explicitly without clipping; larger metadata uses authenticated HTTP or `oaa agent AGENT --agent-version DIGEST --out NEW_FILE`. CLI downloads are private and never overwrite existing files. `oaa agents` and `oaa agent AGENT --section routes` expose the same pages.
 
+### Read exported skill files
+
+Skills remain metadata-only in discovery. To make a bundle skill readable, add `"exportFiles": []` to its skill declaration for `SKILL.md` only, or explicitly list extra files such as `"exportFiles": ["references/guide.md"]`. Paths are relative to the skill directory; files must already be included in the bundle. The entry point must be `<skill-name>/SKILL.md` with matching YAML name and a description. Up to 32 files (including the entry point), each at most 512 KiB, may be exported per skill. Omitting the field exports no bytes, including for skills imported with `--skill`.
+
+`GET /v1/catalog/skill?agent=AGENT&skill=NAME` and MCP `oaa_inspect_skill` resolve the current publication and return file paths, sizes, and SHA-256 digests. Use the returned MCP resource links or `GET /v1/catalog/skill/content?agent=AGENT&skill=NAME&agent_version=DIGEST&file=SKILL.md`. Both operations require the agent grant and `read` and `files` scopes (or admin). Content reads require an exact version. Once a different version is published, old resource links return 404; they never load the new version. The bridge does not load or execute skills, and a digest match does not confer trust or permissions. This is an OAA MCP tool and resource contract, not an advertisement of the SEP-2640 Skills extension.
+
 Summary discovery seeds a lightweight publication-only notification cursor. It does not scan all runtimes to create that cursor; runtime observation starts when watched or refreshed through full discovery. Publication changes between listing and watching are still detected. The publication `revision`, immutable `agent_version` and ephemeral `catalog_cursor` are separate tokens with separate purposes; none grants access.
 
 ### Read-only route inspection
@@ -757,6 +763,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | code | HTTP | Meaning |
 | --- | --- | --- |
 | `agent_not_found` | 404 | The agent or the requested version does not exist |
+| `skill_export_not_found` | 404 | The current publication does not export this skill or file |
 | `agent_version_required` | 400 | Paging further details requires the returned agent_version |
 | `ambiguous_model` | 400 | Several routes use the same model name; specify the route ID |
 | `model_not_supported` | 400 | The selected model is not supported by this agent or backend (the task was not sent) |

@@ -5,6 +5,7 @@ import test from 'node:test';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { makeBundle } from '../src/lang/bundle.js';
+import { sha } from '../src/core/util.js';
 import { agent, setup, token } from './helpers.js';
 
 test('the CLI stdio bridge serves a 2026-07-28 client without advertising Skills', async () => {
@@ -17,7 +18,24 @@ test('the CLI stdio bridge serves a 2026-07-28 client without advertising Skills
   );
   const deadline = { timeout: 5_000 };
   try {
-    s.store.publish('owner', makeBundle(agent({ id: 'agent/protocol-fixture' })));
+    const skillText = '---\nname: fixture\ndescription: Protocol fixture.\n---\nRead only.\n';
+    const skillPath = 'skills/fixture/SKILL.md';
+    s.store.publish(
+      'owner',
+      makeBundle(
+        agent({
+          id: 'agent/protocol-fixture',
+          skills: [{ name: 'fixture', description: 'Fixture.', path: skillPath, exportFiles: [] }],
+        }),
+        [
+          {
+            path: skillPath,
+            content: Buffer.from(skillText).toString('base64'),
+            sha256: sha(skillText),
+          },
+        ],
+      ),
+    );
     const url = await s.listen();
     const tokenFile = path.join(s.dir, 'fixture.token');
     await writeFile(tokenFile, token, { mode: 0o600, flag: 'wx' });
@@ -39,6 +57,23 @@ test('the CLI stdio bridge serves a 2026-07-28 client without advertising Skills
     assert.equal(JSON.parse(first.text).protocol, 'oaa/1');
     assert.equal(resource.cacheScope, 'private');
     assert.equal(resource.ttlMs, 0);
+
+    const skill = await client.callTool(
+      {
+        name: 'oaa_inspect_skill',
+        arguments: { agent: 'agent/protocol-fixture', skill: 'fixture' },
+      },
+      deadline,
+    );
+    const link = skill.content?.find((part) => part.type === 'resource_link');
+    assert.ok(link && link.type === 'resource_link');
+    const selected = await client.readResource({ uri: link.uri }, deadline);
+    assert.equal(selected.cacheScope, 'private');
+    assert.equal(selected.ttlMs, 0);
+    const exported = selected.contents[0];
+    assert.ok(exported && 'text' in exported);
+    assert.equal(exported.text, skillText);
+    assert.equal(s.store.allRuns().length, 0);
 
     const invoke = await client.callTool(
       {

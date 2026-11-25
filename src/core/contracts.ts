@@ -7,6 +7,7 @@ import { orchestrationSchema, type OrchestrationState, type ModelMark } from './
 import type { ToolChoicePolicy } from './tool-choice.js';
 import type { TraceContext } from './trace-context.js';
 import type { SuspensionCheckpoint } from './suspension.js';
+import { skillDeclarationSchema } from './skill-files.js';
 export type { ModelMark } from './orchestration.js';
 export type { ToolChoicePolicy } from './tool-choice.js';
 export type { TraceContext, TraceView } from './trace-context.js';
@@ -120,10 +121,7 @@ export const agentSchema = z
     access: agentAccessSchema.optional(),
     orchestration: orchestrationSchema.optional(),
     tools: z.array(bindingSchema).max(100).default([]),
-    skills: z
-      .array(z.object({ name: key, description: z.string().max(4000), path: z.string() }).strict())
-      .max(100)
-      .default([]),
+    skills: z.array(skillDeclarationSchema(key)).max(100).default([]),
     limits: z
       .object({
         maxTurns: z.number().int().min(1).max(100).default(16),

@@ -1,4 +1,4 @@
-import { McpServer, ResourceTemplate, type ResourceLink } from '@modelcontextprotocol/server';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { adapterEnginePattern, nativeEngines } from '../config/agent-presets.js';
@@ -7,6 +7,8 @@ import { Fault, faultOf } from '../core/util.js';
 import { textPrefix } from '../store/inspection.js';
 import { metadataUri } from '../gateway/discovery.js';
 import { PRODUCT_VERSION } from '../core/version.js';
+import { registerMcpSkills } from './mcp-skills.js';
+import { wrapMcp as wrap } from './mcp-result.js';
 
 type ArtifactPage = {
   data: { id: string; filename: string; bytes: number; sha256: string }[];
@@ -35,42 +37,7 @@ const receipt = (r: Record<string, unknown>) => {
 
 export function createMcpBridge(client: GatewayClient): McpServer {
   const server = new McpServer({ name: 'open-agent-api-mcp-server', version: PRODUCT_VERSION });
-  const wrap = <T extends Record<string, unknown>>(
-    operation: () => Promise<T>,
-    resources?: (result: T) => ResourceLink[],
-  ) =>
-    operation()
-      .then((result) => {
-        const text = JSON.stringify(result);
-        if (Buffer.byteLength(text) <= 24000)
-          return {
-            structuredContent: result,
-            content: [{ type: 'text' as const, text }, ...(resources?.(result) ?? [])],
-          };
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                truncated: true,
-                preview: text.slice(0, 23000),
-                message: 'Fetch a specific response or use a smaller list limit.',
-              }),
-            },
-          ],
-        };
-      })
-      .catch((error) => ({
-        isError: true,
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({
-              error: { code: faultOf(error).code, message: faultOf(error).message },
-            }),
-          },
-        ],
-      }));
+  registerMcpSkills(server, client);
   server.registerTool(
     'oaa_preview_route',
     {

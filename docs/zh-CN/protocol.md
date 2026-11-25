@@ -295,6 +295,12 @@ MCP 把这个功能暴露为普通的只读工具 `oaa_watch_catalog`；它不�
 
 MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露详情各节。只有需要完整描述或 schema 时才读取它的 `oaa://agents/{encoded_agent}/versions/{digest}` 资源。MCP 资源读取上限 4 MiB，超过就明确失败而不截断；更大的元数据请走需鉴权的 HTTP，或 `oaa agent AGENT --agent-version DIGEST --out NEW_FILE`。命令行下载是私有的，从不覆盖已有文件。`oaa agents` 与 `oaa agent AGENT --section routes` 暴露同样的分页。
 
+### 读取已导出的技能文件
+
+目录仍只展示技能元数据。要开放技能文件读取，在能力包的技能声明中加入 `"exportFiles": []` 仅导出 `SKILL.md`，或显式列出附加文件，例如 `"exportFiles": ["references/guide.md"]`。路径相对技能目录，文件须已包含在能力包中。入口须为 `<技能名>/SKILL.md`，其 YAML 前置元数据应包含匹配的名称及描述。每个技能最多导出 32 个文件（含入口），每个不超过 512 KiB。省略字段即不导出文件，`--skill` 导入的技能也默认不导出。
+
+`GET /v1/catalog/skill?agent=AGENT&skill=NAME` 和 MCP `oaa_inspect_skill` 可解析当前发布，返回文件路径、大小和 SHA-256 摘要。通过 MCP 返回的资源链接或 `GET /v1/catalog/skill/content?agent=AGENT&skill=NAME&agent_version=DIGEST&file=SKILL.md` 读取。两者均要求智能体授权及 `read`、`files` scope（或 admin）。正文必须指定精确版本。发布不同版本后旧链接返回 404，不会返回新版内容。桥接不会加载或执行技能，摘要匹配也不等于信任或授权。这是 OAA 的 MCP 工具与资源接口，不声明支持 SEP-2640 Skills 扩展。
+
 摘要式发现会播下一个只含发布信息的轻量通知游标。它不会为了创建这个游标而扫描所有运行时；运行时观察要等到被监视或经完整发现刷新时才开始。列出与监视之间发生的发布变化仍然会被发现。发布 `revision`、不可变的 `agent_version` 与临时的 `catalog_cursor` 是三种分开的令牌，各有各的用途；都不授予访问权限。
 
 <a id="read-only-route-inspection"></a>
@@ -781,6 +787,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | code | HTTP | 含义 |
 | --- | --- | --- |
 | `agent_not_found` | 404 | 智能体或指定版本不存在 |
+| `skill_export_not_found` | 404 | 当前发布未导出该技能或文件 |
 | `agent_version_required` | 400 | 后续详情分页需要带上返回的 agent_version |
 | `ambiguous_model` | 400 | 多条路由使用同一模型名，请指定路由 ID |
 | `model_not_supported` | 400 | 所选模型不受该智能体/后端支持（未发送任务） |

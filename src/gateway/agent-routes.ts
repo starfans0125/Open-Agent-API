@@ -35,6 +35,7 @@ import {
 import { fromGoogleClient, geminiModelList } from './gemini.js';
 import { previewSchema } from './protocol.js';
 import { registerAgentModelRoutes } from './agent-model-routes.js';
+import { registerSkillRoutes } from './skill-routes.js';
 
 // 智能体目录与发布：/v1/models、/v1/agents、/v1/catalog/agent(s)、预览、三种发布入口、
 // OAA 语言编译与定义导出。从 gateway/server.ts 拆出，注册顺序与拆分前一致。
@@ -54,6 +55,7 @@ export type AgentRouteDeps = {
 
 export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps): void {
   registerAgentModelRoutes(app, deps);
+  registerSkillRoutes(app, deps.auth, deps.store);
   const { auth, config, store, kernel, hub, catalog, cachedAgents, providerKeyOf, auditPolicy } =
     deps;
   app.get('/v1/models', async (req) => {
