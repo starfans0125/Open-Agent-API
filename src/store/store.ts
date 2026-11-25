@@ -23,6 +23,7 @@ import {
   type SummaryRow,
 } from './run-snapshot.js';
 import { readRun } from './run-read.js';
+import { installRunStateIndexes, runPendingActions, runStepCounts } from './run-state-rows.js';
 import { inputPreview, textPrefix } from './inspection.js';
 import { Fault, noAgent, sha, readBounded } from '../core/util.js';
 import {
@@ -243,6 +244,7 @@ export class Store {
       installUploadBudget(this.db, !!options.cappedUploads);
       installArtifactOrigins(this.db);
       installApprovalIndexes(this.db);
+      installRunStateIndexes(this.db);
       indexRecoveryCandidates(this.db);
       if (version < 2) {
         for (const row of this.prepare('SELECT payload FROM runs ORDER BY rowid').all()) {
@@ -596,16 +598,8 @@ export class Store {
       row.head as string,
     ) as [string, number, number, Run['route'], Run['usage'], Run['error'], string | null];
     const output = this.output(runId);
-    const steps = Object.fromEntries(
-      this.prepare(
-        "SELECT json_extract(payload,'$.status') AS status,count(*) AS n FROM steps WHERE run_id=? GROUP BY status",
-      )
-        .all(runId)
-        .map((r) => [String(r.status), Number(r.n)]),
-    );
-    const pending = this.prepare(
-      "SELECT id,json_extract(payload,'$.kind') AS kind,json_extract(payload,'$.expiresAt') AS expires FROM approvals WHERE run_id=? AND json_extract(payload,'$.status')='pending' ORDER BY rowid LIMIT 6",
-    ).all(runId);
+    const steps = runStepCounts(this, runId);
+    const pending = runPendingActions(this, runId);
     return {
       id: runId,
       agent: identity.agentId,

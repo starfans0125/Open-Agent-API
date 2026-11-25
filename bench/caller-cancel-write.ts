@@ -4,19 +4,64 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { AbortableWait } from '../src/core/abortable-wait.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, setup, token, waitFor } from '../test/helpers.js';
+import type { ReadProbeReport } from './caller-cancel-read-probe.js';
 
 const count = 32;
-const { values } = parseArgs({ options: { 'argument-bytes': { type: 'string', default: '0' } } });
+const { values } = parseArgs({
+  options: {
+    'argument-bytes': { type: 'string', default: '0' },
+    'read-probe': { type: 'boolean' },
+  },
+});
 const argumentBytes = Number(values['argument-bytes']);
 assert.ok(Number.isSafeInteger(argumentBytes) && argumentBytes >= 0 && argumentBytes <= 256 * 1024);
+
+function readProbe(url: string) {
+  const worker = new Worker(new URL('./caller-cancel-read-probe.js', import.meta.url), {
+    workerData: { url, token },
+  });
+  const ready = Promise.withResolvers<void>();
+  const report = Promise.withResolvers<ReadProbeReport>();
+  const fail = (error: Error) => {
+    ready.reject(error);
+    report.reject(error);
+  };
+  void ready.promise.catch(() => {});
+  void report.promise.catch(() => {});
+  worker.on('message', (message: 'ready' | ReadProbeReport) => {
+    if (message === 'ready') ready.resolve();
+    else report.resolve(message);
+  });
+  worker.on('error', fail);
+  worker.on('exit', (code) => fail(new Error(`Read probe exited (${code})`)));
+  return { worker, ready: ready.promise, report: report.promise };
+}
+
+function summarizeReads(report: ReadProbeReport, start: number, end: number) {
+  const samples = report.samples.filter(({ at }) => at >= start && at <= end);
+  const successful = samples
+    .filter(({ ok }) => ok)
+    .map(({ ms }) => ms)
+    .sort((a, b) => a - b);
+  return {
+    count: samples.length,
+    failures: samples.length - successful.length,
+    missed_starts: report.missedStarts.filter((at) => at >= start && at <= end).length,
+    p95_ms: successful[Math.ceil(successful.length * 0.95) - 1] ?? null,
+    max_ms: successful.at(-1) ?? null,
+  };
+}
 async function trial(locked: boolean) {
   const s = await setup(undefined, { approvalTimeoutMs: 30_000 });
   const gate = path.join(s.dir, 'disconnect');
   const db = s.store.db;
   const exec = db.exec.bind(db);
   const other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+  let probe: ReturnType<typeof readProbe> | undefined;
   let touched = false,
     rows = 0,
     commits = 0,
@@ -79,6 +124,12 @@ async function trial(locked: boolean) {
     assert.equal(response.statusCode, 200, response.body);
     const run = String(response.headers['x-run-id']);
     await waitFor(() => s.store.approvals(run).length === count);
+    if (values['read-probe']) {
+      const base = await s.listen();
+      assert.equal(new URL(base).hostname, '127.0.0.1');
+      probe = readProbe(`${base}/v1/runs/${run}/state`);
+      await new AbortableWait(probe.ready).wait(AbortSignal.timeout(10_000));
+    }
 
     db.function('measure_abandonment', (bytes) => {
       rows++;
@@ -113,12 +164,14 @@ async function trial(locked: boolean) {
     });
     if (locked) other.exec('BEGIN IMMEDIATE');
     let start = performance.now();
+    let readStart = Date.now();
     await writeFile(gate, '');
     if (locked) {
       await waitFor(() => signals === count);
       assert.equal((await s.request('GET', '/health')).statusCode, 200);
       assert.equal(rows, 0);
       start = performance.now();
+      readStart = Date.now();
       other.exec('ROLLBACK');
     }
     await Promise.race([
@@ -130,13 +183,26 @@ async function trial(locked: boolean) {
     ]);
     assert.equal(rows, count);
     assert.equal(failed, count);
+    const measured = performance.now() - start;
+    const readEnd = Date.now();
+    probe?.worker.postMessage('stop');
     return {
-      measured_ms: performance.now() - start,
+      measured_ms: measured,
       abandonment_commits: commits,
       largest_batch_bytes: largestBatchBytes,
+      ...(probe
+        ? {
+            reads: summarizeReads(
+              await new AbortableWait(probe.report).wait(AbortSignal.timeout(10_000)),
+              readStart,
+              readEnd,
+            ),
+          }
+        : {}),
     };
   } finally {
     db.exec = exec;
+    await probe?.worker.terminate();
     if (other.isTransaction) other.exec('ROLLBACK');
     other.close();
     await s.cleanup();

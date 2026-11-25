@@ -1,4 +1,5 @@
 import type { Run } from '../core/contracts.js';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { checkAbort } from '../core/util.js';
 import { runActionScope } from '../store/action-writes.js';
 import { findPendingRelayRef, type PendingRelayRef } from '../store/approval-rows.js';
@@ -71,68 +72,65 @@ export async function abandonCallerTool(store: Store, run: Run, id: unknown, sig
   );
 }
 
-/** Coalesce ready cancellations from the same run without a timer or a new wire message. */
+/** Coalesce one run's ready cancellations, yielding only between writer transactions. */
 export function queueCallerAbandonments(store: Store, run: Run, signal: AbortSignal) {
   type Waiter = ReturnType<typeof Promise.withResolvers<void>>;
+  type Batch = [string, Waiter][];
+  type Group = { refs: PendingRelayRef[]; waiters: Waiter[]; bytes: number };
   const queued = new Map<string, Waiter>();
   let scheduled = false;
-  const flush = () => {
-    const batch: [string, Waiter][] = [];
-    for (const entry of queued) {
-      batch.push(entry);
-      queued.delete(entry[0]);
-      if (batch.length === MAX_BATCH) break;
-    }
-    scheduled = queued.size > 0;
-    if (scheduled) queueMicrotask(flush);
-    const failed = (error: unknown) => {
-      for (const [, waiter] of batch) waiter.reject(error);
-    };
-    const dispatch = () => {
+  const dispatch = async (batch: Batch) => {
+    const groups: Group[] = [];
+    const prepare = () => {
       store.terminalPublications.requireConfirmed(run.id);
       const planned = batch.map(([id, waiter]) => ({
         ref: findPendingRelayRef(store, run.id, run.owner, id),
         waiter,
       }));
-      let refs: PendingRelayRef[] = [];
-      let waiters: Waiter[] = [];
-      let bytes = 0;
-      const send = (actions: PendingRelayRef[], consumers: Waiter[]) => {
-        if (actions.length)
-          void abandonPending(store, run, actions, signal).then(
-            () => {
-              for (const waiter of consumers) waiter.resolve();
-            },
-            (error: unknown) => {
-              for (const waiter of consumers) waiter.reject(error);
-            },
-          );
-      };
+      let group: Group | undefined;
       for (const { ref, waiter } of planned) {
         if (!ref) {
           waiter.resolve();
           continue;
         }
-        if (refs.length && bytes + ref.payloadBytes > MAX_BATCH_BYTES) {
-          send(refs, waiters);
-          refs = [];
-          waiters = [];
-          bytes = 0;
+        if (!group || group.bytes + ref.payloadBytes > MAX_BATCH_BYTES) {
+          group = { refs: [], waiters: [], bytes: 0 };
+          groups.push(group);
         }
         // A previously accepted large action can always be cancelled on its own.
-        refs.push(ref);
-        waiters.push(waiter);
-        bytes += ref.payloadBytes;
+        group.refs.push(ref);
+        group.waiters.push(waiter);
+        group.bytes += ref.payloadBytes;
       }
-      send(refs, waiters);
     };
-    try {
-      void afterRegistration(store.terminalPublications, run.id, dispatch, true, signal)?.catch(
-        failed,
-      );
-    } catch (error) {
-      failed(error);
+    const ready = afterRegistration(store.terminalPublications, run.id, prepare, true, signal);
+    if (ready) await ready;
+    for (const [index, { refs, waiters }] of groups.entries()) {
+      if (index && !signal.aborted) await yieldTurn();
+      try {
+        await abandonPending(store, run, refs, signal);
+        for (const waiter of waiters) waiter.resolve();
+      } catch (error) {
+        for (const waiter of waiters) waiter.reject(error);
+      }
     }
+  };
+  const flush = async () => {
+    while (queued.size) {
+      const batch: Batch = [];
+      for (const entry of queued) {
+        batch.push(entry);
+        queued.delete(entry[0]);
+        if (batch.length === MAX_BATCH) break;
+      }
+      try {
+        await dispatch(batch);
+      } catch (error) {
+        for (const [, waiter] of batch) waiter.reject(error);
+      }
+      if (queued.size && !signal.aborted) await yieldTurn();
+    }
+    scheduled = false;
   };
   return (id: string): Promise<void> => {
     const prior = queued.get(id);
@@ -141,7 +139,7 @@ export function queueCallerAbandonments(store: Store, run: Run, signal: AbortSig
     queued.set(id, waiter);
     if (!scheduled) {
       scheduled = true;
-      queueMicrotask(flush);
+      queueMicrotask(() => void flush());
     }
     return waiter.promise;
   };

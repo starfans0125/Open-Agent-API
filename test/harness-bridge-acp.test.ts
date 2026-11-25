@@ -457,6 +457,7 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   const db = s.store.db;
   const exec = db.exec.bind(db);
   const groups: { count: number; bytes: number }[] = [];
+  const observed = Promise.withResolvers<{ pending: number; writing: boolean }>();
   let count = 0,
     bytes = 0;
   db.function('mark_cancel_bytes', (size) => {
@@ -471,12 +472,29 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   t.mock.method(db, 'exec', (sql: string) => {
     exec(sql);
     if (sql === 'COMMIT' || sql === 'ROLLBACK') {
-      if (sql === 'COMMIT' && count) groups.push({ count, bytes });
+      if (sql === 'COMMIT' && count) {
+        groups.push({ count, bytes });
+        if (groups.length === 1)
+          setImmediate(() => {
+            try {
+              observed.resolve({
+                pending: s.store.runState(id, 'owner').pending_actions.length,
+                writing: db.isTransaction,
+              });
+            } catch (error) {
+              observed.reject(error);
+            }
+          });
+      }
       bytes = count = 0;
     }
   });
   const abandon = queueCallerAbandonments(s.store, s.store.run(id), AbortSignal.timeout(10_000));
-  await Promise.all(actions.map((action) => abandon(String(action.detail.relay_call_id))));
+  const [between] = await Promise.all([
+    observed.promise,
+    Promise.all(actions.map((action) => abandon(String(action.detail.relay_call_id)))),
+  ]);
+  assert.deepEqual(between, { pending: 3, writing: false });
   assert.deepEqual(
     groups.map((group) => group.count),
     [2, 1, 1, 1],
