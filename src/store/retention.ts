@@ -28,6 +28,7 @@ import { isStagingArtifact } from './large-artifacts.js';
 import { PruneProfile, pruneChannel } from './prune-profile.js';
 import { pruneWrite } from './prune-write.js';
 import { prepareArtifactOrigins } from './artifact-origin.js';
+import { watchFileReferences } from './file-reference-clock.js';
 
 /**
  * Bumped whenever a prune deleted runs. Caches built from run summaries (the console's activity
@@ -165,7 +166,7 @@ function referencedFiles(db: DatabaseSync, dryIds: Set<string>, owner?: string):
   for (const field of ['fileIds', 'artifactIds'])
     for (const r of db
       .prepare(
-        `SELECT r.owner,r.id AS run,j.value AS file FROM runs r,
+        `SELECT r.owner,r.id AS run,j.value AS file FROM main.runs r,
       json_each(CASE WHEN json_valid(r.payload) THEN r.payload ELSE '{}' END,'$.${field}') j
       ${owner === undefined ? '' : 'WHERE r.owner=?'}`,
       )
@@ -176,7 +177,7 @@ function referencedFiles(db: DatabaseSync, dryIds: Set<string>, owner?: string):
     // Stage arguments and $ref inputs can name a file before any child run exists.
     for (const r of db
       .prepare(
-        `SELECT w.owner,j.atom AS file FROM workflow_executions w,json_tree(w.payload) j
+        `SELECT w.owner,j.atom AS file FROM main.workflow_executions w,json_tree(w.payload) j
       WHERE w.status IN ${RECOVERABLE_WORKFLOW_STATES} ${owner === undefined ? '' : 'AND w.owner=?'}
       AND j.type='text' AND (j.atom GLOB 'file_*' OR j.atom GLOB 'artifact_*')`,
       )
@@ -305,70 +306,66 @@ async function executePrune(
   );
   const upper = Number(db.prepare('SELECT max(rowid) AS n FROM files').get()?.n ?? 0);
   const runExists = db.prepare('SELECT 1 FROM runs WHERE id=?');
-  const revision = db.prepare(
-    'SELECT total_changes() AS local, data_version AS external FROM pragma_data_version',
-  );
-  revision.setReadBigInts(true);
-  const version = () => revision.get() as { local: bigint; external: bigint };
   let refs = new Set<string>(),
-    refsAt: ReturnType<typeof version> | undefined,
+    refsAt: string | undefined,
     position = 0;
-  while (position < upper) {
-    const scan = () => {
-      const started = performance.now();
-      const rows = filePage.all(
-        position,
-        upper,
-        ...(options.owner === undefined ? [] : [options.owner]),
-        batch,
-      );
-      position = rows.length ? Number(rows.at(-1)!.position) : upper;
-      const candidates = rows.filter((r) =>
-        r.run_id
-          ? dryIds.has(String(r.run_id)) || !runExists.get(String(r.run_id))
-          : Number(r.created) < cutoff,
-      );
-      if (candidates.length) {
-        const current = version();
-        if (refsAt?.local !== current.local || refsAt?.external !== current.external) {
-          refs = referencedFiles(db, dryIds, options.owner);
-          refsAt = current;
-        }
+  const clock =
+    upper > 0 ? watchFileReferences(db, hasTable(db, 'workflow_executions')) : undefined;
+  const scanFiles = () => {
+    const started = performance.now();
+    const rows = filePage.all(
+      position,
+      upper,
+      ...(options.owner === undefined ? [] : [options.owner]),
+      batch,
+    );
+    position = rows.length ? Number(rows.at(-1)!.position) : upper;
+    const candidates = rows.filter((r) =>
+      r.run_id
+        ? dryIds.has(String(r.run_id)) || !runExists.get(String(r.run_id))
+        : Number(r.created) < cutoff,
+    );
+    if (candidates.length) {
+      const current = clock?.read();
+      if (current === undefined || current !== refsAt) {
+        refs = referencedFiles(db, dryIds, options.owner);
+        refsAt = current;
       }
-      const doomed = candidates.filter((r) => !refs.has(`${r.owner}\0${r.id}`));
-      const ids = doomed.map((r) => String(r.id));
-      if (!dryRun && ids.length) {
-        if (
-          Number(
-            db
-              .prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`)
-              .run(...ids).changes,
-          ) !== ids.length
-        )
-          throw new Fault(
-            'persistence_failed',
-            'The maintenance batch did not delete all planned files.',
-            500,
-          );
-        refsAt = version();
-      }
-      profile?.add('files', started);
-      return { ids, bytes: doomed.reduce((n, r) => n + Number(r.bytes ?? 0), 0) };
-    };
-    const result = dryRun
-      ? scan()
-      : await pruneWrite(db, !!options.live, profile, scan, (_result, _held, receiptChanges) => {
-          // The receipt is our own write. Do not absorb an external change after COMMIT.
-          if (refsAt) refsAt.local += BigInt(receiptChanges);
-        });
-    report.files += result.ids.length;
-    report.file_bytes += result.bytes;
-    if (!dryRun) {
-      const started = performance.now();
-      for (const id of result.ids) await rm(path.join(root, 'files', id), { force: true });
-      profile?.add('unlink', started);
-      if (position < upper) await pause();
     }
+    const doomed = candidates.filter((r) => !refs.has(`${r.owner}\0${r.id}`));
+    const ids = doomed.map((r) => String(r.id));
+    if (!dryRun && ids.length) {
+      if (
+        Number(
+          db.prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
+            .changes,
+        ) !== ids.length
+      )
+        throw new Fault(
+          'persistence_failed',
+          'The maintenance batch did not delete all planned files.',
+          500,
+        );
+    }
+    profile?.add('files', started);
+    return { ids, bytes: doomed.reduce((n, r) => n + Number(r.bytes ?? 0), 0) };
+  };
+  try {
+    while (position < upper) {
+      const result = dryRun
+        ? scanFiles()
+        : await pruneWrite(db, !!options.live, profile, scanFiles);
+      report.files += result.ids.length;
+      report.file_bytes += result.bytes;
+      if (!dryRun) {
+        const started = performance.now();
+        for (const id of result.ids) await rm(path.join(root, 'files', id), { force: true });
+        profile?.add('unlink', started);
+        if (position < upper) await pause();
+      }
+    }
+  } finally {
+    clock?.close();
   }
   if (!dryRun && options.owner === undefined) {
     const t = performance.now();

@@ -12,7 +12,7 @@ export async function pruneWrite<T extends { ids: readonly string[] } | undefine
   live: boolean,
   profile: PruneProfile | undefined,
   mutate: () => T,
-  committed?: (value: T, heldMs: number, receiptChanges: number) => void,
+  committed?: (value: T, heldMs: number) => void,
 ) {
   const started = performance.now();
   const budget = live ? Number(db.prepare('PRAGMA busy_timeout').get()!.timeout) : 0;
@@ -36,14 +36,13 @@ export async function pruneWrite<T extends { ids: readonly string[] } | undefine
   }
   const held = performance.now();
   let value: T;
-  let receiptChanges = 0;
   try {
     value = mutate();
     // Keep one receipt in the same SQLite transaction as the deletes. A missing target row
     // or differently numbered receipt cannot prove which batch committed.
     const receipt = value?.ids.length ? randomUUID() : undefined;
     if (receipt) {
-      receiptChanges = Number(
+      const receiptChanges = Number(
         db
           .prepare(
             'INSERT INTO retention_batch_receipt(slot,receipt) VALUES(1,?) ' +
@@ -76,7 +75,7 @@ export async function pruneWrite<T extends { ids: readonly string[] } | undefine
     }
     throw error;
   }
-  committed?.(value, performance.now() - held, receiptChanges);
+  committed?.(value, performance.now() - held);
   return value;
 }
 

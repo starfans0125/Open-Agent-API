@@ -569,8 +569,11 @@ A nonempty deletion batch writes a receipt in the same transaction. If the commi
 is lost, only the matching stored receipt lets the gateway publish the change, count the batch
 or unlink its blobs. Otherwise it reports `409 effect_outcome_unknown` and stops the sweep;
 earlier confirmed batches are not undone. It never reruns the uncertain delete.
-File pruning ignores its own receipt writes when tracking cached references, but still rechecks
-references when another writer has changed the database.
+During the file sweep, local run and workflow writes advance a reference revision in the same
+database transaction. A rollback does not advance it.
+Local receipts and unrelated accounting writes do not. Other connections still invalidate it
+via SQLite's data version. If the temporary tracker is unavailable or the schema changes, the
+sweep checks references again instead of trusting its cache.
 
 `node dist/bench/prune-candidates.js` measures candidate-query time on a temporary database
 with a large retained prefix ahead of expired rows. It does not invoke a model.

@@ -154,8 +154,7 @@ export function uploadUsage(
       )
       .get(scope);
     if (hit) {
-      // Only a cache fill advances the clock. Repeated hits without admission pressure
-      // do not write to TEMP or invalidate retention's total_changes() observation.
+      // Leave steady hits read-only until enough other scopes have advanced the clock.
       if (hit.refresh)
         store
           .prepare(

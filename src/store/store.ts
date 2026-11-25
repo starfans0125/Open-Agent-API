@@ -226,6 +226,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS agents (owner TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL REFERENCES bundles(digest), PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, idem TEXT, fingerprint TEXT, subject TEXT, UNIQUE(owner,idem));
       CREATE TABLE IF NOT EXISTS retention_batch_receipt (slot INTEGER PRIMARY KEY CHECK(slot=1), receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS retention_reference_revision (slot INTEGER PRIMARY KEY CHECK(slot=1), revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO retention_reference_revision VALUES(1,0);
       CREATE UNIQUE INDEX IF NOT EXISTS active_session ON runs(owner,session_id) WHERE status IN ('queued','in_progress','requires_action');
       CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), type TEXT NOT NULL, time INTEGER NOT NULL, payload TEXT NOT NULL, wire_json INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS event_run ON events(run_id,id);

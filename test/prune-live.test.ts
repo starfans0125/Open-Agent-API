@@ -392,18 +392,23 @@ test('file pages recheck references committed by another connection between batc
   }
 });
 
-test('file batches do not reread references just because they wrote their own receipt', async (t) => {
+test('file batches ignore receipts, unrelated local writes and rolled-back reference updates', async (t) => {
   const s = await setup();
   try {
     const db = s.store.db;
-    for (let i = 0; i < 4; i++) await s.store.addFile('owner', 'fixture-' + i, Buffer.from('old'));
+    s.store.publish('owner', makeBundle(agent()));
+    const kept = await finished(s);
+    const files: string[] = [];
+    for (let i = 0; i < 4; i++)
+      files.push((await s.store.addFile('owner', 'fixture-' + i, Buffer.from('old'))).id);
     db.prepare("UPDATE files SET payload=json_set(payload,'$.createdAt',?)").run(
       Date.now() - 120_000,
     );
+    db.exec('CREATE TABLE fixture_counter(n INTEGER); INSERT INTO fixture_counter VALUES(0);');
     const prepare = db.prepare.bind(db);
     let referenceReads = 0;
     t.mock.method(db, 'prepare', (sql: string) => {
-      if (sql.includes('SELECT r.owner,r.id AS run,j.value AS file FROM runs r')) referenceReads++;
+      if (sql.includes('SELECT r.owner,r.id AS run,j.value AS file')) referenceReads++;
       return prepare(sql);
     });
     assert.equal(
@@ -413,15 +418,89 @@ test('file batches do not reread references just because they wrote their own re
           owner: 'owner',
           batchSize: 1,
           live: true,
+          pause: async () => {
+            prepare('UPDATE fixture_counter SET n=n+1').run();
+            db.exec('BEGIN IMMEDIATE');
+            prepare(
+              "UPDATE runs SET payload=json_set(payload,'$.fileIds',json_array(?)) WHERE id=?",
+            ).run(files.at(-1)!, kept);
+            db.exec('ROLLBACK');
+          },
         })
       ).files,
       4,
     );
     assert.equal(referenceReads, 2, 'one scan for inputs and one for artifacts');
+    assert.equal(
+      prepare(
+        "SELECT count(*) AS n FROM sqlite_temp_schema WHERE name GLOB 'oaa_prune_refs_*'",
+      ).get()?.n,
+      0,
+    );
   } finally {
     await s.cleanup();
   }
 });
+
+for (const source of ['run', 'workflow', 'missing trigger'] as const)
+  test(`file batches preserve references written on their own connection: ${source}`, async () => {
+    const s = await setup();
+    try {
+      const db = s.store.db;
+      s.store.publish('owner', makeBundle(agent()));
+      const kept = await finished(s);
+      const first = await s.store.addFile('owner', 'discard.txt', Buffer.from('discard')),
+        last = await s.store.addFile('owner', 'keep.txt', Buffer.from('keep'));
+      db.prepare("UPDATE files SET payload=json_set(payload,'$.createdAt',?)").run(
+        Date.now() - 120_000,
+      );
+      const exists = db.prepare('SELECT 1 FROM files WHERE id=?');
+      let changed = false;
+      const result = await prune(s.store, {
+        olderThanMs: 60_000,
+        batchSize: 1,
+        live: true,
+        owner: 'owner',
+        pause: async () => {
+          if (changed || exists.get(first.id)) return;
+          changed = true;
+          if (source === 'workflow') {
+            db.prepare(
+              'INSERT INTO workflow_executions(id,owner,subject,status,payload,created_at) VALUES(?,?,?,?,?,?)',
+            ).run(
+              'fixture-workflow',
+              'owner',
+              'owner',
+              'queued',
+              JSON.stringify({ input: { file: last.id } }),
+              Date.now(),
+            );
+          } else {
+            if (source === 'missing trigger') {
+              const trigger = String(
+                db
+                  .prepare(
+                    "SELECT name FROM sqlite_temp_schema WHERE type='trigger' AND name GLOB 'oaa_prune_refs_*_runs_UPDATE'",
+                  )
+                  .get()!.name,
+              );
+              assert.match(trigger, /^oaa_prune_refs_[a-f0-9]+_runs_UPDATE$/);
+              db.exec(`DROP TRIGGER temp.${trigger}`);
+            }
+            db.prepare(
+              "UPDATE runs SET payload=json_set(payload,'$.artifactIds',json_array(?)) WHERE id=?",
+            ).run(last.id, kept);
+          }
+        },
+      });
+      assert.equal(changed, true);
+      assert.equal(result.files, 1);
+      assert.ok(exists.get(last.id));
+      assert.equal((await s.request('GET', `/v1/files/${last.id}/content`)).body, 'keep');
+    } finally {
+      await s.cleanup();
+    }
+  });
 
 test('a rejected manual prune releases the maintenance queue without an orphan rejection', async () => {
   const s = await setup();
