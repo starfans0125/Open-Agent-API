@@ -363,6 +363,108 @@ test('ACP cancels choices a binary approval cannot express and never returns an 
   }
 });
 
+test('ACP refuses incomplete and oversized permission evidence before it can be approved', async (t) => {
+  for (const [mode, reason] of [
+    ['permission-hidden', 'invalid_permission_detail'],
+    ['permission-too-large', 'detail_too_large'],
+    ['permission-missing', 'permission_evidence_missing'],
+  ] as const)
+    await t.test(mode, async () => {
+      const dir = await tempDir();
+      try {
+        const r = recorder(() => assert.fail('Unsafe evidence must never reach the owner'));
+        await assert.rejects(
+          runAcp(
+            acpAgent(),
+            acpWorker(dir, mode),
+            dir,
+            'write it',
+            AbortSignal.timeout(15_000),
+            r.emit,
+            undefined,
+            fast,
+          ),
+          code('permission_denied'),
+        );
+        assert.ok(r.events.some((e) => e.type === 'progress' && e.data.reason === reason));
+        assert.ok((await fixtureLog(dir)).includes('permission:selected:no'));
+        assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+});
+
+test('ACP does not apply an owner decision after the tool call evidence changes', async () => {
+  const dir = await tempDir();
+  try {
+    const r = recorder();
+    await assert.rejects(
+      runAcp(
+        acpAgent(),
+        acpWorker(dir, 'permission-changed'),
+        dir,
+        'write it',
+        AbortSignal.timeout(15_000),
+        async (event) => {
+          await r.emit(event);
+          if (event.type !== 'approval') return;
+          assert.deepEqual(event.data.locations, ['outputs/approved.txt']);
+          await waitFor(() =>
+            r.events.some((e) => e.type === 'progress' && e.data.status === 'in_progress'),
+          );
+          return { decision: 'approve' };
+        },
+        undefined,
+        fast,
+      ),
+      code('permission_denied'),
+    );
+    assert.ok(
+      r.events.some(
+        (e) => e.type === 'progress' && e.data.reason === 'permission_evidence_changed',
+      ),
+    );
+    assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP invalidates an approval when a second permission for the same call is already pending', async () => {
+  const dir = await tempDir();
+  try {
+    const r = recorder();
+    await assert.rejects(
+      runAcp(
+        acpAgent(),
+        acpWorker(dir, 'permission-inflight-duplicate'),
+        dir,
+        'write it',
+        AbortSignal.timeout(15_000),
+        async (event) => {
+          await r.emit(event);
+          if (event.type !== 'approval') return;
+          await waitFor(() =>
+            r.events.some(
+              (e) => e.type === 'progress' && e.data.reason === 'permission_already_pending',
+            ),
+          );
+          return { decision: 'approve' };
+        },
+        undefined,
+        fast,
+      ),
+      code('permission_denied'),
+    );
+    assert.equal(r.events.filter((e) => e.type === 'approval').length, 1);
+    assert.ok((await fixtureLog(dir)).includes('duplicate-permission:cancelled'));
+    assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('ACP cancellation sends session/cancel and waits for the agent acknowledgement', async () => {
   const dir = await tempDir();
   try {
@@ -958,7 +1060,7 @@ test('gateway ACP approvals reach the owner, and approved outputs become artifac
       const entry = () => ({
         transport: 'acp' as const,
         command: process.execPath,
-        args: [fixture, 'permission'],
+        args: [fixture, 'permission-evidence'],
         enabled: true,
         preset: 'cline',
       });
@@ -985,6 +1087,18 @@ test('gateway ACP approvals reach the owner, and approved outputs become artifac
       assert.equal(approval.kind, 'native');
       assert.equal(approval.detail.native, 'acp');
       assert.equal(approval.detail.title, 'Write outputs/approved.txt');
+      const expectedPath = `fixture/${'a'.repeat(1100)}/tail.txt`;
+      const actions = (await s.request('GET', `/v1/runs/${run.id}/actions`)).json().data;
+      assert.equal(actions[0].detail.truncated, false);
+      const exposed = JSON.parse(actions[0].detail.preview);
+      assert.equal(exposed.input.path, expectedPath);
+      assert.equal(exposed.locations.length, 22);
+      assert.equal(exposed.locations[21], expectedPath);
+      assert.deepEqual(exposed.location_lines, [{ index: 21, line: 7 }]);
+      assert.equal(exposed.name, 'fixture_write');
+      assert.deepEqual(exposed.content, [
+        { type: 'diff', path: expectedPath, oldText: '', newText: 'fixture' },
+      ]);
       const decided = await s.request('POST', `/v1/runs/${run.id}/actions/${approval.id}`, {
         decision,
       });

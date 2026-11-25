@@ -39,17 +39,19 @@ npm run oaa -- quickstart
 
 ### 方式 A：发布电脑上已装好的编程智能体（推荐）
 
-如果你的电脑上已经安装并登录了 **Codex CLI**、**Claude Code**、**Antigravity** 或 **Qoder CLI** 等工具，不需要重新配置模型密钥，直接把它们包装成标准 API：
+如果你的电脑上已经安装并登录了 **Codex CLI**、**Claude Code** 或 **Qoder CLI**，并且帐号允许这种接入方式，就能把它们接成标准 API，无需重新配置模型密钥：
 
 - **在控制台操作**：
   1. 如果是命令行启动的网关，先在左侧 **「执行机器」** 页把检测到的本机引擎开关打开（桌面应用首次启动会自动开启已安装的引擎）。
-  2. 点击右上角 **「+ 发布智能体」**，选择对应引擎（例如 `Antigravity` 或 `Codex`），调用名会自动填为 `agent/antigravity` 或 `agent/codex`，点击 **「发布」**。
+  2. 点击右上角 **「+ 发布智能体」**，选择对应引擎（例如 `Codex`），保留或修改调用名（例如 `agent/codex`），点击 **「发布」**。
 - **用命令行一步完成**：
 
   ```bash
-  # 自动检测安装状态、在网关启用并发布为 agent/codex（也可填 claude、agy、qoder 等）
+  # 自动检测安装状态、在网关启用并发布为 agent/codex
   npm run oaa -- connect codex
   ```
+
+接入 Antigravity 前，先看[帐号及协议边界](adapters.md#antigravity-协议核实)。Google 不支持在消费级方案中由第三方应用封装 `agy`。如果需要 Gemini，请用方案 B 和适用的 Gemini API 密钥。
 
 ### 方式 B：接入本地模型或云端 API（内置内核智能体）
 

@@ -14,6 +14,7 @@ import { unavailableReason } from '../fabric/runnability.js';
 import { isNativeEngine } from '../config/agent-presets.js';
 import { exposureHint } from '../config/security-profile.js';
 import { GatewayClient } from './client.js';
+import { antigravityEngine, antigravityNotice } from './antigravity-notice.js';
 import { resolveEndpoint, type ConnectionFlags, type Endpoint } from './connection.js';
 import { clip, humanBytes, humanDuration, stdoutLine, table, type Out } from './term.js';
 
@@ -394,7 +395,9 @@ export function renderStatus(
   if (r.detected?.length) {
     lines.push('', t('本机检测到、还没接入', 'Detected on this machine, not connected'));
     for (const d of r.detected)
-      lines.push(`  ${d.name}: ${prefix} ${d.connect.replace(/^oaa /, '')}`);
+      lines.push(
+        `  ${d.name}: ${antigravityEngine(d.engine) ? pick(antigravityNotice, locale) : `${prefix} ${d.connect.replace(/^oaa /, '')}`}`,
+      );
   }
   lines.push('');
   if (r.tasks)

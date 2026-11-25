@@ -4,6 +4,8 @@
  * 只是命名，不是配置：数值与引入前完全一致，改动任何一项都会改变线上行为，需要单独评审。
  * 报错文案仍写在各自的抛出处，须与这里的数值一致（例如上下文上限的文案写的是 2 MB（2,000,000 字节））。
  */
+export const ACTION_PREVIEW_BYTES = 8000;
+
 export const LIMITS = {
   /** 每个 owner 同时未完成的请求数（kernel：超出报 concurrency_limit）。 */
   ownerActiveRuns: 32,

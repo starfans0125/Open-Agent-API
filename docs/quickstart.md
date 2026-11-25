@@ -39,17 +39,19 @@ Pick whichever path matches what you already have on your machine:
 
 ### Option A: Wrap a Coding CLI Already Installed on Your Machine (Recommended)
 
-If **Codex CLI**, **Claude Code**, **Antigravity**, or **Qoder CLI** is already installed and signed in locally, you can expose it as a standard API without re-entering any model credentials:
+If **Codex CLI**, **Claude Code**, or **Qoder CLI** is already installed and signed in locally, and your account permits this use, you can expose it as a standard API without re-entering model credentials:
 
 - **In the web console**:
   1. On a CLI-started gateway, open **Execution machines** in the sidebar and toggle on the detected local engine (the desktop app enables detected engines automatically on first launch).
-  2. Click **+ Publish agent** in the top bar, pick the engine (e.g. `Antigravity` or `Codex`), keep or customize the call name (`agent/antigravity`, `agent/codex`), and click **Publish**.
+  2. Click **+ Publish agent** in the top bar, pick your engine (e.g. `Codex`), keep or customize the call name (e.g. `agent/codex`), and click **Publish**.
 - **Or in one CLI command**:
 
   ```bash
   # Verifies installation, enables the engine locally, and publishes agent/codex
   npm run oaa -- connect codex
   ```
+
+For Antigravity, read the [account and protocol notes](adapters.md#antigravity-protocol-verification) first. Google does not support third-party wrappers around `agy` under consumer plans. For Gemini, see Option B and use an appropriate Gemini API key.
 
 ### Option B: Connect a Local Runner or Cloud Model Provider (Built-in Kernel Agent)
 

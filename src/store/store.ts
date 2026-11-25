@@ -12,7 +12,7 @@ import type {
 } from '../core/contracts.js';
 import { LEGACY_SUBJECT, terminal } from '../core/contracts.js';
 import { TIMELINE_EVENT_TYPES, type RunEventType } from '../core/events.js';
-import { LIMITS } from '../core/limits.js';
+import { ACTION_PREVIEW_BYTES, LIMITS } from '../core/limits.js';
 import {
   modelTimelineHead,
   saveSummary,
@@ -811,7 +811,7 @@ export class Store {
   }
   private previewJson(raw: unknown, bytes: unknown) {
     const original = String(raw ?? 'null');
-    let preview = textPrefix(original, 8000);
+    let preview = textPrefix(original, ACTION_PREVIEW_BYTES);
     const truncated = Buffer.byteLength(preview) < Number(bytes);
     if (!truncated) {
       const formatted = JSON.stringify(JSON.parse(preview), null, 2);
@@ -865,7 +865,7 @@ export class Store {
     );
     const rows = this.prepare(
       `SELECT id,json_extract(payload,'$.kind') AS kind,json_extract(payload,'$.stepId') AS step_id,json_extract(payload,'$.expiresAt') AS expires,
-      substr(json_quote(json_extract(payload,'$.detail')),1,8000) AS detail,length(CAST(json_quote(json_extract(payload,'$.detail')) AS BLOB)) AS detail_bytes
+      substr(json_quote(json_extract(payload,'$.detail')),1,${ACTION_PREVIEW_BYTES}) AS detail,length(CAST(json_quote(json_extract(payload,'$.detail')) AS BLOB)) AS detail_bytes
       FROM approvals WHERE ${where} ORDER BY rowid LIMIT ? OFFSET ?`,
     ).all(runId, owner, limit, offset);
     return {

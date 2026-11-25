@@ -27,12 +27,11 @@ import { callerToolPermission, openCallerRelay, type CallerRelay } from './calle
 import { PRODUCT_VERSION } from '../core/version.js';
 import { acpImageBlocks, type EngineImages } from './image-blocks.js';
 import { reasoningPrompt } from './reasoning-policy.js';
+import { acpApprovalDetail, AcpApprovalEvidence } from './acp-approval.js';
 
 export const ACP_PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = AGENT_IO_LIMITS.frameBytes;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
-/** Same order of magnitude as other native approvals, which carry full tool arguments. */
-const MAX_APPROVAL_DETAIL = AGENT_IO_LIMITS.approvalDetailChars;
 
 type Json = Record<string, unknown>;
 export type AcpTimings = {
@@ -398,6 +397,8 @@ export async function runAcp(
   const { report, drain } = acpDeliveries(emit, (error) => peer.fail(error));
   const progress = (data: Json) =>
     report({ type: 'progress', data: { native: 'acp', adapter: name, ...data } });
+  const approvalEvidence = new AcpApprovalEvidence();
+  const pendingPermissions = new Set<string>();
 
   const permission = async (params: Json): Promise<unknown> => {
     const cancelled = { outcome: { outcome: 'cancelled' } };
@@ -431,34 +432,32 @@ export async function runAcp(
     const allow = allowChoices[0];
     if (!allow) return refuse('no_allow_once_option');
     const call = record(params.toolCall);
+    const evidence = approvalEvidence.prepare(call);
+    if ('reason' in evidence) return refuse(evidence.reason);
+    if (pendingPermissions.has(evidence.id)) {
+      approvalEvidence.invalidate(evidence.id);
+      return refuse('permission_already_pending', false);
+    }
     // 桥接回合里中继提供的工具由调用方执行：直接允许一次，不再请 owner 审批（docs/harness.md）。
     const callerTool = callerToolPermission(call, clientTools?.map((t) => t.name) ?? []);
-    if (callerTool !== null) {
+    if (callerTool !== null && callerToolPermission(evidence.report, [callerTool]) === callerTool) {
       progress({ event: 'permission_auto_allowed', tool: callerTool });
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
-    const locations = (Array.isArray(call.locations) ? call.locations : [])
-      .slice(0, 20)
-      .map((item) => bounded(record(item).path, 1024))
-      .filter((item): item is string => item !== null);
-    const detail = {
-      native: 'acp',
-      adapter: name,
-      ...(adapter.preset ? { preset: adapter.preset } : {}),
-      tool_call_id: bounded(call.toolCallId, 160),
-      title: bounded(call.title, 240) ?? pick(ACP_TEXT.approvalTitle),
-      kind: bounded(call.kind, 40),
-      input: call.rawInput ?? null,
-      locations,
-      options: options
-        .filter((o) => o.kind === 'allow_once' || o.kind === 'reject_once')
-        .map((o) => ({ kind: o.kind, name: bounded(o.name, 160) })),
-    };
-    // Never obtain an approval for content the owner cannot see in full.
-    if (JSON.stringify(detail).length > MAX_APPROVAL_DETAIL) return refuse('detail_too_large');
+    const approval = acpApprovalDetail(
+      evidence.id,
+      evidence.report,
+      options,
+      name,
+      adapter.preset,
+      pick(ACP_TEXT.approvalTitle),
+    );
+    if ('reason' in approval) return refuse(approval.reason);
+    const stillCurrent = approvalEvidence.watch(evidence.id, evidence.report);
     let answer: Record<string, unknown> | void;
+    pendingPermissions.add(evidence.id);
     try {
-      answer = await emit({ type: 'approval', data: detail });
+      answer = await emit({ type: 'approval', data: approval.detail });
     } catch (error) {
       denied++;
       if (!signal.aborted)
@@ -466,8 +465,11 @@ export async function runAcp(
           error instanceof Error ? error : new Fault('approval_failed', String(error), 500),
         );
       return cancelled;
+    } finally {
+      pendingPermissions.delete(evidence.id);
     }
     if (phase !== 'prompting' || signal.aborted) return cancelled;
+    if (!stillCurrent()) return refuse('permission_evidence_changed');
     if (answer?.decision === 'approve')
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     return refuse('owner_denied');
@@ -508,6 +510,7 @@ export async function runAcp(
         if (!thinking) progress({ event: 'thinking' });
         thinking = true;
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+        approvalEvidence.observe(update);
         const id = bounded(update.toolCallId, 160) ?? '';
         const status =
           typeof update.status === 'string' ? update.status : (toolStatus.get(id) ?? 'pending');

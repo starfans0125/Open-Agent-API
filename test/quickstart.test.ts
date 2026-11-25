@@ -91,6 +91,7 @@ test('quickstart: next steps name installed agents, otherwise built-in agent wit
   const bin = await mkdtemp(path.join(os.tmpdir(), 'oaa-qs-next-'));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const codex = await fakeExecutable(bin, 'codex');
+  const agy = await fakeExecutable(bin, 'agy');
   const p = {
     url: 'http://127.0.0.1:1',
     adminFile: '/a',
@@ -103,11 +104,20 @@ test('quickstart: next steps name installed agents, otherwise built-in agent wit
     localWorker: workerSchema.parse({
       nodeId: 'local',
       dataDir: bin,
-      native: { codex: { executable: codex, enabled: false } },
+      native: {
+        codex: { executable: codex, enabled: false },
+        antigravity: { executable: agy, enabled: true },
+      },
     }),
   };
   const found = nextSteps(withCodex, p).join('\n');
   assert.match(found, /^  oaa connect codex    \# /m);
+  assert.doesNotMatch(found, /oaa connect agy/);
+  assert.match(found, /Antigravity: .*消费级方案.*https:\/\/antigravity\.google\/docs\/faq/);
+  assert.match(
+    nextSteps(withCodex, { ...p, t: (_zh, en) => en }).join('\n'),
+    /Antigravity: .*consumer plans/,
+  );
   assert.doesNotMatch(found, /curl|publish-native/);
   const none = nextSteps(
     { localWorker: workerSchema.parse({ nodeId: 'local', dataDir: bin }) },

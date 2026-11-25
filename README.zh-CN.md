@@ -34,7 +34,7 @@
 <p align="center">
   <img src="docs/assets/demo-light.gif" width="830" height="525" alt="端到端接入演示（浅色模式）：在控制台一键发布本机 Antigravity 智能体、签发专属 API 密钥，并用官方 OpenAI SDK 发起流式任务调用、实时同步任务时间线" />
   <br />
-  <sub>浅色模式完整流程演示：1. 发布本机智能体（<code>agent/antigravity</code>） → 2. 签发专属 <code>sk-oaa-…</code> 密钥 → 3. 用官方 OpenAI SDK 流式跑任务并在检查器查看耗时明细 · 详见 <a href="docs/zh-CN/quickstart.md">五分钟上手指南</a></sub>
+  <sub>网关流程录像：发布本机智能体、签发专属密钥，再通过官方 OpenAI SDK 流式调用。录像里的 Antigravity 仅用于演示协议，不代表帐号受支持。见 <a href="docs/zh-CN/quickstart.md">五分钟上手指南</a>。</sub>
 </p>
 
 ## 三十秒看懂
@@ -95,7 +95,7 @@ npm run build
 npm run oaa -- quickstart
 ```
 
-`quickstart` 依次做五件事，并逐步打印：初始化 `.oaa/`（已初始化则跳过）→ 在后台启动网关，只监听 `127.0.0.1`（已在运行则复用）→ 发布离线示例智能体 `agent/sample` → 生成一把调用方密钥，存为私有文件 `.oaa/keys/quickstart.key`（已有且有效则复用，密钥本身不打印）→ 用这把密钥真调一次并打印回答。最后给出 Base URL、`model`、一条可以直接粘贴运行的 curl、一段官方 OpenAI SDK 的最小代码，以及「接上你自己的智能体」的下一步：本机装了 codex、claude 或 agy 时，每个只给一行 `oaa connect codex` 这样的命令；都没有时给出内置智能体加模型密钥的写法。重复运行不会重复创建。
+`quickstart` 依次做五件事，并逐步打印：初始化 `.oaa/`（已初始化则跳过）→ 在后台启动网关，只监听 `127.0.0.1`（已在运行则复用）→ 发布离线示例智能体 `agent/sample` → 生成一把调用方密钥，存为私有文件 `.oaa/keys/quickstart.key`（已有且有效则复用，密钥本身不打印）→ 用这把密钥真调一次并打印回答。最后给出 Base URL、`model`、curl 和官方 OpenAI SDK 示例，以及接入本机 Codex、Claude 或为内置智能体配置模型的说明。重复运行不会重复创建。
 
 示例智能体是仓库里的 `examples/sample-agent.mjs`：**不调用任何模型、不联网、不花钱**，回答由固定规则生成，开头写明「这是 Open Agent API 的离线示例智能体」。它演示多步执行、一次工具调用，任务里写上「审批」时还会停下来等你批准（在控制台批准，或用调用方密钥调用 `POST /v1/runs/{id}/actions/{action}`），批准后同一个任务接着完成。
 
@@ -112,7 +112,9 @@ npm run oaa -- quickstart
 
 ### 接上你自己的智能体：`oaa connect`
 
-`npm run oaa -- connect codex`（或 `claude`、`agy`，以及 `oaa doctor` 列出的 ACP 智能体名）一步完成：检测它是否已安装 → 在本网关启用（只改本网关的记录，不改它自己的配置与登录）→ 发布为 `agent/codex`（已发布则跳过）→ 确认 quickstart 的密钥能调用它 → 打印 `model` 和一条可粘贴的 curl。connect **不会调用**这个智能体：第一次调用会使用它自己在这台机器上的登录状态与额度。没安装时会说明先安装并登录，再运行 quickstart 让网关识别它。
+`npm run oaa -- connect codex`（或 `claude`，以及 `oaa doctor` 列出且符合接入条件的 ACP 智能体）会检测安装、在本网关启用并发布、核对调用方密钥，然后打印 `model` 和 curl 示例。它不会调用智能体或更改其登录；第一次调用使用智能体自己的登录状态与额度。
+
+Google 不支持在消费级方案中由第三方应用封装 `agy`。检测成功或历史协议联调不代表帐号受支持，详见 [Antigravity 接入边界](docs/zh-CN/adapters.md#antigravity-协议核实)。要在 OAA 内使用 Gemini，请使用适用的 API 密钥配置内置 `gemini-api` 提供方，不要复用 Antigravity 登录。
 
 ### 给内置智能体接上模型：`oaa connect <预设>`
 
@@ -120,7 +122,7 @@ npm run oaa -- quickstart
 
 ### 分步做
 
-要发布真正干活的智能体，需要本机装好并登录过的 Codex、Claude Code、Antigravity 或某个 ACP 智能体（`npm run oaa -- doctor` 会列出找到了哪些），或者一个模型提供方的 API Key（用来跑内置智能体）。下面是 `quickstart` 背后的分步做法：
+要发布真正执行任务的智能体，需要本机装好且符合接入条件的编程 CLI 或 ACP 智能体（`npm run oaa -- doctor` 会列出找到的工具），或为内置智能体配置模型提供方。下面是 `quickstart` 背后的分步做法：
 
 ```sh
 npm run oaa -- init                 # 生成 .oaa/config.json 与管理员密钥 .oaa/admin.token

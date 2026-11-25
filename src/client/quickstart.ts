@@ -16,6 +16,7 @@ import { Fault, executableExists } from '../core/util.js';
 import { whichSync } from '../core/which.js';
 import { makeBundle } from '../lang/bundle.js';
 import { GatewayClient } from './client.js';
+import { antigravityEngine, antigravityNotice } from './antigravity-notice.js';
 import { ensureQuickstartKey } from './provision-caller-key.js';
 import { gatewayUrl, healthPid, startDetached, stopDetachedGateway } from './onboarding.js';
 
@@ -351,9 +352,10 @@ export function nextSteps(
 ): string[] {
   const { t } = p;
   const lines = [t('接上你自己的智能体：', 'Connect your own agent:')];
-  const installed = Object.entries(config.localWorker?.native ?? {}).filter(
+  const detected = Object.entries(config.localWorker?.native ?? {}).filter(
     ([engine, b]) => engine in NATIVE_BINARIES && b && executableExists(b.executable),
   );
+  const installed = detected.filter(([engine]) => !antigravityEngine(engine));
   for (const [engine, backend] of installed)
     lines.push(
       t(
@@ -371,10 +373,12 @@ export function nextSteps(
   if (!installed.length)
     lines.push(
       t(
-        '  本机没有找到 codex、claude 或 agy。装好并登录其中任何一个后重新运行 quickstart，这里会给出对应命令。',
-        '  No codex, claude, or agy was found on this machine. Install and sign in to one of them, then rerun quickstart to get its commands here.',
+        '  本机没有找到 codex 或 claude。装好并登录其中任何一个后重新运行 quickstart，这里会给出对应命令。',
+        '  No codex or claude was found on this machine. Install and sign in to either, then rerun quickstart to get its command here.',
       ),
     );
+  if (detected.some(([engine]) => antigravityEngine(engine)))
+    lines.push(`  Antigravity: ${t(antigravityNotice.zh, antigravityNotice.en)}`);
   lines.push(
     t(
       '  或者给内置智能体接一个模型，发布为 agent/assistant（本地模型不需要密钥）：',

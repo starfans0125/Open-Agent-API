@@ -11,6 +11,7 @@ import { whichSync } from '../core/which.js';
 import { isNativeEngine } from '../config/agent-presets.js';
 import type { GatewayClient } from './client.js';
 import { provisionCallerKey } from './provision-caller-key.js';
+import { antigravityEngine, antigravityNotice } from './antigravity-notice.js';
 
 /** 常用别名：可执行文件名 → 引擎名。 */
 const ALIASES: Record<string, string> = { agy: 'antigravity', 'claude-code': 'claude' };
@@ -57,8 +58,9 @@ export async function connectAgent(client: GatewayClient, options: ConnectOption
   const t = (zh: string, en: string) => pick(bi(zh, en), locale);
   const out = options.out ?? ((line: string) => process.stdout.write(line + '\n'));
   if (!/^[A-Za-z0-9][A-Za-z0-9/_.-]{0,80}$/.test(options.name))
-    throw new Fault('arguments', 'connect needs an agent name such as codex, claude or agy.');
+    throw new Fault('arguments', 'connect needs an agent name such as codex or claude.');
   const engine = engineFor(options.name);
+  if (antigravityEngine(engine)) out(pick(antigravityNotice, locale));
   const short = engine.startsWith('adapter/') ? engine.slice('adapter/'.length) : engine;
   const agentId = `agent/${short}`;
 

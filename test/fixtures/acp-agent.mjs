@@ -180,9 +180,18 @@ async function prompt(id, params) {
     });
   }
   if (
-    ['permission', 'permission-always', 'permission-choices', 'permission-duplicate'].includes(
-      turnMode,
-    )
+    [
+      'permission',
+      'permission-always',
+      'permission-choices',
+      'permission-duplicate',
+      'permission-evidence',
+      'permission-changed',
+      'permission-hidden',
+      'permission-too-large',
+      'permission-missing',
+      'permission-inflight-duplicate',
+    ].includes(turnMode)
   ) {
     const toolCall = {
       toolCallId: 'call-1',
@@ -194,7 +203,20 @@ async function prompt(id, params) {
       rawInput: { path: 'outputs/approved.txt', content: 'approved' },
       locations: [{ path: 'outputs/approved.txt' }],
     };
-    update(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'pending' });
+    if (turnMode === 'permission-evidence') {
+      const longPath = `fixture/${'a'.repeat(1100)}/tail.txt`;
+      toolCall.locations = [
+        ...Array.from({ length: 21 }, (_, i) => ({ path: `fixture/${i}.txt` })),
+        { path: longPath, line: 7 },
+      ];
+      toolCall.rawInput.path = longPath;
+      toolCall.name = 'fixture_write';
+      toolCall.content = [{ type: 'diff', path: longPath, oldText: '', newText: 'fixture' }];
+    }
+    if (turnMode === 'permission-hidden') toolCall.locations.push({ path: null });
+    if (turnMode === 'permission-too-large') toolCall.rawInput.content = '\u4e2d'.repeat(3000);
+    if (turnMode !== 'permission-missing')
+      update(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'pending' });
     const options =
       turnMode === 'permission-always'
         ? [
@@ -215,7 +237,26 @@ async function prompt(id, params) {
                 : []),
             { optionId: 'no', name: 'Reject', kind: 'reject_once' },
           ];
-    const answer = await ask('session/request_permission', { sessionId, toolCall, options });
+    const pending = ask('session/request_permission', {
+      sessionId,
+      toolCall:
+        turnMode === 'permission-evidence' || turnMode === 'permission-missing'
+          ? { toolCallId: toolCall.toolCallId }
+          : toolCall,
+      options,
+    });
+    if (turnMode === 'permission-changed')
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: toolCall.toolCallId,
+        status: 'in_progress',
+        locations: [{ path: 'fixture/changed.txt' }],
+      });
+    if (turnMode === 'permission-inflight-duplicate') {
+      const repeated = await ask('session/request_permission', { sessionId, toolCall, options });
+      log(`duplicate-permission:${repeated.result?.outcome?.outcome}`);
+    }
+    const answer = await pending;
     const outcome = answer.result?.outcome;
     log(`permission:${outcome?.outcome}:${outcome?.optionId ?? ''}`);
     if (outcome?.outcome === 'selected' && outcome.optionId === 'once') {

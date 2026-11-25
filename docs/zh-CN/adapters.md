@@ -92,6 +92,7 @@ MCP 不提供批准/拒绝工具是有意的安全边界：调用方往往本身
 
 - **进度**：仍是 `tool.progress` 事件。只保留下表列出的白名单字段；字符串截断（`event` / `status` / `state` / `kind` 40 字符，`tool` 160，其余 240）；有限数字、布尔与 `null` 原样保留；数组（如 `entries`）至多 20 项且只保留其中的标量；其它类型（对象、非有限数字等）丢弃。最后加 `source: "agent"`，表示这条进度来自外部智能体的报告，用来与内核工具执行自身发出的 `tool.progress`（不带 `source`）区分；智能体自己送来的 `source` 字段会被覆盖。
 - **审批**：审批详情序列化后超过 256 KiB（262,144 字符）时不创建待审批项，直接向接入层回答拒绝，并记一条进度 `{ event: "permission_denied", reason: "approval_too_large" }`。与 `oaa/1-stream`、ACP 接入层原有的「过大则拒绝」一致；Claude、Codex 的审批带完整参数，从此也受这一上限约束。被拒绝的操作按各接入方式原有规则使本轮以 `permission_denied` 结束。
+- **ACP 审批依据**：同一提示回合中，网关合并该工具调用的已报告字段及更新，保留已上报的全部路径、行号、入参和内容。它们是智能体自报，不是对实际命令或宿主权限的独立验证。缺失、无效或过大的审批依据直接拒绝，不静默裁剪。ACP 的 owner 审批详情须能完整显示在现有的 8,000 字节序列化预览中；审批期间依据发生变化时，不返回 `allow_once`。现有审批策略与调用方工具路由仍是独立机制。
 - **发布时的审批策略（`approvals`）**：外部智能体的定义可带 `approvals: "auto"`（缺省 `ask`）。设为 `auto` 时，上一条的大小上限照旧先检查（超限仍拒绝）；之后不进入 `requires_action`、不等待，内核直接落一条 `status: "approved"`、`response: { auto: true }` 的审批记录，并发出 `approval.resolved`（`decision: "approve"`、`actor: "policy:auto"`），然后向接入层回答批准。运行一直是 `in_progress`，不产生 `run.requires_action`，各协议的流与「没有权限请求」时一致。适用于所有表中「运行中审批」为桥接的接入方式（Codex、Claude、ACP、`oaa/1-stream`）；不桥接审批的接入方式（Antigravity、A2A 等）不受影响。内核智能体写 `auto` 在校验阶段报错——内核工具的审批由工具声明的 `requiresApproval` 控制。执行等级、沙箱、BYOK 与节点授权的检查都不变（外部智能体仍要求调用方密钥具备 `host`）；桥接回合里对调用方工具的自动放行与本字段无关，两者并存。**风险**：自动批准等于让调用方以所有者在这台机器上的权限驱动这个智能体——它执行命令、修改文件前不再有人把关，调用方拿到的就是它直接执行的结果。只对你信任的调用方开放：给它单独发一把 API 密钥、把密钥限定到这一个智能体（`agents`），必要时用沙箱执行等级运行。
 - **事件回调失败**：任何接入方式发出的文本或进度事件被网关拒收（例如落盘失败）时，本轮以明确错误结束，不会成为未处理的 Promise 拒绝：进度落盘失败记为 `persistence_failed` 并中止运行（与文本增量相同）；执行节点上模型增量送不出去时，本轮以该错误结束。
 
@@ -428,6 +429,8 @@ worker 配置：
 
 ## Antigravity 协议核实
 
+**协议能接通，不代表帐号支持这种用法。** Google 的 [Antigravity FAQ](https://antigravity.google/docs/faq#can-i-use-antigravity-cli-headless-mode-in-third-party-coding-agents-or-automate-account-switching) 将 `agy -p` 定位为直接脚本及 CI 用途，消费级方案不支持由第三方智能体或应用封装。请查看 Google 的[服务条款](https://antigravity.google/terms)，核对你的帐号及具体入口是否支持预期用法。下文只记录历史联调，OAA 不验证方案资格，也不推定 ACP 或企业方案属于例外。只需要在 OAA 使用 Gemini 时，可用适用的 API 密钥配置内置 `gemini-api` 提供方，不复用 Antigravity 登录。
+
 内置适配器遵循官方的[无头 stream-JSON 约定](https://antigravity.google/docs/cli/headless/)：输入使用带 `message.content` 的 `event: "user"`，而不是 Claude 风格的 `type: "user"` 信封。它先等待 `init`，精确确认显式选择的模型，之后才发送任务。模型缺失或不一致时，在发送提示词之前就失败。拒绝与不成功的终止结果不会被「进程退出码为 0」掩盖。某个工具步骤的 `tool_info.error`（字符串，或按其 JSON 文本读取的对象）与 stderr 中的拒绝措辞（`soft-denied`、`permission … denied`、`requires approval`）相符时，本轮以 `permission_denied` 失败；其它工具错误视为智能体可以自行恢复的工具失败，由它自己的终止结果决定本轮，没有成功结果的一轮为 `native_incomplete`。已发布的约定没有规定 `tool_info.error` 的确切形状，也没有在真实的拒绝中观察到过；措辞规则偏保守。
 
 首轮会话的用量在三项提供方计数器都是有效的非负整数时记录。该 CLI 在文档里说明其用量是会话累计值，所以续接后的总数只作为观察到的原生状态保留，不当作每次调用的计费。不推算任何金额。
@@ -436,7 +439,7 @@ worker 配置：
 
 ### agy（Antigravity）的 ACP 入口：实测记录（2026-11-11）
 
-`agy acp` 是 Antigravity 命令行自带的 ACP stdio 服务（1.5.3 起可用）。把它配成 ACP 适配器即可发布，不需要额外安装：
+`agy acp` 是 Antigravity CLI 自带的 ACP stdio 服务（1.5.3 起可用）。下面是协议测试所用配置，不是面向消费级帐号的接入建议：
 
 ```json
 { "adapters": { "agy": { "transport": "acp", "command": "/path/to/agy", "args": ["acp"], "enabled": true } } }

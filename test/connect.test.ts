@@ -123,6 +123,19 @@ test('connect: enables, publishes, prepares a key, prints the call, never calls 
 test('connect: clear errors for a missing native agent and an unknown name', async (t) => {
   const { admin, dir } = await gatewayWithFixture(t);
   const keysDir = path.join(dir, 'keys');
+  const messages: string[] = [];
+  await assert.rejects(
+    connectAgent(admin, {
+      name: 'agy',
+      keysDir,
+      prefix: 'oaa',
+      locale: 'en',
+      pathEnv: '',
+      out: (line) => messages.push(line),
+    }),
+    { code: 'native_not_installed' },
+  );
+  assert.match(messages[0] ?? '', /consumer plans.*antigravity\.google\/docs\/faq/);
   await assert.rejects(
     connectAgent(admin, {
       name: 'codex',

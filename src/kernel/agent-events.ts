@@ -37,7 +37,7 @@ const PROGRESS_FIELDS: Record<string, number> = {
   reason: 240,
   entries: 240,
 };
-/** 数组字段（如 `entries`）保留的条数；与 ACP 审批详情里 `locations` 的条数一致。 */
+/** 进度事件数组字段（如 `entries`）保留的条数；审批详情有自己的完整性检查。 */
 const ARRAY_ITEMS = 20;
 
 const scalar = (value: unknown, max: number): unknown => {

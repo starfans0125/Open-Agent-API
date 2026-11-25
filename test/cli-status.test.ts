@@ -203,10 +203,15 @@ test('status: agents found on the machine but not connected are listed with thei
     url: 'http://127.0.0.1:8787',
     unavailable: {},
     agents: [],
-    detected: [{ name: 'Codex', engine: 'codex', connect: 'oaa connect codex' }],
+    detected: [
+      { name: 'Codex', engine: 'codex', connect: 'oaa connect codex' },
+      { name: 'Antigravity', engine: 'antigravity', connect: 'oaa connect agy' },
+    ],
   };
   const text = renderStatus(report, 'en').join('\n');
   assert.match(text, /Detected on this machine, not connected\n {2}Codex: oaa connect codex/);
+  assert.match(text, /Antigravity: .*consumer plans/);
+  assert.doesNotMatch(text, /oaa connect agy/);
 });
 
 test('status: shows the security profile, and warns when the gateway looks exposed while it is still local', () => {
