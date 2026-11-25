@@ -190,6 +190,9 @@ for (const mode of [
           assert.equal(s.auth.keyUsage(key).activeRuns, 1);
           const late = await s.request('GET', '/v1/responses/' + id);
           assert.equal(late.statusCode, 409);
+          const state = await s.request('GET', '/v1/runs/' + id + '/state');
+          assert.equal(state.statusCode, 409);
+          assert.equal(state.json().error.code, 'effect_outcome_unknown');
           const diagnostic = await s.request('GET', '/v1/runs/' + id);
           assert.equal(diagnostic.json().terminal_commit_confirmed, false);
           assert.equal((await s.request('GET', '/health')).statusCode, 200);

@@ -428,6 +428,42 @@ for (const rollback of [false, true])
       const returnError = await returnAck;
       if (returnError !== undefined) assert.equal(returnError, held);
       assert.deepEqual(publishedFailures, []);
+      const drop = byPath('drop-a.ts');
+      assert.equal(drop.status, rollback ? 'pending' : 'expired');
+      const base = '/v1/runs/' + id;
+      for (const route of [
+        '/actions',
+        '/state',
+        '/wait?timeout_ms=0',
+        '/timeline',
+        '/steps',
+        '/steps/' + drop.stepId,
+        '/steps/' + drop.stepId + '/content',
+        '/actions/' + drop.id + '/content',
+      ]) {
+        const observation = await s.request(
+          'GET',
+          base + route,
+          undefined,
+          token,
+          route === '/timeline' ? { 'if-none-match': '*' } : {},
+        );
+        assert.equal(observation.statusCode, 409, route);
+        assert.equal(observation.json().error.code, 'effect_outcome_unknown', route);
+        assert.equal(observation.json().error.run_id, id, route);
+        assert.equal(observation.headers['x-should-retry'], 'false', route);
+      }
+      const diagnostic = await s.request('GET', base);
+      assert.equal(diagnostic.statusCode, 200);
+      assert.equal(diagnostic.json().caller_results_confirmed, false);
+      const foreign = await s.request(
+        'GET',
+        base + '/state',
+        undefined,
+        'test-second-owner-key-not-a-provider-key-000001',
+      );
+      assert.equal(foreign.statusCode, 404);
+      assert.equal(foreign.json().error.code, 'run_not_found');
       readable = true;
       await dropping;
       assert.deepEqual(new Set(publishedFailures), droppedSteps);
@@ -440,6 +476,13 @@ for (const rollback of [false, true])
       }
       const keep = byPath('keep.ts');
       assert.equal(keep.status, 'pending');
+      const state = await s.request('GET', base + '/state');
+      assert.equal(state.statusCode, 200, state.body);
+      assert.equal(state.json().steps.failed, 2);
+      assert.deepEqual(
+        state.json().pending_actions.map((action: { id: string }) => action.id),
+        [keep.id],
+      );
       const end = await chat(s, {
         messages: [...messages, assistantCalls([keep]), toolMessage(keep.id, 'kept')],
       });

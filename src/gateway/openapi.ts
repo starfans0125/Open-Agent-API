@@ -371,7 +371,9 @@ export const openapi = {
           '401': { description: 'Authentication required' },
           '403': { description: 'Required scope or agent grant missing' },
           '404': { description: 'Requested resource is not owned or does not exist' },
-          '409': { description: 'Requested mutation conflicts with the current execution state' },
+          '409': {
+            description: 'Request conflicts with the current state or a checkpoint is unconfirmed',
+          },
           '413': { description: 'Request, file or image exceeds its size limit' },
           '429': { description: 'Request or subscription capacity exceeded' },
         },

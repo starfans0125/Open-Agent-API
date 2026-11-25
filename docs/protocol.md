@@ -348,6 +348,8 @@ An approval decision and its `approval.resolved` event commit in one SQLite tran
 
 All inspection endpoints require `read` scope and the run's agent grant, even for the same owner. They perform no model/tool calls. Offset pages are current views, not cross-request snapshots; pending approval and filtered step counts can shrink. The console adjusts an invalidated page and preserves approval drafts during refresh. It fetches full records only for explicit downloads, and never resumes an uncertain operation automatically. `reconcile` records a human assertion while leaving the run interrupted; `resume` is a separate invocation-authorized operation. The OpenAPI endpoint catalog includes inspection paths, path parameters and paging bounds; it is not a complete generated schema for every response body.
 
+While the gateway cannot confirm a run checkpoint, its `/state`, `/wait`, `/timeline`, `/steps`, `/actions`, `/output` and `/output.txt` views return `409 effect_outcome_unknown` with the run ID instead of presenting an unconfirmed snapshot or advancing the output cursor. Recheck the same run after readback; do not resubmit the operation. Authorized `GET /v1/runs/{id}` remains available for diagnosis and labels the affected checkpoint with its `*_confirmed: false` flag.
+
 ### Checking an interrupted A2A task
 
 `GET /v1/runs/{id}/steps/{step}/a2a-task` is available to a same-owner `admin` with all-agent access. An `interrupted` run needs an `uncertain` native step with a private receipt for a new task acknowledged during that step. Both the gateway and the original worker must support A2A task recovery. The original worker and configured peer must still match the receipt and the original routing permissions.

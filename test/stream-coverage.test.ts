@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ModelMessage } from '../src/core/contracts.js';
+import { Fault } from '../src/core/util.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
 import { builtin, makeBundle } from '../src/lang/bundle.js';
 import { setup, agent, FixtureModel, principal, token, waitFor } from './helpers.js';
@@ -61,6 +62,40 @@ async function gated() {
   );
   return { s, runId: run.id, release };
 }
+
+test('/wait rechecks confirmation after its timeout and before sending a state snapshot', async (t) => {
+  const { s, runId, release } = await gated();
+  const wait = s.kernel.wait.bind(s.kernel);
+  let readable = false;
+  t.mock.method(s.kernel, 'wait', async (...args: Parameters<typeof wait>) => {
+    try {
+      return await wait(...args);
+    } catch (error) {
+      if (error instanceof Fault && error.code === 'wait_timeout')
+        s.store.terminalPublications.hold(
+          runId,
+          'terminal',
+          () => (readable ? 'absent' : 'unknown'),
+          () => assert.fail('The timed-out observer did not commit anything'),
+        );
+      throw error;
+    }
+  });
+  try {
+    const response = await s.request('GET', `/v1/runs/${runId}/wait?timeout_ms=0`);
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json().error.code, 'effect_outcome_unknown');
+    assert.equal(response.json().error.run_id, runId);
+    const held = s.store.terminalPublications.issue(runId);
+    assert.ok(held);
+    readable = true;
+    assert.equal(await held.settlement, 'absent');
+  } finally {
+    readable = true;
+    release();
+    await s.cleanup();
+  }
+});
 
 test('/wait times out with timed_out, returns early on completion, and answers terminal runs at once', async () => {
   const { s, runId, release } = await gated();

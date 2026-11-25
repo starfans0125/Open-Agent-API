@@ -364,6 +364,8 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 
 所有检查端点都需要 `read` scope 与该运行所属智能体的授权，即使是同一个 owner。它们不做任何模型/工具调用。偏移量分页是当前视图，不是跨请求的快照；待审批与按条件过滤的步骤计数可能减少。控制台会调整失效的页，并在刷新时保留审批草稿。它只为显式的下载读取完整记录，从不自动恢复一个不确定的操作。`reconcile` 记录一条人工断言，同时让运行保持中断；`resume` 是另一个需要调用授权的操作。OpenAPI 端点目录包含检查路径、路径参数与分页边界；它不是每个响应体的完整生成 schema。
 
+网关无法确认运行的检查点时，`/state`、`/wait`、`/timeline`、`/steps`、`/actions`、`/output` 和 `/output.txt` 返回带运行 ID 的 `409 effect_outcome_unknown`，不展示未确认的快照，也不推进输出游标。回读恢复后查询同一个运行，不要重新提交操作。授权的 `GET /v1/runs/{id}` 仍可用于诊断，并用对应的 `*_confirmed: false` 标记该检查点。
+
 ### 核对中断的 A2A 任务
 
 同一 owner 下具备全部智能体访问权限的 `admin` 可以调用 `GET /v1/runs/{id}/steps/{step}/a2a-task`。只接受 `interrupted` 运行中状态为 `uncertain` 的原生步骤，且该步骤曾收到并保存新任务的私有回执。网关与原执行节点都需支持此能力，节点和对端仍要与回执及原路由授权匹配。

@@ -52,12 +52,22 @@ for (const mode of ['commit', 'rollback', 'unreadable', 'delayed-rollback', 'can
         (await s.request('GET', '/v1/runs/' + id)).json().output_checkpoint_confirmed,
         false,
       );
+      for (const suffix of ['/output', '/output.txt']) {
+        const page = await s.request('GET', '/v1/runs/' + id + suffix);
+        assert.equal(page.statusCode, 409, suffix);
+        assert.equal(page.json().error.code, 'effect_outcome_unknown', suffix);
+        assert.equal(page.json().error.run_id, id, suffix);
+        assert.equal(page.headers['content-disposition'], undefined, suffix);
+      }
       if (mode === 'cancel')
         assert.equal((await s.request('POST', '/v1/responses/' + id + '/cancel')).statusCode, 409);
       readable = true;
     } else assert.equal(response.statusCode, 200);
     const expected = mode === 'cancel' ? 'cancelled' : 'completed';
     await waitFor(() => s.store.run(id).status === expected);
+    const output = await s.request('GET', '/v1/runs/' + id + '/output');
+    assert.equal(output.statusCode, 200, output.body);
+    assert.equal(output.json().text, '{"v":1}');
     const saved = s.store.run(id);
     assert.equal(saved.output[0]?.text, '{"v":1}');
     assert.equal(saved.usage?.total_tokens, 15);

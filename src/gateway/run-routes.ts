@@ -10,7 +10,6 @@ import { cursor, streamEvents } from './compat-stream.js';
 import { outputPage } from '../store/inspection.js';
 import { observeAuthorization, revalidateObservation } from './streams.js';
 import { requestGrant } from './request-grant.js';
-import { isActionBoundary } from '../store/terminal-publication.js';
 import { etagMatches } from './overview.js';
 import { streamSlots } from './stream-slots.js';
 import { buildTimeline } from './timeline.js';
@@ -106,8 +105,13 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     kernel.authorize(req.principal, run.agentId, 'read');
     return run;
   };
-  app.get('/v1/runs/:id/state', async (req) => {
+  const confirmedIdentity = (req: FastifyRequest) => {
     const run = ownedIdentity(req);
+    store.terminalPublications.requireConfirmed(run.id);
+    return run;
+  };
+  app.get('/v1/runs/:id/state', async (req) => {
+    const run = confirmedIdentity(req);
     const state = store.runState(run.id, run.owner);
     const queue = kernel.queueInsight(run.id, run.owner, state.status);
     const contract = outputContractOf(store, run.id);
@@ -123,7 +127,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
   });
   // Derived from durable events, steps and checkpoint marks; never calls a model or tool.
   app.get('/v1/runs/:id/timeline', async (req, reply) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     const lastEventId = store.lastEventId(run.id);
     const etag = `W/"tl.${lastEventId}.${run.status}"`;
     reply.header('ETag', etag);
@@ -137,16 +141,16 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     return images.length ? { ...timeline, images } : timeline;
   });
   app.get('/v1/runs/:id/steps', async (req) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     const q = stepsQuery.parse(req.query);
     return store.stepPage(run.id, run.owner, q.offset, q.limit, q.status);
   });
   app.get('/v1/runs/:id/steps/:step', async (req) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     return store.stepDetails(run.id, run.owner, (req.params as { step: string }).step);
   });
   app.get('/v1/runs/:id/steps/:step/content', async (req, reply) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     reply.header('Content-Disposition', 'attachment; filename="step.json"');
     return reply
       .type('application/json')
@@ -177,9 +181,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     }
   });
   app.get('/v1/runs/:id/actions', async (req) => {
-    const run = ownedIdentity(req);
-    const issue = store.terminalPublications.issue(run.id);
-    if (issue && isActionBoundary(issue.boundary)) throw issue;
+    const run = confirmedIdentity(req);
     const q = actionsQuery.parse(req.query);
     return store.actionPage(run.id, run.owner, q.offset, q.limit);
   });
@@ -187,13 +189,12 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     const run = ownedIdentity(req);
     const action = store.getApproval((req.params as { action: string }).action, run.owner);
     if (action.runId !== run.id) throw new Fault('approval_not_found', 'Approval not found.', 404);
-    const issue = store.terminalPublications.issue(run.id);
-    if (issue && isActionBoundary(issue.boundary)) throw issue;
+    store.terminalPublications.requireConfirmed(run.id);
     reply.header('Content-Disposition', 'attachment; filename="approval.json"');
     return reply.type('application/json').send(JSON.stringify(action));
   });
   app.get('/v1/runs/:id/output.txt', async (req, reply) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     reply.header('Content-Disposition', 'attachment; filename="output.txt"');
     return reply.type('text/plain; charset=utf-8').send(
       store
@@ -203,7 +204,7 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
     );
   });
   app.get('/v1/runs/:id/output', async (req) => {
-    const run = ownedIdentity(req);
+    const run = confirmedIdentity(req);
     const query = outputQuery.parse(req.query);
     return outputPage(store.runOutput(run.id, run.owner), query.cursor, query.max_bytes);
   });
@@ -237,6 +238,8 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
       reply.raw.off('close', disconnect);
     }
     revalidateObservation(auth, req);
+    // A timeout only ends the wait. The snapshot still needs a confirmed checkpoint.
+    store.terminalPublications.requireConfirmed(run.id);
     return { ...store.runState(run.id, run.owner), timed_out: timedOut };
   });
   // `?stream=true` 重新接上流：从头重放（官方 SDK 在本地按 starting_after 过滤），给了
