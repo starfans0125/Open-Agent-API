@@ -124,6 +124,53 @@ test('failed final accounting keeps its marker and survives a prune and restart 
   }
 });
 
+test('accounting recovery moves past a full page of unconfirmed checkpoints', async () => {
+  const s = await setup();
+  let readable = false;
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const key = s.auth.authenticate('Bearer ' + token).keyId!;
+    const created = await s.request('POST', '/v1/responses', {
+      model: 'agent/test',
+      input: 'hello',
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    const original = s.store.run(created.json().id);
+    assert.equal(original.status, 'completed');
+    const held = Array.from({ length: 64 }, (_, index) => {
+      const id = 'resp_held_settlement_' + index;
+      s.store.createRun({ ...original, id });
+      s.auth.accounting.begin(key, 'owner', id);
+      return s.store.terminalPublications.hold(
+        id,
+        'terminal',
+        () => (readable ? 'committed' : 'unknown'),
+        () => {},
+      );
+    });
+    const ready = 'resp_ready_settlement';
+    s.store.createRun({ ...original, id: ready });
+    s.auth.accounting.begin(key, 'owner', ready);
+    const pending = s.store.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?');
+    const pendingCount = s.store.prepare('SELECT count(*) AS n FROM api_key_pending_runs');
+    s.auth.accounting.recover();
+    await waitFor(() => !pending.get(ready), 2000);
+    assert.equal(pendingCount.get()?.n, held.length);
+    assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 66, usedTokens: 30, activeRuns: 64 });
+    readable = true;
+    await waitFor(() => pendingCount.get()?.n === 0, 8000);
+    assert.deepEqual(
+      new Set(await Promise.all(held.map((issue) => issue.settlement))),
+      new Set(['committed']),
+    );
+    assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 66, usedTokens: 990, activeRuns: 0 });
+    assert.equal(s.driver.calls, 1);
+  } finally {
+    readable = true;
+    await s.cleanup();
+  }
+});
+
 test('a workflow child linkage write error cannot dispatch a child or reserve key capacity', async () => {
   const s = await setup();
   try {

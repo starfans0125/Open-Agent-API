@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGateway } from '../src/gateway/server.js';
 import { clipOutput } from '../src/gateway/platform-runs.js';
+import { waitFor } from './helpers.js';
 import { ADMIN, call, newKey, signup, withPlatform, type Setup } from './platform-http.js';
 
 // Developer platform (0.5.0): reconciliation of unsettled run rows at startup, and usage
@@ -88,6 +89,158 @@ test('reconcile: does nothing without unsettled rows', async () => {
     assert.deepEqual(s.platform!.reconcile(), { settled: 0, interrupted: 0, pending: 0 });
   });
 });
+
+for (const mode of ['commit', 'rollback', 'restart'] as const)
+  test(`portal detail and billing wait for terminal readback: ${mode}`, async (t) => {
+    await withPlatform({}, async (s) => {
+      const rollback = mode === 'rollback';
+      const price = { per_run: 1, per_1k_tokens: 0.2 };
+      const listed = await call(
+        s,
+        'PUT',
+        '/v1/platform/listings',
+        { agent_id: 'agent/paid', price },
+        ADMIN,
+      );
+      assert.equal(listed.statusCode, 200, listed.body);
+      const dev = await signup(s);
+      const outsider = await signup(s, 'outsider@x.io');
+      const accountId = dev.account.id as string;
+      const credited = await call(
+        s,
+        'POST',
+        `/v1/platform/accounts/${accountId}/credit`,
+        { amount: 10, note: 'seed' },
+        ADMIN,
+      );
+      assert.equal(credited.statusCode, 200, credited.body);
+      const key = (await newKey(s, dev.session)).token as string;
+      const keyId = s.auth.authenticate('Bearer ' + key).keyId!;
+      const platform = s.platform!;
+      const db = s.store.db;
+      const exec = db.exec.bind(db);
+      const prepare = s.store.prepare.bind(s.store);
+      let armed = false,
+        lost = false,
+        readable = false;
+      const io = () =>
+        Object.assign(new Error('fixture: terminal acknowledgement or readback unavailable'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      db.function('mark_paid_completion', () => {
+        if (!lost) armed = true;
+        return 1;
+      });
+      db.exec(`CREATE TEMP TRIGGER paid_completion AFTER INSERT ON events
+        WHEN NEW.type='response.completed' BEGIN SELECT mark_paid_completion(); END`);
+      t.mock.method(db, 'exec', (sql: string) => {
+        if (sql !== 'COMMIT' || !armed) return exec(sql);
+        armed = false;
+        lost = true;
+        exec(rollback ? 'ROLLBACK' : sql);
+        throw io();
+      });
+      t.mock.method(s.store, 'prepare', (sql: string) => {
+        if (lost && !readable && sql.startsWith('SELECT 1 AS terminal_confirmed')) throw io();
+        return prepare(sql);
+      });
+      try {
+        const response = await s.request(
+          'POST',
+          '/v1/responses',
+          { model: 'agent/paid', input: 'paid completion fixture' },
+          key,
+        );
+        assert.ok(lost);
+        assert.equal(response.statusCode, 409, response.body);
+        const id = response.json().error.run_id as string;
+        assert.equal(s.store.terminalPublications.issue(id)?.boundary, 'terminal');
+        assert.equal(s.store.run(id).status, rollback ? 'in_progress' : 'completed');
+        const route = '/v1/portal/runs/' + id;
+        const foreign = await call(s, 'GET', route, undefined, outsider.session);
+        assert.equal(foreign.statusCode, 404, foreign.body);
+        const held = db
+          .prepare('SELECT status,amount,tokens FROM platform_ledger WHERE run_id=?')
+          .get(id)!;
+        assert.deepEqual({ ...held }, { status: 'in_progress', amount: -1_000_000, tokens: 0 });
+        const detail = await call(s, 'GET', route, undefined, dev.session);
+        const reconciliation = platform.reconcile();
+        assert.deepEqual(
+          {
+            status: detail.statusCode,
+            completedAt: detail.json().completed_at ?? null,
+            reconciliation,
+            balance: platform.account(accountId).balance,
+          },
+          {
+            status: 409,
+            completedAt: null,
+            reconciliation: { settled: 0, interrupted: 0, pending: 1 },
+            balance: 9,
+          },
+        );
+        assert.equal(detail.json().error.code, 'effect_outcome_unknown');
+        assert.equal(detail.json().error.run_id, id);
+        assert.equal(detail.headers['x-should-retry'], 'false');
+        if (!rollback)
+          assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
+            code: 'effect_outcome_unknown',
+          });
+        s.auth.accounting.recover();
+        assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
+        assert.equal(platform.account(accountId).balance, 9);
+        assert.deepEqual(
+          db.prepare('SELECT status,amount,tokens FROM platform_ledger WHERE run_id=?').get(id),
+          held,
+        );
+        const checkSettlement = async (gateway: Awaited<ReturnType<typeof createGateway>>) => {
+          const billing = gateway.platform!;
+          const ledger = gateway.store.db.prepare(
+            'SELECT status,amount,tokens FROM platform_ledger WHERE run_id=?',
+          );
+          await waitFor(() => ledger.get(id)?.status === 'completed');
+          assert.deepEqual(
+            { ...ledger.get(id) },
+            { status: 'completed', amount: -1_003_000, tokens: 15 },
+          );
+          const confirmed = await gateway.app.inject({
+            method: 'GET',
+            url: route,
+            headers: { authorization: 'Bearer ' + dev.session },
+          });
+          assert.equal(confirmed.statusCode, 200, confirmed.body);
+          assert.equal(confirmed.json().status, 'completed');
+          assert.equal(confirmed.json().usage.total_tokens, 15);
+          assert.equal(confirmed.json().charge, 1.003);
+          assert.equal(billing.account(accountId).balance, 8.997);
+          assert.equal(billing.ledgerSum(accountId), 8.997);
+          assert.deepEqual(billing.reconcile(), { settled: 0, interrupted: 0, pending: 0 });
+          assert.deepEqual(gateway.auth.keyUsage(keyId), {
+            usedRuns: 1,
+            usedTokens: 15,
+            activeRuns: 0,
+          });
+        };
+        if (mode === 'restart') {
+          await s.app.close();
+          const next = await createGateway(s.config, s.runtime);
+          try {
+            await next.app.ready();
+            await checkSettlement(next);
+          } finally {
+            await next.app.close();
+          }
+        } else {
+          readable = true;
+          await checkSettlement(s);
+        }
+        assert.equal(s.driver.calls, 1);
+      } finally {
+        readable = true;
+      }
+    });
+  });
 
 test('output text is clipped at 200,000 characters with an ellipsis', () => {
   assert.equal(clipOutput('abc'), 'abc');

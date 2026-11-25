@@ -283,7 +283,7 @@ response = client.responses.create(
 门户的「任务」页列出你账号发起的任务，新的在前，可以按智能体过滤，并翻页。点进去是任务详情：状态、起止时间、用量、费用、输出，以及这个任务的执行过程。对应的接口是：
 
 - `GET /v1/portal/runs?limit=20&cursor=&agent=`：返回 `{ data: RunItem[], next_cursor }`。`limit` 取 1 到 200，默认 20；`agent` 可选，按智能体过滤；`next_cursor` 是下一页的游标（数字），没有更多时为 `null`。
-- `GET /v1/portal/runs/:id`：返回 `RunDetail`。不是你账号的任务，或任务不存在，都返回 404 `run_not_found`。
+- `GET /v1/portal/runs/:id`：返回 `RunDetail`。不是你账号的任务，或任务不存在，都返回 404 `run_not_found`。 检查点无法确认时，详情返回 `409 effect_outcome_unknown`。请查询同一个运行，不要重新提交。
 
 ```bash
 curl -s "https://api.example.com/v1/portal/runs?limit=20" \
@@ -373,7 +373,7 @@ curl -s -X PUT https://console.example.com/v1/platform/listings \
 8. **不上报 token 的智能体按次定价**：只有引擎总会上报 token 用量的智能体（内核智能体、Claude、HTTP 与 `oaa/1` 适配器；即上架项的 `usage_reported`）才接受按用量的价格。其余的（Codex、ACP 智能体、A2A 智能体、DSH、Antigravity、未知适配器）`per_1k_tokens` 必须为 0，设置了的上架请求返回 400 `usage_pricing_unsupported`：否则只按用量定价时它们等于免费运行，或者只能按猜测向开发者收费。在这项检查之前保存的上架项保留原价；这类运行的 `total_tokens` 为 0 或缺失，只有按次价格生效。token 数不是费用估算，本文不把它当作费用来宣传。
 9. **金额精度**：内部以整数微点存储与计算（1 点 = 1,000,000 微点）。接口上的金额以「点」为单位，最多 6 位小数。
 10. **不变量**：任一账号的余额恒等于它全部流水 `amount` 之和。
-11. **启动对账**：网关启动后（不阻塞启动），核对流水里仍为 `in_progress` 的行。运行已经结束的（包括仍在库里的已中断运行），按第 5 条的终态规则结算，中断的按它已用的 token 结算；运行记录已不存在的，把这一行记为 `interrupted`，按 0 个 token 结算，因此金额为 0（用量已无从得知）；运行仍在排队或等待的不动。对账是幂等的，重复执行不改变结果。
+11. **启动对账**：网关启动后（不阻塞启动），核对流水里仍为 `in_progress` 的行。运行已经结束的（包括仍在库里的已中断运行），按第 5 条的终态规则结算，中断的按它已用的 token 结算；运行记录已不存在的，把这一行记为 `interrupted`，按 0 个 token 结算，因此金额为 0（用量已无从得知）；运行仍在排队或等待的不动。对账是幂等的，重复执行不改变结果。 如果网关仍在确认检查点，对账和密钥用量恢复不会改变该运行的预扣、实扣或用量。
 12. **恢复**：恢复一个已中断的运行（`POST /v1/runs/{id}/resume`）前，按提交时的规则重新检查：运行所属的密钥是否仍有效（过期或已删除时拒绝；管理员代为恢复别人的运行时，原密钥失效返回 409 `run_key_inactive`）、账号是否启用（停用返回 403 `account_disabled`）、智能体是否仍对这把密钥可用（上架被下架返回 403 `scope_denied`）、收费智能体的余额（不足返回 402 `insufficient_balance`），以及密钥的并发、token 与运行次数配额。任何一项不通过，运行保持中断，不写入任何东西。通过后，这一行改回 `in_progress`，完成后按差额补结。恢复的运行与网关启动后重新入队的运行，都重新计入所属密钥的并发上限，但不增加运行次数。
 13. **失败、取消、拒绝审批、中断**：只有 `completed` 的运行收取 `per_run`。失败的运行（包括启动不了的外部智能体，以及所有者拒绝了操作请求的 ACP 运行——它以 `failed`、`permission_denied` 结束）、被取消的运行、被中断的运行（例如外部智能体等待审批时被取消，以 `interrupted`、`effect_outcome_unknown` 结束），都退回预扣，只收它上报的 token。在运行创建之前就被拒绝的请求（`insufficient_balance`、`isolation_required`、`scope_denied` 等）不写流水。
 14. **断开连接不改变计费**：流式响应中途断开连接不会取消任务（见 [protocol.md](protocol.md)），按运行最终怎样结束计费。不想为一个任务付费，请取消它（`POST /v1/responses/{id}/cancel`）。

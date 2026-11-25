@@ -44,6 +44,7 @@ export class PlatformRuns {
   detail(accountId: string, runId: string): RunDetailView {
     const row = this.billing.run(accountId, runId);
     if (!row) throw new Fault('run_not_found', 'Response not found.', 404);
+    this.store.terminalPublications.requireConfirmed(runId);
     const price: Price = {
       perRun: toPoints(row.price.perRun),
       per1kTokens: toPoints(row.price.per1kTokens),
@@ -82,13 +83,16 @@ export class PlatformRuns {
   }
   /**
    * Settles run rows still marked `in_progress`: a terminal run settles at its status and tokens,
-   * a run that no longer exists ends `interrupted` with 0 tokens, a run still queued or waiting
-   * is left to settle itself when it finishes. Synchronous and idempotent (settleRun charges only
-   * the difference), so it cannot double-charge a run that the kernel settles too.
+   * a run that no longer exists ends `interrupted` with 0 tokens. Live or unconfirmed runs are
+   * left pending. Repeating the pass charges only the difference from the existing ledger entry.
    */
   reconcile(): ReconcileResult {
     const result: ReconcileResult = { settled: 0, interrupted: 0, pending: 0 };
     for (const runId of this.billing.unsettledRuns()) {
+      if (this.store.terminalPublications.issue(runId)) {
+        result.pending++;
+        continue;
+      }
       let run: Run | undefined;
       try {
         run = this.store.run(runId, this.owner);

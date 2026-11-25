@@ -4,13 +4,17 @@ import type { Store } from '../store/store.js';
 import type { AccountKeyPolicy } from './key-types.js';
 import type { KeyUsage } from './key-usage.js';
 
-const pendingTerminal = `SELECT p.*,s.status,s.total_tokens FROM api_key_pending_runs p
+const RECOVERY_PAGE = 64;
+const pendingTerminal = `SELECT p.*,s.status,s.total_tokens,CAST(p.rowid AS TEXT) AS recovery_ordinal
+  FROM api_key_pending_runs p
   JOIN run_summaries s ON s.run_id=p.run_id AND s.owner=p.owner
   WHERE s.status IN ('completed','failed','cancelled','incomplete','interrupted')`;
 
 export class KeyAccounting {
   private timer?: NodeJS.Timeout;
   private warned = false;
+  private recoveryAfter = '0';
+  private retrySweep = false;
   constructor(
     private store: Store,
     private usage: KeyUsage,
@@ -61,6 +65,7 @@ export class KeyAccounting {
   }
   private settle(keyId: string, owner: string, run: string, total: number, status?: RunStatus) {
     const done = !!status && terminal(status);
+    if (done) this.store.terminalPublications.requireConfirmed(run);
     const publish = withSavepoint(this.store.db, () => {
       if (done && this.accounts.has(keyId))
         this.platform()?.settleRun(run, status, Math.max(0, Math.floor(total)));
@@ -74,12 +79,11 @@ export class KeyAccounting {
     publish();
   }
   recover(): void {
-    let failed = false,
-      full = false;
     try {
       // Only admissions in the journal are recoverable. Never estimate old, possibly reset usage.
-      const rows = this.store.prepare(pendingTerminal + ' ORDER BY p.rowid LIMIT 64').all();
-      full = rows.length === 64;
+      const rows = this.store
+        .prepare(pendingTerminal + ' AND p.rowid>CAST(? AS INTEGER) ORDER BY p.rowid LIMIT ?')
+        .all(this.recoveryAfter, RECOVERY_PAGE);
       for (const r of rows) {
         try {
           this.settle(
@@ -90,14 +94,22 @@ export class KeyAccounting {
             r.status as RunStatus,
           );
         } catch {
-          failed = true;
+          this.retrySweep = true;
         }
       }
+      // Visit later rows before retrying a page that could not settle.
+      if (rows.length === RECOVERY_PAGE) {
+        this.recoveryAfter = String(rows.at(-1)!.recovery_ordinal);
+        this.schedule(0);
+        return;
+      }
     } catch {
-      failed = true;
+      this.retrySweep = true;
     }
-    if (failed || full) this.schedule(failed ? 5000 : 0);
+    this.recoveryAfter = '0';
+    if (this.retrySweep) this.schedule(5000);
     else this.warned = false;
+    this.retrySweep = false;
   }
   beforeReset(owner: string, keyId: string): void {
     // A delayed pre-reset charge must not appear in the freshly reset totals.
