@@ -22,6 +22,19 @@ export function callerScopes(approve = false): string[] {
   return ['invoke', 'read', 'files', ...(approve ? ['approve'] : [])];
 }
 
+export function issueCallerCredential(
+  client: GatewayClient,
+  name: string,
+  agents: string[],
+  approve = false,
+) {
+  return client.request<{ id: string; token: string; scopes: string[] }>('POST', '/v1/keys', {
+    name,
+    agents,
+    scopes: callerScopes(approve),
+  });
+}
+
 /** `oaa key create`：经 `POST /v1/keys` 生成一把调用方密钥，写进私有文件（不打印密钥本身）。 */
 export async function createCallerKey(client: GatewayClient, options: KeyCreateOptions) {
   const name = options.name?.trim();
@@ -36,11 +49,7 @@ export async function createCallerKey(client: GatewayClient, options: KeyCreateO
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  const created = await client.request<{ id: string; token: string; scopes: string[] }>(
-    'POST',
-    '/v1/keys',
-    { name, agents, scopes: callerScopes(options.approve) },
-  );
+  const created = await issueCallerCredential(client, name, agents, options.approve);
   await writePrivate(path.dirname(out), path.basename(out), created.token + '\n', true);
   const baseUrl = `${client.url.replace(/\/+$/, '')}/v1`;
   const model = agents[0] === '*' ? 'AGENT' : agents[0];

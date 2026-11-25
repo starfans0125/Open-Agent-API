@@ -265,6 +265,8 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   insecure_endpoint: ['Remote endpoints must use TLS and must not contain credentials.'],
   invalid_credential: ['A service or node token is shorter than 24 characters (configuration error).'],
   profile_key_conflict: ['Setup cannot verify that the existing owner key is complete and private.', 'Keep the existing key and profile. Check ownership and permissions or choose a new private directory.'],
+  caller_key_unverified: ['The existing caller key could not be verified.', 'Keep the existing key and check the gateway and key file before retrying.'],
+  caller_key_recovery_required: ['Caller key issuance or installation is unconfirmed.', 'Keep the original key and pending directory. Review issued keys as the administrator before starting a new issuance.'],
   profile_config_conflict: ['The configuration changed, is busy or cannot retain its protections.', 'Reload the current configuration and permissions before retrying. Do not remove the writer guard.'],
   key_not_found: ['No API key with that ID exists for this owner.'],
   node_authentication_denied: ['Worker side: the gateway rejected the node credential; reconnecting stopped.'],

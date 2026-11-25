@@ -1004,6 +1004,8 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `insecure_endpoint` | 400 | 远程端点必须使用 TLS 且不得包含凭据 |
 | `invalid_credential` | 500 | 服务或节点令牌少于 24 个字符（配置错误） |
 | `profile_key_conflict` | 409 | 首次初始化无法确认已有管理员密钥完整且私有，不会替换密钥 |
+| `caller_key_unverified` | 503 | CLI 无法确认已有调用密钥的状态；不代表它已经失效 |
+| `caller_key_recovery_required` | 409 | 调用密钥的签发或安装尚未确认；保留原文件，核对待恢复的签发记录 |
 | `profile_config_conflict` | 409 | 配置已更改、写入方正忙或不能保留原有权限；重新读取后再试 |
 | `key_not_found` | 404 | 该 owner 下找不到 API 密钥 |
 | `node_authentication_denied` | — | worker 侧：网关拒绝节点凭据，停止重连 |

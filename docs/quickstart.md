@@ -25,6 +25,10 @@ If first setup stopped after writing `admin.token` but before creating `config.j
 
 Updates to an existing profile are staged on the same volume. On a write conflict, reload the configuration and retry; do not delete `.oaa-profile-writer`. If a process is killed while staging, a private `.oaa-profile-edit-*` directory may remain. It is not the active configuration and is never used for recovery.
 
+`quickstart` does not rotate a caller key on a timeout, rate limit, or unreadable catalog. An authenticated key without access to the sample is not upgraded. Only a rejected key in an OAA-issued format is eligible for replacement, and its original file stays in place until the replacement is ready. Rerun the same command to finish installing a confirmed candidate. If issuance was interrupted before the new key was saved, keep `keys/.oaa-quickstart-*.pending` and the original key; review the managed keys in the admin console. Revoke any unclaimed key and move the reviewed pending directory aside before deliberately starting another issuance. Never share this directory or either key file.
+
+`connect` applies the same check before issuing an agent-scoped key. If an existing agent-specific file no longer grants that agent, it leaves the file untouched and uses a reusable replacement under `keys/.oaa-connect/`. Always use the key path printed by the command.
+
 ---
 
 ## Step 1: Publish Your First Agent

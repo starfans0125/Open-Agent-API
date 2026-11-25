@@ -30,8 +30,15 @@ async function prepareGuard(guard: string) {
 }
 
 // SQLite supplies a process-death-safe OS lock. This zero-byte file never contains configuration.
-async function withWriter<T>(dir: string, apply: () => Promise<T>): Promise<T> {
-  const guard = path.join(dir, '.oaa-profile-writer');
+export async function withProfileWriter<T>(
+  dir: string,
+  apply: () => Promise<T>,
+  subject: 'profile' | 'caller-key' = 'profile',
+): Promise<T> {
+  const guard = path.join(
+    dir,
+    subject === 'profile' ? '.oaa-profile-writer' : '.oaa-caller-key-writer',
+  );
   // Finish creating and closing the file before any local SQLite handle takes a POSIX lock on it.
   let ready = creatingGuards.get(guard);
   if (!ready) {
@@ -50,7 +57,8 @@ async function withWriter<T>(dir: string, apply: () => Promise<T>): Promise<T> {
   const db = new DatabaseSync(guard);
   try {
     db.exec('PRAGMA busy_timeout=0');
-    const until = performance.now() + 5000;
+    const until = performance.now() + (subject === 'caller-key' ? 60_000 : 5000);
+    let pause = 25;
     for (;;) {
       try {
         db.exec('BEGIN IMMEDIATE');
@@ -59,8 +67,17 @@ async function withWriter<T>(dir: string, apply: () => Promise<T>): Promise<T> {
         const error = e as NodeJS.ErrnoException & { errcode?: number };
         if (error.code !== 'ERR_SQLITE_ERROR' || ![5, 6].includes((error.errcode ?? 0) & 255))
           throw e;
-        if (performance.now() >= until) throw conflict();
-        await delay(25);
+        if (performance.now() >= until) {
+          if (subject === 'caller-key')
+            throw new Fault(
+              'caller_key_unverified',
+              'Another caller-key setup is still active; retry without deleting its files.',
+              503,
+            );
+          throw conflict();
+        }
+        await delay(pause);
+        if (subject === 'caller-key') pause = Math.min(250, pause * 2);
       }
     }
     if (!identical(initial, await info(guard))) throw conflict();
@@ -188,7 +205,7 @@ export async function replaceProfileConfig(
   try {
     await prepare(target, stage, next, original);
     const proposed = await info(stage);
-    await withWriter(dir, async () => {
+    await withProfileWriter(dir, async () => {
       if (
         (await destination(file, allowSymlink)) !== target ||
         !unchanged(original, await snapshot(target, before))

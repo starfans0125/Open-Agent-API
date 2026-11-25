@@ -4,7 +4,7 @@
  * 生成调用方密钥（私有文件，已有且有效则复用）→ 真调一次 → 打印 Base URL、model、curl、SDK 代码与下一步。
  * 重复运行不重复创建；只改本工具自己的配置项（localWorker.adapters 里的示例智能体与 port）。
  */
-import { access, readFile, rm } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { replaceProfileConfig } from '../config/profile-update.js';
 import { constants, existsSync } from 'node:fs';
 import net from 'node:net';
@@ -16,17 +16,11 @@ import { Fault, executableExists } from '../core/util.js';
 import { whichSync } from '../core/which.js';
 import { makeBundle } from '../lang/bundle.js';
 import { GatewayClient } from './client.js';
-import {
-  createCallerKey,
-  gatewayUrl,
-  healthPid,
-  startDetached,
-  stopDetachedGateway,
-} from './onboarding.js';
+import { ensureQuickstartKey } from './provision-caller-key.js';
+import { gatewayUrl, healthPid, startDetached, stopDetachedGateway } from './onboarding.js';
 
 export const SAMPLE_AGENT = 'agent/sample';
 export const SAMPLE_ADAPTER = 'oaa-sample';
-const KEY_NAME = 'quickstart';
 const NATIVE_BINARIES = { codex: 'codex', claude: 'claude', antigravity: 'agy' } as const;
 
 export type QuickstartOptions = {
@@ -145,27 +139,6 @@ async function ensureGateway(
   return { ...started, state: 'started' };
 }
 
-/** 已有的 quickstart 密钥还能不能用（能列出示例智能体）。 */
-async function keyStillValid(url: string, keyFile: string): Promise<boolean> {
-  let key: string;
-  try {
-    key = (await readFile(keyFile, 'utf8')).trim();
-  } catch {
-    return false;
-  }
-  try {
-    const r = await fetch(`${url}/v1/models`, {
-      headers: { authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!r.ok) return false;
-    const body = (await r.json()) as { data?: { id: string }[] };
-    return !!body.data?.some((m) => m.id === SAMPLE_AGENT);
-  } catch {
-    return false;
-  }
-}
-
 export function sampleDefinition() {
   return agentSchema.parse({
     id: SAMPLE_AGENT,
@@ -262,12 +235,11 @@ export async function quickstart(options: QuickstartOptions): Promise<void> {
     ),
   );
 
-  const keyFile = path.join(dir, 'keys', `${KEY_NAME}.key`);
-  const reuse = await keyStillValid(gateway.url, keyFile);
-  if (!reuse) {
-    await rm(keyFile, { force: true });
-    await createCallerKey(admin, { name: KEY_NAME, agents: ['*'], out: keyFile, approve: true });
-  }
+  const { file: keyFile, reused: reuse } = await ensureQuickstartKey(
+    admin,
+    path.join(dir, 'keys'),
+    SAMPLE_AGENT,
+  );
   out(
     reuse
       ? t(

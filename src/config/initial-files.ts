@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { Fault, sha } from '../core/util.js';
+import { Fault, sha, writePrivate } from '../core/util.js';
 import { orphanKeyPrivacy, restrictToOwner } from '../core/win-acl.js';
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
@@ -43,12 +43,27 @@ async function removeTemp(file: string): Promise<void> {
   }
 }
 
+async function protectNewFile(file: string, verify: boolean) {
+  if (process.platform === 'win32') await restrictToOwner(file);
+  if (verify && (await privateProfileFileIssue(file)))
+    throw new Fault(
+      'caller_key_recovery_required',
+      'The new caller key could not be stored privately.',
+      409,
+    );
+}
+
 /** Stage complete bytes and publish without replacing an operator's or another initializer's file. */
-async function publishNew(temp: string, target: string, bytes: Buffer): Promise<boolean> {
+async function publishNew(
+  temp: string,
+  target: string,
+  bytes: Buffer,
+  privateDestination = false,
+): Promise<boolean> {
   const out = await open(temp, 'wx', 0o600);
   try {
     try {
-      if (process.platform === 'win32') await restrictToOwner(temp);
+      await protectNewFile(temp, privateDestination);
       await out.writeFile(bytes);
       await out.sync();
     } finally {
@@ -60,8 +75,14 @@ async function publishNew(temp: string, target: string, bytes: Buffer): Promise<
       } catch (error) {
         // Keep create-only behavior on volumes without hard links. A damaged copy is never adopted.
         if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].includes(code(error) ?? '')) throw error;
-        await copyFile(temp, target, constants.COPYFILE_EXCL);
-        if (process.platform === 'win32') await restrictToOwner(target);
+        if (privateDestination) {
+          await writePrivate(path.dirname(target), path.basename(target), bytes, true, () =>
+            protectNewFile(target, true),
+          );
+        } else {
+          await copyFile(temp, target, constants.COPYFILE_EXCL);
+          if (process.platform === 'win32') await restrictToOwner(target);
+        }
       }
       return true;
     } catch (error) {
@@ -73,10 +94,16 @@ async function publishNew(temp: string, target: string, bytes: Buffer): Promise<
   }
 }
 
-async function darwinOrphanAclIsPrivate(dir: string): Promise<boolean> {
+/** Publish a prepared private file without replacing a competing writer's destination. */
+export function publishPrivateIfAbsent(target: string, bytes: Buffer): Promise<boolean> {
+  const temp = path.join(path.dirname(target), `.oaa-new-${randomUUID()}.tmp`);
+  return publishNew(temp, target, bytes, true);
+}
+
+async function darwinOrphanAclIsPrivate(dir: string, name: string): Promise<boolean> {
   // An extended allow entry can grant access even on a mode-0600 file on macOS.
   try {
-    const { stdout } = await promisify(execFile)('/bin/ls', ['-lde', '.', 'admin.token'], {
+    const { stdout } = await promisify(execFile)('/bin/ls', ['-lde', '.', './' + name], {
       cwd: dir,
       env: { LC_ALL: 'C', LANG: 'C' },
       timeout: 3000,
@@ -91,24 +118,41 @@ async function darwinOrphanAclIsPrivate(dir: string): Promise<boolean> {
   }
 }
 
+/** Check a credential and its containing directory before adopting or replacing its bytes. */
+export async function privateProfileFileIssue(file: string): Promise<string | undefined> {
+  const dir = path.dirname(file),
+    uid = process.getuid?.();
+  const parent = await info(dir);
+  const s = await info(file);
+  if (
+    !parent.isDirectory() ||
+    !s.isFile() ||
+    (uid !== undefined &&
+      (parent.uid !== BigInt(uid) ||
+        (parent.mode & 0o022n) !== 0n ||
+        s.uid !== BigInt(uid) ||
+        (s.mode & 0o077n) !== 0n))
+  )
+    return 'permissions';
+  if (process.platform === 'win32') {
+    const privacy = await orphanKeyPrivacy(file, dir);
+    if (privacy !== 'private') return privacy;
+  }
+  if (process.platform === 'darwin' && !(await darwinOrphanAclIsPrivate(dir, path.basename(file))))
+    return 'permissions';
+  return undefined;
+}
+
 async function verifyOrphan(dir: string, file: string): Promise<void> {
   const uid = process.getuid?.();
-  const parent = await info(dir);
   const before = await info(file);
   const privateFile = (s: BigIntStats) =>
     s.isFile() &&
     s.size === 43n &&
     (uid === undefined || (s.uid === BigInt(uid) && (s.mode & 0o077n) === 0n));
-  if (
-    !privateFile(before) ||
-    (uid !== undefined && (parent.uid !== BigInt(uid) || (parent.mode & 0o022n) !== 0n))
-  )
-    throw unsafeKey();
-  if (process.platform === 'win32') {
-    const privacy = await orphanKeyPrivacy(file, dir);
-    if (privacy !== 'private') throw unsafeKey(privacy);
-  }
-  if (process.platform === 'darwin' && !(await darwinOrphanAclIsPrivate(dir))) throw unsafeKey();
+  if (!privateFile(before)) throw unsafeKey();
+  const privacy = await privateProfileFileIssue(file);
+  if (privacy) throw unsafeKey(process.platform === 'win32' ? privacy : undefined);
   const handle = await open(
     file,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),

@@ -3,14 +3,14 @@
  * 检测是否安装 → 在本网关启用 → 发布为 agent/<名字>（已发布则跳过）→ 确认调用方密钥能调用它 →
  * 打印 model 与一条可粘贴的 curl。**不调用这个智能体**：第一次调用会用它自己的登录与额度。
  */
-import { readFile } from 'node:fs/promises';
+import { observeCallerKey } from './caller-key.js';
 import path from 'node:path';
 import { bi, pick, processLocale, type Locale } from '../core/locale.js';
 import { Fault, executableExists } from '../core/util.js';
 import { whichSync } from '../core/which.js';
 import { isNativeEngine } from '../config/agent-presets.js';
 import type { GatewayClient } from './client.js';
-import { createCallerKey } from './onboarding.js';
+import { provisionCallerKey } from './provision-caller-key.js';
 
 /** 常用别名：可执行文件名 → 引擎名。 */
 const ALIASES: Record<string, string> = { agy: 'antigravity', 'claude-code': 'claude' };
@@ -231,36 +231,45 @@ export async function ensureCallerKey(
   },
 ): Promise<string> {
   const { t, out, agentId, step } = p;
-  const baseUrl = `${client.url.replace(/\/+$/, '')}/v1`;
   const safe = p.short.replace(/[^A-Za-z0-9_.-]/g, '_');
-  let keyFile = path.join(p.keysDir, 'quickstart.key');
-  if (await canCall(baseUrl, keyFile, agentId)) {
+  const sharedFile = path.join(p.keysDir, 'quickstart.key');
+  const original = path.join(p.keysDir, `${safe}.key`);
+  const replacement = path.join(p.keysDir, '.oaa-connect', `${safe}.key`);
+  let originalMissing = false;
+  let unknown: Fault | undefined;
+  for (const file of new Set([sharedFile, original, replacement])) {
+    try {
+      const state = await observeCallerKey(client.url, file, agentId);
+      if (file === original) originalMissing = state.kind === 'missing';
+      if (state.kind !== 'usable') continue;
+    } catch (error) {
+      if (!(error instanceof Fault) || error.code !== 'caller_key_unverified') throw error;
+      unknown = error;
+      continue;
+    }
     out(
-      t(
-        `${step} 同一把密钥已可调用：${keyFile}`,
-        `${step} The same key can already call it: ${keyFile}`,
-      ),
+      file === sharedFile
+        ? t(
+            `${step} 同一把密钥已可调用：${file}`,
+            `${step} The same key can already call it: ${file}`,
+          )
+        : t(`${step} 沿用密钥：${file}`, `${step} Reusing key: ${file}`),
     );
-    return keyFile;
+    return file;
   }
-  keyFile = path.join(p.keysDir, `${safe}.key`);
-  if (await canCall(baseUrl, keyFile, agentId)) {
+  // Another already verified key is fine; an inconclusive check is not permission to mint a new one.
+  if (unknown) throw unknown;
+  // Preserve the operator's original file; a deterministic replacement can be reused on the next connect.
+  const target = originalMissing && original !== sharedFile ? original : replacement;
+  const { file: keyFile, reused } = await provisionCallerKey(client, target, agentId, {
+    name: `connect-${safe}`.slice(0, 64),
+    grant: agentId,
+    replaceRejected: target === replacement,
+  });
+  if (reused) {
     out(t(`${step} 沿用密钥：${keyFile}`, `${step} Reusing key: ${keyFile}`));
     return keyFile;
   }
-  const create = (file: string) =>
-    createCallerKey(client, {
-      name: `connect-${safe}`.slice(0, 64),
-      agents: [agentId],
-      out: file,
-      approve: true,
-    });
-  await create(keyFile).catch(async (error: unknown) => {
-    // 文件在但密钥已失效：换一个文件名重建，不覆盖原文件。
-    if (!(error instanceof Fault) || error.code !== 'output_exists') throw error;
-    keyFile = keyFile.replace(/\.key$/, `-${Date.now()}.key`);
-    await create(keyFile);
-  });
   out(
     t(
       `${step} 已生成只能调用 ${agentId} 的密钥：${keyFile}`,
@@ -268,25 +277,4 @@ export async function ensureCallerKey(
     ),
   );
   return keyFile;
-}
-
-/** 这个密钥文件里的密钥能不能调用该智能体（出现在 GET /v1/models 里）。 */
-async function canCall(baseUrl: string, keyFile: string, agentId: string): Promise<boolean> {
-  let key: string;
-  try {
-    key = (await readFile(keyFile, 'utf8')).trim();
-  } catch {
-    return false;
-  }
-  try {
-    const r = await fetch(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!r.ok) return false;
-    const body = (await r.json()) as { data?: { id: string }[] };
-    return !!body.data?.some((m) => m.id === agentId);
-  } catch {
-    return false;
-  }
 }
