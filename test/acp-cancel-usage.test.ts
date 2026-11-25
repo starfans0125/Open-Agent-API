@@ -62,8 +62,19 @@ for (const remote of [false, true]) {
           controller.signal,
         );
         void worker.catch(() => {});
-        await waitFor(() =>
-          s.hub.inventory('owner').some((node) => node.nodeId === 'usage-worker'),
+        // Hello registers the node before the welcome-negotiated capability update arrives.
+        await waitFor(
+          () =>
+            s.hub.inventory('owner').some((node) => {
+              const execution = node.execution as { toolFreeReasoning?: string[] } | undefined;
+              return (
+                node.nodeId === 'usage-worker' &&
+                Object.keys(adapters).every((name) =>
+                  execution?.toolFreeReasoning?.includes(`adapter/${name}`),
+                )
+              );
+            }),
+          10_000,
         );
       } else Object.assign(s.runtime.config.adapters, adapters);
 
