@@ -4,6 +4,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- ACP cancels ambiguous permission choices instead of selecting the first option. A2A can check an acknowledged new task once after early stream completion without re-sending the message.
+
 - Profile writers now report which protection or revision check stopped an edit. Windows staging verifies the actual permissions after an unconfirmed ACL update before retrying; it still refuses to publish from an unprotected temporary path.
 - Verifying a known caller key fetches just the selected model rather than downloading the catalog. Gateways without a model-detail endpoint still use the list. Individual model lookups no longer expand the aliases of unrelated agents.
 - Quickstart and connect no longer issue caller keys just because a check timed out or the gateway returned a temporary error. Quickstart preserves a restricted key and installs a confirmed replacement for a rejected one without deleting the original first.

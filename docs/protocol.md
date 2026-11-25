@@ -342,6 +342,12 @@ The MCP bridge reuses these endpoints. A generated launcher is exercised through
 
 Artifacts are exposed using standard [MCP resource links and resource reads](https://modelcontextprotocol.io/specification/2025-11-25/server/resources). `oaa://files/{id}` returns authenticated base64 file bytes, not a public URL or local filesystem path. MCP reads are limited to 4 MiB to bound transport frames; larger files fail explicitly and use authenticated HTTP or `oaa download`. A resource's content is untrusted data. Host-specific UI and installation behavior are not implied by SDK interoperability. [MCP request cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation) is propagated to the pending HTTP wait/read, while task cancellation stays an explicit `oaa_cancel` operation.
 
+### Keep recovery evidence separate
+
+- **Submission:** Persist one independently generated `Idempotency-Key` per logical operation before sending. A new intended operation gets a new key even when the body is identical. For a non-sensitive reproduction, record the source version, prepared byte count and SHA-256 separately from the accepted run ID and response time. A prepared digest does not prove delivery. Once you have the ID, use `GET /v1/responses/{id}` or MCP `oaa_get_run`, not the newest item in a list. A matching run ID proves gateway deduplication, not exactly-once behavior of an external tool. Absence from a listing or a downstream 404 is not proof that a write did not happen unless the peer explicitly guarantees that meaning.
+- **Output:** Save the whole current page before advancing to its `next_cursor`. If middleware shortened the page, refetch it with the same incoming cursor and a smaller `max_bytes`; do not use the cursor from the shortened page. `done` means traversal ended, not that the run succeeded.
+- **Artifacts:** Record the retrieved file's digest separately from a render review (renderer, locale, view or page box) and from delivery acknowledgement. A matching digest proves byte identity alone.
+
 ## Capability packages
 
 An `oaa.bundle.v1` contains a validated AgentDefinition, a sorted explicit file list (path, SHA-256, base64 content), and a manifest digest. Publishing never executes scripts. Paths, duplicate files, symlinks, credentials filenames, obvious secret patterns, content hashes, and size limits are checked. Pattern detection is not comprehensive secret/DLP scanning; review selected files before distribution.

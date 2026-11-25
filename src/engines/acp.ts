@@ -419,17 +419,32 @@ export async function runAcp(
     if (phase !== 'prompting' || params.sessionId !== sessionId || signal.aborted) return cancelled;
     const options = (Array.isArray(params.options) ? params.options : []).map(record);
     const ids = options.map((option) => option.optionId);
-    const allow = options.find((o) => o.kind === 'allow_once' && typeof o.optionId === 'string');
-    const reject = options.find((o) => o.kind === 'reject_once' && typeof o.optionId === 'string');
-    const refuse = (reason: string) => {
+    const rejectChoices = options.filter((o) => o.kind === 'reject_once');
+    const refuse = (reason: string, allowReject = true) => {
       denied++;
       progress({ event: 'permission_denied', reason });
-      return reject ? { outcome: { outcome: 'selected', optionId: reject.optionId } } : cancelled;
+      return allowReject && rejectChoices.length === 1
+        ? { outcome: { outcome: 'selected', optionId: rejectChoices[0]!.optionId } }
+        : cancelled;
     };
+    if (
+      options.length > 16 ||
+      new Set(ids).size !== ids.length ||
+      ids.some(
+        (id) =>
+          typeof id !== 'string' ||
+          id.length === 0 ||
+          id.length > 256 ||
+          /[\x00-\x1f\x7f]/.test(id),
+      )
+    )
+      return refuse('invalid_permission_options', false);
     if (toolsDisabled) return refuse('tools_disabled');
-    // Only one-shot choices are offered: an owner approval never becomes a standing grant.
-    if (!allow || options.length > 16 || new Set(ids).size !== ids.length)
-      return refuse('no_allow_once_option');
+    const allowChoices = options.filter((o) => o.kind === 'allow_once');
+    // A binary approval cannot stand in for a choice between multiple distinct actions.
+    if (allowChoices.length > 1) return refuse('unsupported_permission_choice', false);
+    const allow = allowChoices[0];
+    if (!allow) return refuse('no_allow_once_option');
     const call = record(params.toolCall);
     // 桥接回合里中继提供的工具由调用方执行：直接允许一次，不再请 owner 审批（docs/harness.md）。
     const callerTool = callerToolPermission(call, clientTools?.map((t) => t.name) ?? []);

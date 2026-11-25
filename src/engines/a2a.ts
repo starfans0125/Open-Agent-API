@@ -25,6 +25,7 @@ export type A2AAdapterConfig = Extract<WorkerConfig['adapters'][string], { trans
 export type FetchLike = typeof fetch;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
 const MAX_STREAM_BYTES = AGENT_IO_LIMITS.frameBytes;
+const READBACK_TIMEOUT_MS = 5_000;
 /** Terminal and interrupted states: the turn ends (and a 1.0 stream closes) on any of them. */
 const TERMINAL = new Set([
   'completed',
@@ -123,15 +124,25 @@ export async function runA2A(
     state?.state === 'input-required' && typeof state.taskId === 'string'
       ? state.taskId
       : undefined;
+  const continuingTask = taskId !== undefined;
+  const sendId = randomUUID();
+  let observedTask: string | undefined;
+  let conflictingTask = false;
   const prompt = agent.instructions ? `${agent.instructions}\n\n${input}` : input;
   const controller = new AbortController();
-  const rpc = (method: string, params: Json, accept: string, abort: AbortSignal) =>
+  const rpc = (
+    method: string,
+    params: Json,
+    accept: string,
+    abort: AbortSignal,
+    id = randomUUID(),
+  ) =>
     fetchImpl(adapter.url, {
       method: 'POST',
       redirect: 'error',
       signal: abort,
       headers: headers(adapter, accept, version),
-      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
     });
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
@@ -176,6 +187,18 @@ export async function runA2A(
     const event = eventOf(record(message.result));
     if (!event) throw new Fault('invalid_protocol', 'A2A agent returned an unknown result.', 502);
     const value = event.value;
+    const seenId =
+      event.type === 'task' ? value.id : event.type === 'message' ? undefined : value.taskId;
+    if (
+      message.jsonrpc === '2.0' &&
+      message.id === sendId &&
+      typeof seenId === 'string' &&
+      seenId.length > 0 &&
+      seenId.length <= 256
+    ) {
+      if (observedTask && observedTask !== seenId) conflictingTask = true;
+      observedTask ??= seenId;
+    }
     contextId = bounded(value.contextId, 256) ?? contextId;
     if (event.type === 'message') {
       const role = String(value.role ?? '').toLowerCase();
@@ -194,6 +217,63 @@ export async function runA2A(
       taskId = bounded(value.taskId, 256) ?? taskId;
       await status(value.status, event.final);
     }
+  };
+  const readBack = async (): Promise<boolean> => {
+    // An inherited task ID cannot by itself prove delivery of this continuation.
+    if (continuingTask || conflictingTask || !observedTask || taskId !== observedTask) return false;
+    const requestId = randomUUID();
+    const readSignal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(READBACK_TIMEOUT_MS),
+    ]);
+    let recovered: Json;
+    try {
+      const receipt = await rpc(
+        v1 ? 'GetTask' : 'tasks/get',
+        { id: observedTask },
+        'application/json',
+        readSignal,
+        requestId,
+      );
+      if (!receipt.ok) {
+        await receipt.body?.cancel().catch(() => {});
+        return false;
+      }
+      const envelope = record(
+        JSON.parse(
+          await readResponseText(receipt, readSignal, {
+            maxBytes: MAX_STREAM_BYTES,
+            limitCode: 'adapter_output_limit',
+          }),
+        ),
+      );
+      if (envelope.jsonrpc !== '2.0' || envelope.id !== requestId || envelope.error) return false;
+      recovered = record(envelope.result);
+    } catch {
+      return false;
+    }
+    checkAbort(signal);
+    const result = record(recovered.status);
+    const current = stateName(result.state);
+    if (
+      recovered.id !== observedTask ||
+      (contextId && recovered.contextId !== contextId) ||
+      !current ||
+      !TERMINAL.has(current)
+    )
+      return false;
+    const snapshot = Array.isArray(recovered.artifacts)
+      ? recovered.artifacts.map((artifact) => partsText(record(artifact).parts)).join('')
+      : '';
+    const completeText = snapshot || partsText(record(result.message).parts);
+    if (current === 'completed' || current === 'input-required' || current === 'auth-required') {
+      // Already delivered bytes are immutable. Never concatenate an unrelated or reordered snapshot.
+      if (!completeText.startsWith(text) || completeText.length > MAX_TEXT) return false;
+      await append(completeText.slice(text.length));
+    }
+    contextId = bounded(recovered.contextId, 256) ?? contextId;
+    await status(recovered.status, true);
+    return true;
   };
   try {
     const message = {
@@ -224,6 +304,7 @@ export async function runA2A(
       params,
       streaming ? 'text/event-stream' : 'application/json',
       controller.signal,
+      sendId,
     );
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
@@ -237,18 +318,31 @@ export async function runA2A(
     }
     const type = response.headers.get('content-type') ?? '';
     if (type.includes('text/event-stream') && response.body) {
-      for await (const { data } of readSseStream(response, controller.signal, {
+      const events = readSseStream(response, controller.signal, {
         maxBytes: MAX_STREAM_BYTES,
         limitCode: 'adapter_output_limit',
-      })) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          throw new Fault('invalid_protocol', 'A2A stream contained invalid JSON.', 502);
+      });
+      try {
+        while (!finalState) {
+          let next;
+          try {
+            next = await events.next();
+          } catch (error) {
+            // A fetch body read can fail after dispatch. Do not confuse this with an event sink failure.
+            if (error instanceof TypeError && observedTask && !signal.aborted) break;
+            throw error;
+          }
+          if (next.done) break;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(next.value.data);
+          } catch {
+            throw new Fault('invalid_protocol', 'A2A stream contained invalid JSON.', 502);
+          }
+          await handle(parsed);
         }
-        await handle(parsed);
-        if (finalState) break;
+      } finally {
+        await events.return(undefined);
       }
     } else {
       const raw = await readResponseText(response, controller.signal, {
@@ -265,8 +359,15 @@ export async function runA2A(
     }
     checkAbort(signal);
     // A stream marked final in a non-terminal state (or `unknown`) is not a completed turn.
-    if (!finalState || !TERMINAL.has(finalState))
-      throw new Fault('native_incomplete', 'A2A agent ended without a final task state.', 502);
+    if ((!finalState || !TERMINAL.has(finalState)) && !(await readBack())) {
+      checkAbort(signal);
+      throw new Fault(
+        'native_incomplete',
+        'A2A agent ended without a confirmed task outcome.',
+        502,
+        true,
+      );
+    }
     if (finalState === 'failed' || finalState === 'rejected')
       throw new Fault(
         'adapter_incomplete',

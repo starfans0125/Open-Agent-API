@@ -5,7 +5,8 @@
 # (metadata "oaa.status"). GET /v1/runs/{id}/actions lists the pending items; each is decided with
 # POST /v1/runs/{id}/actions/{action_id} {"decision":"approve"|"deny"}.
 # Needs:    curl, and OAA_API_KEY of a key with the `approve` scope (the key that `oaa quickstart` writes has it)
-#           optional: OAA_BASE_URL, OAA_AGENT, OAA_PROMPT. No jq needed.
+#           optional: OAA_BASE_URL, OAA_AGENT, OAA_PROMPT.
+#           OAA_PRINT_REQUEST_EVIDENCE=1 prints the prepared body byte count and SHA-256 (synthetic prompts only).
 # Agent:    an agent that asks for approval. The offline sample agent does when the task contains "approve":
 #           it asks to write a file. An agent that never asks simply finishes ("no approval was needed").
 # Run:      sh approve.sh [approve|deny]        (default: approve)
@@ -21,15 +22,29 @@ P=$(printf '%s' "$PROMPT" | sed 's/\\/\\\\/g; s/"/\\"/g')
 
 api() { # api METHOD PATH [JSON BODY]
   if [ $# -ge 3 ]; then
-    curl -sS -X "$1" "$BASE$2" -H "Authorization: Bearer $OAA_API_KEY" -H "Content-Type: application/json" -d "$3"
+    curl -sS -X "$1" "$BASE$2" -H "Authorization: Bearer $OAA_API_KEY" -H "Content-Type: application/json" --data-binary "$3"
   else
     curl -sS -X "$1" "$BASE$2" -H "Authorization: Bearer $OAA_API_KEY"
   fi
 }
 status_of() { printf '%s' "$1" | grep -o '"status":"[a-z_]*"' | head -1 | cut -d'"' -f4; }
 
-body=$(api POST /v1/responses "{\"model\":\"$AGENT\",\"input\":\"$P\",\"background\":true}")
+request="{\"model\":\"$AGENT\",\"input\":\"$P\",\"background\":true}"
+if [ "${OAA_PRINT_REQUEST_EVIDENCE:-0}" = 1 ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash=$(printf '%s' "$request" | sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    hash=$(printf '%s' "$request" | shasum -a 256)
+  else
+    echo "request evidence needs sha256sum or shasum" >&2
+    exit 2
+  fi
+  bytes=$(printf '%s' "$request" | wc -c | tr -d '[:space:]')
+  printf 'prepared_request bytes=%s sha256=%s\n' "$bytes" "${hash%% *}" >&2
+fi
+body=$(api POST /v1/responses "$request")
 RUN=$(printf '%s' "$body" | grep -o '"id":"resp_[a-z0-9]*"' | head -1 | cut -d'"' -f4)
+[ -n "$RUN" ] || { echo "no accepted run ID was observed" >&2; exit 1; }
 echo "started $RUN"
 
 # Poll until the run ends or waits for an approval.

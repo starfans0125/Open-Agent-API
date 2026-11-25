@@ -50,6 +50,21 @@ const tools = [
       required: ['key'],
       additionalProperties: false,
     },
+    ...(process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA
+      ? {
+          outputSchema: {
+            type: 'object' as const,
+            properties: {
+              text: { type: 'string' },
+              ...(process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA === 'next'
+                ? { annotation: { type: 'string' } }
+                : {}),
+            },
+            required: ['text'],
+            additionalProperties: false,
+          },
+        }
+      : {}),
     annotations: { readOnlyHint: true, destructiveHint: false },
   },
 ];

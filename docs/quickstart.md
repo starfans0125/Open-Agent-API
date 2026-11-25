@@ -33,6 +33,8 @@ Updates to an existing profile are staged on the same volume. On a write conflic
 
 ## Step 1: Publish Your First Agent
 
+For a single application that only needs an ACP-compatible command, a standalone wrapper avoids operating a gateway. Use a gateway when callers need shared credentials, admission, approvals or durable run recovery. To compare setup cost, use the same offline task on fresh profiles and separately measure first call and recovery after interruption. Model and protocol compatibility must be checked on the intended versions.
+
 Pick whichever path matches what you already have on your machine:
 
 ### Option A: Wrap a Coding CLI Already Installed on Your Machine (Recommended)

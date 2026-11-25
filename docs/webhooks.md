@@ -179,6 +179,11 @@ def verify(secret: str, header: str, raw_body: bytes, tolerance: int = 300) -> b
 - The last 200 finished deliveries per endpoint are kept.
 - At most 10,000 pending items per endpoint, including recovery rows. Overflow preserves the queue head; discarded items count toward `overflow_total`. Materialized overflow deliveries are marked `failed` with `queue_overflow`. A recovery row discarded before materialization has no delivery ID.
 
+Verify the signature before using the delivery ID as a deduplication key. A retry or redelivery may
+send the same body and ID again; display at most one actionable reminder per authenticated delivery.
+Receiving or acknowledging the reminder is not an approval decision and is not proof that a
+downstream action happened exactly once.
+
 ## Outbound safety
 
 - The URL must be `http` or `https` and must not contain a user name or password.

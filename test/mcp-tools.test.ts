@@ -30,6 +30,7 @@ async function configuration(dir: string): Promise<WorkerConfig> {
   process.env.OAA_MCP_FIXTURE_SOURCE = path.join(dir, 'selected-note.txt');
   process.env.OAA_MCP_FIXTURE_SECRET = 'fixture-secret-not-a-real-account-credential';
   delete process.env.OAA_MCP_FIXTURE_DESCRIPTION;
+  delete process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA;
   await writeFile(process.env.OAA_MCP_FIXTURE_SOURCE, 'Explicitly selected MCP source note.');
   return workerSchema.parse({
     nodeId: 'local',
@@ -45,6 +46,7 @@ async function configuration(dir: string): Promise<WorkerConfig> {
           'OAA_MCP_FIXTURE_SOURCE',
           'OAA_MCP_FIXTURE_SECRET',
           'OAA_MCP_FIXTURE_DESCRIPTION',
+          'OAA_MCP_FIXTURE_OUTPUT_SCHEMA',
         ],
       },
     },
@@ -295,50 +297,58 @@ test('selected MCP preparation is non-executing, conservative and omits connecti
   }
 });
 
-test('prepared tool metadata drift is rejected before a tool call, without silently choosing another tool', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-mcp-drift-'));
-  const config = await configuration(dir);
-  let runtime: WorkerRuntime | undefined;
-  try {
-    const prepared = await prepareMcp(config, {
-      server: 'selected',
-      tool: 'read_note',
-      capability: 'private/note',
-      out: path.join(dir, 'prepared'),
-      effect: 'read',
-      approval: 'none',
-      exportResult: true,
-    });
-    const binding = JSON.parse(await readFile(prepared.binding, 'utf8'));
-    const merged = await withToolConfigs(config, [prepared.worker_tool]);
-    process.env.OAA_MCP_FIXTURE_DESCRIPTION = 'Changed descriptor requires a reviewed publication.';
-    runtime = new WorkerRuntime(merged);
-    const bundle = makeBundle(agent({ tools: [binding] }));
-    await runtime.install(bundle);
-    await assert.rejects(
-      () =>
-        runtime!.execute(
-          {
-            kind: 'tool',
-            binding,
-            arguments: { key: 'selected' },
-            context: { ...scope, runId: 'drift', digest: bundle.digest, files: [] },
-          },
-          AbortSignal.timeout(5000),
-          async () => {},
-        ),
-      (e) => e instanceof Fault && e.code === 'mcp_tool_changed',
-    );
-    assert.equal(
-      (await audit(dir)).some((e) => e.event === 'call'),
-      false,
-    );
-  } finally {
-    delete process.env.OAA_MCP_FIXTURE_DESCRIPTION;
-    await runtime?.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+for (const change of ['description', 'optional output field'] as const) {
+  test(`prepared MCP tool rejects ${change} drift before invoking the pinned tool`, async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'oaa-mcp-drift-'));
+    const config = await configuration(dir);
+    let runtime: WorkerRuntime | undefined;
+    try {
+      if (change === 'optional output field')
+        process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA = 'original';
+      const prepared = await prepareMcp(config, {
+        server: 'selected',
+        tool: 'read_note',
+        capability: 'private/note',
+        out: path.join(dir, 'prepared'),
+        effect: 'read',
+        approval: 'none',
+        exportResult: true,
+      });
+      const binding = JSON.parse(await readFile(prepared.binding, 'utf8'));
+      const merged = await withToolConfigs(config, [prepared.worker_tool]);
+      if (change === 'optional output field') process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA = 'next';
+      else
+        process.env.OAA_MCP_FIXTURE_DESCRIPTION =
+          'Changed descriptor requires a reviewed publication.';
+      runtime = new WorkerRuntime(merged);
+      const bundle = makeBundle(agent({ tools: [binding] }));
+      await runtime.install(bundle);
+      await assert.rejects(
+        () =>
+          runtime!.execute(
+            {
+              kind: 'tool',
+              binding,
+              arguments: { key: 'selected' },
+              context: { ...scope, runId: 'drift', digest: bundle.digest, files: [] },
+            },
+            AbortSignal.timeout(5000),
+            async () => {},
+          ),
+        (e) => e instanceof Fault && e.code === 'mcp_tool_changed',
+      );
+      assert.equal(
+        (await audit(dir)).some((e) => e.event === 'call'),
+        false,
+      );
+    } finally {
+      delete process.env.OAA_MCP_FIXTURE_DESCRIPTION;
+      delete process.env.OAA_MCP_FIXTURE_OUTPUT_SCHEMA;
+      await runtime?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('CLI-selected MCP binding reaches the same kernel execution and never copies its private server config', async () => {
   const s = await setup(

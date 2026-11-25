@@ -173,11 +173,18 @@ async function prompt(id, params) {
     log('cancel-acknowledged');
     return reply({ stopReason: 'cancelled' });
   }
-  if (turnMode === 'permission' || turnMode === 'permission-always') {
+  if (
+    ['permission', 'permission-always', 'permission-choices', 'permission-duplicate'].includes(
+      turnMode,
+    )
+  ) {
     const toolCall = {
       toolCallId: 'call-1',
-      title: 'Write outputs/approved.txt',
-      kind: 'edit',
+      title:
+        turnMode === 'permission-choices'
+          ? 'Choose the output destination'
+          : 'Write outputs/approved.txt',
+      kind: turnMode === 'permission-choices' ? 'other' : 'edit',
       rawInput: { path: 'outputs/approved.txt', content: 'approved' },
       locations: [{ path: 'outputs/approved.txt' }],
     };
@@ -190,7 +197,16 @@ async function prompt(id, params) {
           ]
         : [
             { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
-            { optionId: 'once', name: 'Allow', kind: 'allow_once' },
+            {
+              optionId: 'once',
+              name: turnMode === 'permission-choices' ? 'First destination' : 'Allow',
+              kind: 'allow_once',
+            },
+            ...(turnMode === 'permission-choices'
+              ? [{ optionId: 'second', name: 'Second destination', kind: 'allow_once' }]
+              : turnMode === 'permission-duplicate'
+                ? [{ optionId: 'no', name: 'Another permission', kind: 'allow_once' }]
+                : []),
             { optionId: 'no', name: 'Reject', kind: 'reject_once' },
           ];
     const answer = await ask('session/request_permission', { sessionId, toolCall, options });

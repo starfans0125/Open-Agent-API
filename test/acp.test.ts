@@ -332,6 +332,37 @@ test('ACP permission is refused on owner denial, without an approval bridge, or 
   }
 });
 
+test('ACP cancels choices a binary approval cannot express and never returns an ambiguous option ID', async () => {
+  for (const mode of ['permission-choices', 'permission-duplicate']) {
+    const dir = await tempDir();
+    try {
+      let asked = 0;
+      const r = recorder(() => {
+        asked++;
+        return { decision: 'approve' };
+      });
+      await assert.rejects(
+        runAcp(
+          acpAgent(),
+          acpWorker(dir, mode),
+          dir,
+          'choose',
+          AbortSignal.timeout(15_000),
+          r.emit,
+          undefined,
+          fast,
+        ),
+        code('permission_denied'),
+      );
+      assert.equal(asked, 0);
+      assert.ok((await fixtureLog(dir)).includes('permission:cancelled:'));
+      assert.equal(existsSync(path.join(dir, 'outputs/approved.txt')), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('ACP cancellation sends session/cancel and waits for the agent acknowledgement', async () => {
   const dir = await tempDir();
   try {

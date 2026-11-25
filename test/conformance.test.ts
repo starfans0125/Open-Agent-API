@@ -1173,6 +1173,96 @@ const a2aWorker = (extra: Json = {}) =>
   });
 const a2aAgent = agent({ engine: 'adapter/peer', model: 'default', instructions: '' });
 
+test('A2A checks an acknowledged new task after an early EOF without resending its message', async () => {
+  for (const protocolVersion of ['1.0', '0.3'] as const) {
+    for (const scenario of [
+      'complete',
+      'transport-lost',
+      'working',
+      'wrong-task',
+      'wrong-rpc',
+      'diverged',
+      'no-id',
+      'continued',
+    ] as const) {
+      const calls: string[] = [];
+      const legacy = protocolVersion === '0.3';
+      const state = (value: string) => (legacy ? value : 'TASK_STATE_' + value.toUpperCase());
+      const envelope = (id: unknown, result: Json) => ({ jsonrpc: '2.0', id, result });
+      const emit = recorder();
+      const fake: typeof fetch = async (_url, init) => {
+        const rpc = JSON.parse(String(init?.body));
+        calls.push(rpc.method);
+        const task = (id: string, status: string, text?: string) => ({
+          ...(legacy ? { kind: 'task' } : {}),
+          id,
+          contextId: 'cx',
+          status: { state: state(status) },
+          ...(text ? { artifacts: [{ parts: [{ text }] }] } : {}),
+        });
+        if (calls.length === 1) {
+          const marked = scenario === 'no-id' ? '' : 'acknowledged';
+          const update = task(marked, 'working', 'some ');
+          const frame =
+            'data: ' +
+            JSON.stringify(envelope(rpc.id, legacy ? update : { task: update })) +
+            '\n\n';
+          let sent = false;
+          const dropped = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) controller.error(new TypeError('fixture dropped the stream'));
+              else {
+                sent = true;
+                controller.enqueue(new TextEncoder().encode(frame));
+              }
+            },
+          });
+          return new Response(scenario === 'transport-lost' ? dropped : frame, {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        assert.equal(calls.length, 2);
+        assert.deepEqual(rpc.params, { id: 'acknowledged' });
+        return Response.json(
+          envelope(
+            scenario === 'wrong-rpc' ? 'unrelated-request' : rpc.id,
+            task(
+              scenario === 'wrong-task' ? 'unrelated-task' : 'acknowledged',
+              scenario === 'working' ? 'working' : 'completed',
+              scenario === 'diverged' ? 'different text' : 'some recovered output',
+            ),
+          ),
+        );
+      };
+      const run = runA2A(
+        a2aAgent,
+        a2aWorker({ protocolVersion }),
+        'fixture',
+        AbortSignal.timeout(5000),
+        emit.emit,
+        scenario === 'continued'
+          ? { state: 'input-required', taskId: 'acknowledged', contextId: 'cx' }
+          : undefined,
+        fake,
+      );
+      if (scenario === 'complete' || scenario === 'transport-lost') {
+        const answer = await run;
+        assert.equal(answer.text, 'some recovered output');
+        assert.equal(answer.nativeState.taskId, 'acknowledged');
+      } else {
+        await assert.rejects(
+          run,
+          (e) => e instanceof Fault && e.code === 'native_incomplete' && e.uncertain,
+        );
+      }
+      assert.deepEqual(calls, [
+        legacy ? 'message/stream' : 'SendStreamingMessage',
+        ...(['no-id', 'continued'].includes(scenario) ? [] : [legacy ? 'tasks/get' : 'GetTask']),
+      ]);
+    }
+  }
+});
+
 test('A2A: 1.0 and 0.3 request forms, input-required continuation, auth and protocol failures', async () => {
   const remote = remoteAgents();
   const restore = stubFetch(remote.routes);

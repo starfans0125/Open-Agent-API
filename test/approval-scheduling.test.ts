@@ -11,7 +11,7 @@ import { Store } from '../src/store/store.js';
 import { Fault, sleep } from '../src/core/util.js';
 import { ApprovalSuspension } from '../src/core/suspension.js';
 import { executeGraph, parseGraph } from '../src/lang/graph.js';
-import { setup, FixtureModel, agent, principal, waitFor } from './helpers.js';
+import { setup, FixtureModel, agent, principal, token, waitFor } from './helpers.js';
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 const submit = (s: Fixture, id = 'agent/review', input = 'review') =>
@@ -24,10 +24,11 @@ function installTool(
   name: string,
   approved: boolean,
   handler: LocalHandler,
+  revision?: { id: string; version: string },
 ): ToolBinding {
   const capability = capabilitySchema.parse({
-    id: `fixture/${name}`,
-    version: '1',
+    id: revision?.id ?? `fixture/${name}`,
+    version: revision?.version ?? '1',
     description: 'Local controlled approval fixture',
     placement: 'host-bound',
     nodeId: 'local',
@@ -634,6 +635,101 @@ for (const reopen of [false, true]) {
     }
   });
 }
+
+test('an accepted caller intent replay retrieves the original run after reopening without a second authorized write', async () => {
+  const model = basicModel();
+  const s = await setup(model, { approvalTimeoutMs: 60_000 });
+  let replacement: Awaited<ReturnType<typeof createGateway>> | undefined;
+  try {
+    const target = path.join(s.dir, 'idempotency-side-effect.txt');
+    const binding = installTool(s, 'guarded', true, async () => {
+      await appendFile(target, 'write\n', { mode: 0o600 });
+      return { value: 'recorded' };
+    });
+    s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [binding] })));
+    const body = { model: 'agent/review', input: 'identical request', background: true };
+    const headers = (key: string) => ({ authorization: `Bearer ${token}`, 'idempotency-key': key });
+    const send = (g: Pick<Fixture, 'app'>, key: string) =>
+      g.app.inject({ method: 'POST', url: '/v1/responses', headers: headers(key), payload: body });
+    const lost = await send(s, 'logical-intent-1');
+    assert.ok(lost.statusCode < 300, lost.body);
+    // The client discards the accepted response. The fixture keeps it only to check readback.
+    const first = lost.json().id;
+    const retried = await send(s, 'logical-intent-1');
+    assert.equal(retried.json().id, first);
+    await parked(s, first);
+    s.kernel.decide(principal, first, s.store.approvals(first)[0]!.id, 'approve');
+    assert.equal((await s.kernel.wait(first)).status, 'completed');
+    assert.equal(await readFile(target, 'utf8'), 'write\n');
+    await s.app.close();
+    replacement = await createGateway(
+      s.config,
+      new WorkerRuntime(s.runtime.config, s.runtime.handlers, new Map([['fixture', model]])),
+    );
+    const recovered = await send(replacement, 'logical-intent-1');
+    assert.equal(recovered.json().id, first);
+    assert.equal(await readFile(target, 'utf8'), 'write\n');
+    const newIntent = await send(replacement, 'logical-intent-2');
+    const second = newIntent.json().id;
+    assert.notEqual(second, first);
+    const current = replacement;
+    await waitFor(() => current.store.run(second).checkpoint.suspension?.kind === 'approval');
+    current.kernel.decide(principal, second, current.store.approvals(second)[0]!.id, 'approve');
+    assert.equal((await current.kernel.wait(second)).status, 'completed');
+    assert.equal(await readFile(target, 'utf8'), 'write\nwrite\n');
+  } finally {
+    await replacement?.app.close();
+    await s.cleanup();
+  }
+});
+
+test('publication changes cannot move an older decision onto the new capability version', async () => {
+  const executions: string[] = [];
+  const s = await setup(
+    new FixtureModel((a, messages) =>
+      messages.some((m) => m.role === 'tool')
+        ? { text: 'done' }
+        : { calls: [{ id: 'write', name: a.tools[0]!.name, arguments: {} }] },
+    ),
+    { approvalTimeoutMs: 60_000 },
+  );
+  try {
+    const v1 = installTool(s, 'guard_v1', true, async () => ({ value: executions.push('v1') }), {
+      id: 'fixture/write',
+      version: '1',
+    });
+    const v2 = installTool(s, 'guard_v2', true, async () => ({ value: executions.push('v2') }), {
+      id: 'fixture/write',
+      version: '2',
+    });
+    const v1Bundle = makeBundle(agent({ id: 'agent/review', tools: [v1] }));
+    const v2Bundle = makeBundle(agent({ id: 'agent/review', tools: [v2] }));
+    s.store.publish('owner', v1Bundle);
+    const first = submit(s);
+    await parked(s, first.id);
+    const original = s.store.approvals(first.id)[0]!;
+    assert.equal(original.detail.capability, v1.capability.id);
+    assert.equal(original.detail.version, '1');
+    s.store.publish('owner', v2Bundle);
+    const second = submit(s);
+    await parked(s, second.id);
+    const revised = s.store.approvals(second.id)[0]!;
+    assert.equal(revised.detail.capability, v2.capability.id);
+    assert.equal(revised.detail.version, '2');
+    assert.throws(() => s.kernel.decide(principal, second.id, original.id, 'approve'), {
+      code: 'stale_approval',
+    });
+    s.kernel.decide(principal, first.id, original.id, 'approve');
+    assert.equal((await s.kernel.wait(first.id)).status, 'completed');
+    assert.deepEqual(executions, ['v1']);
+    assert.equal(s.store.getApproval(revised.id, 'owner').status, 'pending');
+    s.kernel.decide(principal, second.id, revised.id, 'deny');
+    assert.equal((await s.kernel.wait(second.id)).error?.code, 'permission_denied');
+    assert.deepEqual(executions, ['v1']);
+  } finally {
+    await s.cleanup();
+  }
+});
 
 test('approval decisions arriving before the parking checkpoint are not lost', async () => {
   let writes = 0;
