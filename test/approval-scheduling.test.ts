@@ -577,10 +577,10 @@ test('approval decisions arriving before the parking checkpoint are not lost', a
   }
 });
 
-test('parked cancellations and denials expire remaining approvals without dispatching tools', async () => {
+test('parked cancellations and denials expire remaining approvals without dispatching tools', async (t) => {
   for (const decision of ['cancel', 'deny'] as const) {
     let writes = 0;
-    const s = await setup(basicModel(), { maxActiveRuns: 1, approvalTimeoutMs: 80 });
+    const s = await setup(basicModel(), { maxActiveRuns: 1, approvalTimeoutMs: 60_000 });
     try {
       const binding = installTool(s, 'guarded', true, async () => ({ value: ++writes }));
       s.store.publish('owner', makeBundle(agent({ id: 'agent/review', tools: [binding] })));
@@ -596,8 +596,19 @@ test('parked cancellations and denials expire remaining approvals without dispat
         () => s.kernel.decide(principal, run.id, action.id, 'approve'),
         /no longer pending/,
       );
-      await sleep(90);
+      // Replay the parked timer's wake after expiry, even if its cancellation raced an already queued callback.
+      const scheduler = (
+        s.kernel as unknown as { admission: { scheduleParked(id: string): boolean; pump(): void } }
+      ).admission;
+      const now = t.mock.method(Date, 'now', () => action.expiresAt + 1);
+      try {
+        scheduler.scheduleParked(run.id);
+        scheduler.pump();
+      } finally {
+        now.mock.restore();
+      }
       assert.equal(s.store.run(run.id).status, final.status);
+      assert.equal(writes, 0);
     } finally {
       await s.cleanup();
     }
