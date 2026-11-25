@@ -87,7 +87,7 @@ export function registerCatalogFeedRoutes(app: FastifyInstance, deps: CatalogFee
     const subscription = catalog.subscribe(req.principal, drain);
     try {
       stream = openEventStream(req, reply, auth, {}, 65536);
-      stream.onClose(subscription.close);
+      stream.onTransportClose(subscription.close);
       drain();
     } catch (error) {
       subscription.close();

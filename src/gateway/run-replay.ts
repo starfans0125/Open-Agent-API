@@ -6,7 +6,6 @@ import type { openEventStream } from './streams.js';
 const REPLAY_BATCH = 500;
 const REPLAY_PAGE_BYTES = 256 * 1024;
 const REPLAY_HIGH_WATER = 1024 * 1024;
-const REPLAY_STALL_MS = 30_000;
 
 type ReplayStream = Pick<
   ReturnType<typeof openEventStream>,
@@ -52,10 +51,7 @@ export function attachRunReplay(
         behind = false;
         for (;;) {
           if (stream.closed) return;
-          if (
-            stream.backlog() > REPLAY_HIGH_WATER &&
-            !(await stream.drained(REPLAY_HIGH_WATER, REPLAY_STALL_MS))
-          )
+          if (stream.backlog() > REPLAY_HIGH_WATER && !(await stream.drained(REPLAY_HIGH_WATER)))
             return;
           // Drop the page before any await: a paused socket only retains its write queue.
           if (!sendPage()) break;

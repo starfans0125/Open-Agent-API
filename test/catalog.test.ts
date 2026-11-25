@@ -440,15 +440,15 @@ test('the bounded SSE writer closes a slow-reader fixture and releases authoriza
   const s = await setup();
   class Raw extends EventEmitter {
     writableLength = 65537;
-    ended = false;
+    destroyed = false;
     written = 0;
     writeHead() {}
     flushHeaders() {}
     write() {
       this.written++;
     }
-    end() {
-      this.ended = true;
+    destroy() {
+      this.destroyed = true;
       this.emit('close');
     }
   }
@@ -462,7 +462,7 @@ test('the bounded SSE writer closes a slow-reader fixture and releases authoriza
     opened.onClose(() => cleaned++);
     assert.equal(s.store.events.listenerCount('authorization'), 1);
     assert.equal(opened.write('data: {}\n\n'), false);
-    assert.equal(raw.ended, true);
+    assert.equal(raw.destroyed, true);
     assert.equal(raw.written, 0);
     opened.close();
     assert.equal(cleaned, 1);

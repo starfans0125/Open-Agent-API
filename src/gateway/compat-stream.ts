@@ -200,7 +200,7 @@ export function streamEvents(
     release();
     throw error;
   }
-  stream.onClose(release);
+  stream.onTransportClose(release);
   let last = after;
   let roleSent = false;
   let seenTerminal = false;

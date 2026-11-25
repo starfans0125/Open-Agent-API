@@ -265,6 +265,8 @@ export class OverviewStreams {
       unsubscribe();
       clearTimeout(timer);
       clearInterval(refresher);
+    });
+    stream.onTransportClose(() => {
       const remaining = (this.perKey.get(key) ?? 1) - 1;
       if (remaining > 0) this.perKey.set(key, remaining);
       else this.perKey.delete(key);

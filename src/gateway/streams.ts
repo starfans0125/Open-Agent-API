@@ -2,6 +2,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Auth } from './auth.js';
 import { canonical, Fault } from '../core/util.js';
 
+const WRITE_CHUNK_BYTES = 128 * 1024;
+
 export function revalidateObservation(auth: Auth, req: FastifyRequest): void {
   const current = auth.revalidate(req.headers.authorization);
   const scope = (p: typeof current) =>
@@ -34,7 +36,7 @@ export function openEventStream(
   extra: Record<string, string> = {},
   bufferedBytes = 2 * 1024 * 1024,
   wireFormat: 'sse' | 'ndjson' | 'json' = 'sse',
-  options: { heartbeatMs?: number; heartbeatFrame?: string } = {},
+  options: { heartbeatMs?: number; heartbeatFrame?: string; stallMs?: number } = {},
 ) {
   revalidateObservation(auth, req);
   const raw = reply.raw;
@@ -47,55 +49,152 @@ export function openEventStream(
       ]),
   );
   let closed = false;
+  let finishing = false;
+  let transportDone = false;
   let pendingChunks: string[] = [];
   let pendingBytes = 0;
+  let fragment: { buffer: Buffer; offset: number } | undefined;
+  let blocked = false;
   let flushScheduled = false;
+  let watchdog: NodeJS.Timeout | undefined;
+  let smallest = 0;
+  let progressAt = 0;
   const cleanup = new Set<() => void>();
+  const transportCleanup = new Set<() => void>();
+  const drainObservers = new Set<(bytes: number) => void>();
+  const stallMs = options.stallMs ?? 30_000;
 
-  const flush = () => {
-    flushScheduled = false;
-    if (closed || !pendingChunks.length) return;
-    const payload = pendingChunks.length === 1 ? pendingChunks[0]! : pendingChunks.join('');
+  const resumeWrites = () => {
+    blocked = false;
+    flush();
+    sampleBacklog(true);
+  };
+  const discardWrites = () => {
     pendingChunks = [];
     pendingBytes = 0;
+    fragment = undefined;
+    blocked = false;
+    raw.off('drain', resumeWrites);
+  };
+  const backpressure = () => {
+    blocked = true;
+    raw.once('drain', resumeWrites);
+    watchBacklog();
+  };
+  function flush() {
+    flushScheduled = false;
+    if (transportDone || (closed && !finishing)) return;
     try {
-      raw.write(payload);
+      while (pendingBytes && !blocked) {
+        if (!fragment) {
+          const payload = pendingChunks.length === 1 ? pendingChunks[0]! : pendingChunks.join('');
+          pendingChunks = [];
+          if (pendingBytes <= WRITE_CHUNK_BYTES) {
+            pendingBytes = 0;
+            if (!raw.write(payload)) backpressure();
+            break;
+          }
+          const buffer = Buffer.from(payload);
+          pendingBytes = buffer.length;
+          fragment = { buffer, offset: 0 };
+        }
+        // Slice the encoded frame, not the SSE event. One large write otherwise hides partial
+        // socket progress until Node finishes that entire write.
+        const { buffer, offset } = fragment;
+        const end = Math.min(offset + WRITE_CHUNK_BYTES, buffer.length);
+        const part = buffer.subarray(offset, end);
+        pendingBytes -= part.length;
+        fragment = end === buffer.length ? undefined : { buffer, offset: end };
+        if (!raw.write(part)) backpressure();
+      }
+      if (finishing && !pendingBytes && !raw.writableEnded) raw.end();
     } catch {
       abortClose();
     }
-  };
+  }
 
-  const abortClose = () => {
+  const stopSending = () => {
     if (closed) return;
     closed = true;
-    pendingChunks = [];
-    pendingBytes = 0;
-    clearInterval(heartbeat);
-    stopAuthorization();
     for (const dispose of cleanup) dispose();
     cleanup.clear();
-    raw.end();
+  };
+
+  const finishTransport = () => {
+    if (transportDone) return;
+    transportDone = true;
+    stopSending();
+    discardWrites();
+    stopWatchdog();
+    clearInterval(heartbeat);
+    stopAuthorization();
+    raw.off('finish', finishTransport);
+    raw.off('close', finishTransport);
+    for (const dispose of transportCleanup) dispose();
+    transportCleanup.clear();
+  };
+  const abortClose = () => {
+    if (transportDone) return;
+    stopSending();
+    finishing = false;
+    discardWrites();
+    stopWatchdog();
+    raw.destroy();
   };
 
   const close = () => {
     if (closed) return;
+    stopSending();
+    finishing = true;
     flush();
-    abortClose();
+    if (finishing && !transportDone && !raw.writableFinished) watchBacklog();
+  };
+  const revoke = () => {
+    if (transportDone) return;
+    // A clean EOF is safe only when there are no queued response bytes left to disclose.
+    if (closed || raw.writableLength > 0) return abortClose();
+    discardWrites();
+    close();
   };
 
   const backlog = () => raw.writableLength + pendingBytes;
+  const stopWatchdog = () => {
+    clearInterval(watchdog);
+    watchdog = undefined;
+  };
+  const sampleBacklog = (progress = false) => {
+    if (transportDone) return;
+    const bytes = backlog();
+    for (const observe of drainObservers) observe(bytes);
+    if (!blocked && !finishing && !drainObservers.size) {
+      stopWatchdog();
+      return;
+    }
+    const now = performance.now();
+    if (progress || bytes < smallest) {
+      smallest = bytes;
+      progressAt = now;
+    } else if (now - progressAt >= stallMs) abortClose();
+  };
+  const watchBacklog = () => {
+    if (watchdog || transportDone) return;
+    smallest = backlog();
+    progressAt = performance.now();
+    // Live writes, replay and terminal drain all share this connection's progress clock.
+    watchdog = setInterval(sampleBacklog, Math.min(10, stallMs));
+  };
   // 上限保护的是「客户端不读」：已经积压的字节超过上限才断开。单帧再大（例如带完整输出的
   // 终态帧），只要积压没有超限就照常写出，否则这一帧在任何一次连接里都发不出去。
   // 帧的大小本身由输出上限约束。
   const write = (value: string) => {
     if (closed) return false;
-    const chunkBytes = Buffer.byteLength(value);
     if (backlog() > bufferedBytes) {
       abortClose();
       return false;
     }
+    if (!value.length) return true;
     pendingChunks.push(value);
-    pendingBytes += chunkBytes;
+    pendingBytes += Buffer.byteLength(value);
     if (pendingBytes >= 16_384) {
       flush();
     } else if (!flushScheduled) {
@@ -105,7 +204,7 @@ export function openEventStream(
     return !closed;
   };
 
-  const stopAuthorization = observeAuthorization(auth, req, abortClose);
+  const stopAuthorization = observeAuthorization(auth, req, revoke);
   const heartbeatFrame =
     options.heartbeatFrame ??
     (wireFormat === 'ndjson' ? '{"t":"ping"}\n' : wireFormat === 'json' ? '\n' : ': heartbeat\n\n');
@@ -114,7 +213,7 @@ export function openEventStream(
       revalidateObservation(auth, req);
       write(heartbeatFrame);
     } catch {
-      abortClose();
+      revoke();
     }
   }, options.heartbeatMs ?? 15000);
 
@@ -125,49 +224,46 @@ export function openEventStream(
         ? 'application/json; charset=utf-8'
         : 'text/event-stream; charset=utf-8';
 
-  reply.hijack();
-  raw.writeHead(200, {
-    ...headers,
-    'content-type': contentType,
-    'cache-control': 'no-store, no-cache',
-    connection: 'keep-alive',
-    'x-accel-buffering': 'no',
-    'x-content-type-options': 'nosniff',
-    ...extra,
-  });
-  raw.flushHeaders();
-  raw.once('close', abortClose);
+  raw.once('finish', finishTransport);
+  raw.once('close', finishTransport);
+  try {
+    reply.hijack();
+    raw.writeHead(200, {
+      ...headers,
+      'content-type': contentType,
+      'cache-control': 'no-store, no-cache',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+      'x-content-type-options': 'nosniff',
+      ...extra,
+    });
+    raw.flushHeaders();
+  } catch (error) {
+    abortClose();
+    finishTransport();
+    throw error;
+  }
   /**
    * 等积压降到 `lowWater` 以下（客户端读走了数据）。流关闭时返回 false；`stallMs` 内一个字节
    * 都没被读走时按慢客户端断开并返回 false。用于补发历史时按背压分批写。
    */
-  const drained = (lowWater: number, stallMs: number): Promise<boolean> => {
+  const drained = (lowWater: number): Promise<boolean> => {
     flush();
     if (closed) return Promise.resolve(false);
     if (backlog() <= lowWater) return Promise.resolve(true);
     return new Promise((resolve) => {
-      // 'drain' 之外再定时看一眼积压：并非每种 socket 都会在排空时发 'drain'。
-      let smallest = backlog();
-      let progressAt = Date.now();
       const done = (ok: boolean) => {
-        clearInterval(poll);
-        raw.off('drain', check);
+        drainObservers.delete(observe);
         cleanup.delete(onClosed);
         resolve(ok);
       };
       const onClosed = () => done(false);
-      function check() {
-        if (closed) return done(false);
-        const now = backlog();
-        if (now <= lowWater) return done(true);
-        if (now < smallest) {
-          smallest = now;
-          progressAt = Date.now();
-        } else if (Date.now() - progressAt >= stallMs) abortClose();
-      }
+      const observe = (bytes: number) => {
+        if (bytes <= lowWater) done(true);
+      };
+      drainObservers.add(observe);
       cleanup.add(onClosed);
-      raw.on('drain', check);
-      const poll = setInterval(check, 10);
+      watchBacklog();
     });
   };
 
@@ -182,6 +278,10 @@ export function openEventStream(
     onClose(dispose: () => void) {
       if (closed) dispose();
       else cleanup.add(dispose);
+    },
+    onTransportClose(dispose: () => void) {
+      if (transportDone) dispose();
+      else transportCleanup.add(dispose);
     },
   };
 }

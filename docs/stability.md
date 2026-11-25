@@ -276,6 +276,11 @@ reports stored event bytes per replay page and the Node response queue separatel
 RSS or the operating system's TCP buffers. Replay pages are bounded by stored payload bytes;
 an oversized legal event stands alone in its page. After backpressure clears, replay continues
 after the last event queued on that connection. Reconnecting clients use the last complete ID they received.
+Large SSE frames are split only at the HTTP write boundary, so the gateway can observe partial
+write progress without changing event IDs or payloads. A backpressured write or closing response
+with no queue progress for 30 seconds destroys the connection. A stream slot
+is held until Node finishes handing off the response or the connection closes; this does not
+confirm receipt by the client.
 
 New HTTP run submissions (including media jobs and workflow drafts) wait for SQLite's writer
 without blocking the gateway. The wait is at most the connection timeout or five seconds,
