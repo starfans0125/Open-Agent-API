@@ -24,9 +24,9 @@ import { PRODUCT_VERSION } from '../core/version.js';
 import { acpImageBlocks, type EngineImages } from './image-blocks.js';
 import { reasoningPrompt } from './reasoning-policy.js';
 import { acpApprovalDetail, AcpApprovalEvidence } from './acp-approval.js';
+import { AcpFrameReader } from './acp-framing.js';
 
 export const ACP_PROTOCOL_VERSION = 1;
-const MAX_FRAME_BYTES = AGENT_IO_LIMITS.frameBytes;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
 
 type Json = Record<string, unknown>;
@@ -130,8 +130,13 @@ export class AcpPeer {
       receipt?: ResponseReceipt;
     }
   >();
-  private buffered: Buffer[] = [];
-  private bufferedBytes = 0;
+  private readonly frames = new AcpFrameReader(
+    (line) => {
+      this.dispatch(line);
+      return !this.failure;
+    },
+    () => this.fail(protocolFault(ACP_TEXT.frameTooLarge)),
+  );
   private stderrTail = '';
   private closing = false;
   private exited = false;
@@ -159,6 +164,7 @@ export class AcpPeer {
       });
       child.once('close', (code, signal) => {
         this.exited = true;
+        this.frames.clear();
         if (!this.closing) {
           const detail = this.stderr();
           this.fail(
@@ -185,9 +191,12 @@ export class AcpPeer {
       ),
     );
     child.stdin.on('error', () => {});
-    child.stdout.on('data', (chunk: Buffer) => this.read(chunk));
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!this.failure) this.frames.push(chunk);
+    });
     child.stdout.on('end', () => {
-      if (this.bufferedBytes && !this.closing) this.fail(protocolFault(ACP_TEXT.partialLine));
+      if (this.frames.hasPartial && !this.closing) this.fail(protocolFault(ACP_TEXT.partialLine));
+      this.frames.clear();
     });
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-16_384);
@@ -195,27 +204,6 @@ export class AcpPeer {
   }
   stderr(): string {
     return redact(this.stderrTail.trim()).slice(-1000);
-  }
-  private read(chunk: Buffer): void {
-    let start = 0;
-    while (!this.failure) {
-      const newline = chunk.indexOf(10, start);
-      const end = newline === -1 ? chunk.length : newline;
-      if (end > start) {
-        this.bufferedBytes += end - start;
-        if (this.bufferedBytes > MAX_FRAME_BYTES) {
-          this.fail(protocolFault(ACP_TEXT.frameTooLarge));
-          return;
-        }
-        this.buffered.push(chunk.subarray(start, end));
-      }
-      if (newline === -1) return;
-      const line = Buffer.concat(this.buffered).toString('utf8').trim();
-      this.buffered = [];
-      this.bufferedBytes = 0;
-      start = newline + 1;
-      if (line) this.dispatch(line);
-    }
   }
   private dispatch(line: string): void {
     let parsed: unknown;
@@ -312,6 +300,7 @@ export class AcpPeer {
   fail(error: Error): void {
     if (this.failure) return;
     this.failure = error;
+    this.frames.clear();
     for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
     this.rejectFailed(error);
