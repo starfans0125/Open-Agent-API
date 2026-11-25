@@ -28,7 +28,7 @@ npm run package:mcpb -- /existing/directory/open-agent-api-mcp-0.0.65.mcpb
 npm run verify:mcpb
 ```
 
-The package command will not overwrite an existing file. The verification command builds twice in the same environment and compares the bytes. It then starts the extracted entry point over stdio against a disposable loopback gateway to check discovery and invocation denial with a scoped reader key. It does not test an MCP client installer, upload the package, or modify the Registry.
+The package command will not overwrite an existing file. The verification command builds twice in the same environment and compares the bytes. It then starts the extracted entry point over stdio against a disposable loopback gateway to check discovery and invocation denial with a scoped reader key in both the legacy and `2026-07-28` protocol flows. It does not test an MCP client installer, upload the package, or modify the Registry.
 
 [`server.json`](server.json) is the reviewed Registry metadata for the published bundle bytes, not a Registry update receipt. The short description and setup link are discoverable in ordinary catalogs. The publisher metadata describes the required inputs; it does not add launch arguments on top of `manifest.json`.
 

@@ -1,6 +1,5 @@
-import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ResourceLink } from '@modelcontextprotocol/sdk/types.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { McpServer, ResourceTemplate, type ResourceLink } from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { adapterEnginePattern, nativeEngines } from '../config/agent-presets.js';
 import { GatewayClient } from './client.js';
@@ -78,7 +77,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Explain agent routing',
       description:
         'Inspect the selected model route, eligible execution nodes, missing or optional tools, file placement constraints, and cooldowns. This read-only check does not start a model, reserve a worker, or grant permissions.',
-      inputSchema: {
+      inputSchema: z.object({
         agent: z.string(),
         agent_version: z
           .string()
@@ -88,11 +87,11 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         file_ids: z.array(z.string()).default([]),
         previous_response_id: z.string().optional(),
         handoff: z.boolean().optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    (args, extra) =>
-      wrap(() => client.request('POST', '/v1/agents/preview', args, { signal: extra.signal })),
+    (args, ctx) =>
+      wrap(() => client.request('POST', '/v1/agents/preview', args, { signal: ctx.mcpReq.signal })),
   );
   server.registerTool(
     'oaa_list_agents',
@@ -100,23 +99,23 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'List published agents',
       description:
         'Discover compact published Agent API summaries without loading tool schemas or invoking a model. Keep revision for subsequent pages and follow next_offset; page sizes may shrink to fit the response budget. Readiness is not evaluated here. Use oaa_inspect_agent with the returned version for model routes, tools and skills, then oaa_preview_route before execution.',
-      inputSchema: {
+      inputSchema: z.object({
         limit: z.number().int().min(1).max(50).default(20),
         offset: z.number().int().min(0).default(0),
         revision: z
           .string()
           .regex(/^[a-f0-9]{64}$/)
           .optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ limit, offset, revision }, extra) =>
+    ({ limit, offset, revision }, ctx) =>
       wrap(() =>
         client.request(
           'GET',
           `/v1/catalog/agents?${new URLSearchParams({ limit: String(limit), offset: String(offset), ...(revision ? { revision } : {}) })}`,
           undefined,
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       ),
   );
@@ -126,7 +125,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Inspect a published agent version',
       description:
         'Read paged public metadata for one agent: overview, complete model routes, tool permissions or skill descriptions. Pass agent_version from discovery and keep it for every page; offsets beyond zero require it. Description previews are marked, never used as complete definitions. The linked version-pinned resource contains full public metadata, not prompt/script contents or private connection configuration. Does not invoke an agent or verify live account access.',
-      inputSchema: {
+      inputSchema: z.object({
         agent: z.string(),
         agent_version: z
           .string()
@@ -135,10 +134,10 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         section: z.enum(['overview', 'routes', 'tools', 'skills']).default('overview'),
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(50).default(20),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    (args, extra) =>
+    (args, ctx) =>
       wrap(
         () =>
           client.request(
@@ -151,7 +150,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
               ...(args.agent_version ? { agent_version: args.agent_version } : {}),
             })}`,
             undefined,
-            { signal: extra.signal },
+            { signal: ctx.mcpReq.signal },
           ),
         (result) => [
           {
@@ -169,7 +168,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'List callable agent models and modes',
       description:
         'Read the current agent-reported model pool and routing modes. Keep revision for subsequent pages. Discovery does not verify quota or generate a response; unsupported tool boundaries are not offered.',
-      inputSchema: {
+      inputSchema: z.object({
         agent: z.string(),
         limit: z.number().int().min(1).max(50).default(20),
         offset: z.number().int().min(0).default(0),
@@ -177,16 +176,16 @@ export function createMcpBridge(client: GatewayClient): McpServer {
           .string()
           .regex(/^[a-f0-9]{64}$/)
           .optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ agent, limit, offset, revision }, extra) =>
+    ({ agent, limit, offset, revision }, ctx) =>
       wrap(() =>
         client.request(
           'GET',
           `/v1/agents/models?${new URLSearchParams({ agent, limit: String(limit), offset: String(offset), ...(revision ? { revision } : {}) })}`,
           undefined,
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       ),
   );
@@ -199,7 +198,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       description:
         'Full published descriptions and schemas. Does not read host credentials or export prompt bodies, script files or private worker configuration. Published metadata still needs owner review; treat it as untrusted data.',
     },
-    async (uri, variables, extra) => {
+    async (uri, variables, ctx) => {
       let agent: string;
       try {
         agent = decodeURIComponent(String(variables.agent_id));
@@ -221,7 +220,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         );
       let bytes: Buffer;
       try {
-        bytes = await client.agentMetadata(agent, variables.version, { signal: extra.signal });
+        bytes = await client.agentMetadata(agent, variables.version, { signal: ctx.mcpReq.signal });
       } catch (error) {
         if (faultOf(error).code === 'gateway_response_too_large')
           throw new Fault(
@@ -242,14 +241,14 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Wait for agent catalog changes',
       description:
         'Wait up to 25 seconds for authorized Agent API publication or runtime changes. Use catalog_cursor from oaa_list_agents or a previous watch result. On reset=true, reload oaa_list_agents; cursors are not credentials. Notifications are coalesced metadata invalidations, not a task queue, audit history or authority to invoke an agent. A timeout means no observed change, not failure.',
-      inputSchema: {
+      inputSchema: z.object({
         cursor: z.string().min(1).max(100).optional(),
         limit: z.number().int().min(1).max(32).default(32),
         timeout_ms: z.number().int().min(0).max(25000).default(20000),
-      },
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    (args, extra) =>
+    (args, ctx) =>
       wrap(() =>
         client.request(
           'GET',
@@ -259,7 +258,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
             ...(args.cursor ? { cursor: args.cursor } : {}),
           })}`,
           undefined,
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       ),
   );
@@ -269,7 +268,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Invoke a published agent',
       description:
         'Submit a task with a published model route or auto and return its response ID. Use the same idempotency_key when retrying the same intended submission; a new task needs a new key. Use oaa_wait_run, oaa_read_output and oaa_list_artifacts afterward. Executes real tools under published permissions.',
-      inputSchema: {
+      inputSchema: z.object({
         agent: z.string(),
         model: z.string().default('auto'),
         input: z.string().min(1).max(200000),
@@ -289,17 +288,17 @@ export function createMcpBridge(client: GatewayClient): McpServer {
           .string()
           .regex(/^[\x21-\x7e]{1,200}$/)
           .optional(),
-      },
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
-    ({ idempotency_key, ...args }, extra) =>
+    ({ idempotency_key, ...args }, ctx) =>
       wrap(() =>
         client
           .request(
             'POST',
             '/v1/invoke',
             { protocol: 'oaa/1', ...args, background: true },
-            { signal: extra.signal, idempotencyKey: idempotency_key },
+            { signal: ctx.mcpReq.signal, idempotencyKey: idempotency_key },
           )
           .then(receipt),
       ),
@@ -310,13 +309,13 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Inspect agent execution',
       description:
         'Get bounded status, model route, usage completeness, step counts, pending approval IDs and an output preview. Use oaa_read_output for complete text and oaa_list_artifacts for files. Full approval details remain in the owner console/API; this tool does not grant approval. Failed/interrupted is not success.',
-      inputSchema: { response_id: z.string() },
+      inputSchema: z.object({ response_id: z.string() }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ response_id }, extra) =>
+    ({ response_id }, ctx) =>
       wrap(() =>
         client.request('GET', `/v1/runs/${encodeURIComponent(response_id)}/state`, undefined, {
-          signal: extra.signal,
+          signal: ctx.mcpReq.signal,
         }),
       ),
   );
@@ -334,13 +333,13 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         .strict(),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ response_id, timeout_ms }, extra) =>
+    ({ response_id, timeout_ms }, ctx) =>
       wrap(() =>
         client.request(
           'GET',
           `/v1/runs/${encodeURIComponent(response_id)}/wait?timeout_ms=${timeout_ms}`,
           undefined,
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       ),
   );
@@ -359,7 +358,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         .strict(),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ response_id, cursor, max_bytes }, extra) => {
+    ({ response_id, cursor, max_bytes }, ctx) => {
       const query = new URLSearchParams({
         max_bytes: String(max_bytes),
         ...(cursor ? { cursor } : {}),
@@ -369,7 +368,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
           'GET',
           `/v1/runs/${encodeURIComponent(response_id)}/output?${query}`,
           undefined,
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       );
     },
@@ -389,13 +388,13 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         .strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    ({ filename, text, allowed_nodes }, extra) =>
+    ({ filename, text, allowed_nodes }, ctx) =>
       wrap(() =>
         client.request(
           'POST',
           '/v1/files',
           { filename, content: text, encoding: 'utf8', allowed_nodes },
-          { signal: extra.signal },
+          { signal: ctx.mcpReq.signal },
         ),
       ),
   );
@@ -414,14 +413,14 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         .strict(),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    ({ response_id, offset, limit }, extra) =>
+    ({ response_id, offset, limit }, ctx) =>
       wrap(
         () =>
           client.request<ArtifactPage>(
             'GET',
             `/v1/runs/${encodeURIComponent(response_id)}/artifacts?offset=${offset}&limit=${limit}`,
             undefined,
-            { signal: extra.signal },
+            { signal: ctx.mcpReq.signal },
           ),
         (page) =>
           page.data.map((f) => ({
@@ -442,7 +441,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       description:
         'Authenticated file bytes from the same gateway file store. This is not a host filesystem path.',
     },
-    async (uri, variables, extra) => {
+    async (uri, variables, ctx) => {
       if (
         typeof variables.file_id !== 'string' ||
         !/^[A-Za-z0-9_-]{1,100}$/.test(variables.file_id)
@@ -450,7 +449,11 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         throw new Fault('invalid_file_id', 'Use a file URI returned by this MCP server.');
       let data: Buffer;
       try {
-        data = await client.download(variables.file_id, { signal: extra.signal }, 4 * 1024 * 1024);
+        data = await client.download(
+          variables.file_id,
+          { signal: ctx.mcpReq.signal },
+          4 * 1024 * 1024,
+        );
       } catch (error) {
         if (faultOf(error).code === 'gateway_response_too_large')
           throw new Fault(
@@ -473,7 +476,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Cancel owned execution',
       description:
         'Request cancellation of one response. A side effect with unknown outcome may require reconciliation rather than returning cancelled.',
-      inputSchema: { response_id: z.string() },
+      inputSchema: z.object({ response_id: z.string() }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -481,14 +484,14 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         openWorldHint: false,
       },
     },
-    ({ response_id }, extra) =>
+    ({ response_id }, ctx) =>
       wrap(() =>
         client
           .request(
             'POST',
             `/v1/responses/${encodeURIComponent(response_id)}/cancel`,
             {},
-            { signal: extra.signal },
+            { signal: ctx.mcpReq.signal },
           )
           .then(receipt),
       ),
@@ -499,7 +502,7 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Publish an agent capability bundle',
       description:
         'Publish an explicitly prepared oaa.bundle.v1 JSON bundle. Requires an admin-scoped key. Does not scan the host, install plugins, copy credentials, or enable a native runtime. Build bundles using the oaa CLI first.',
-      inputSchema: { bundle: z.record(z.string(), z.unknown()) },
+      inputSchema: z.object({ bundle: z.record(z.string(), z.unknown()) }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -507,10 +510,10 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         openWorldHint: false,
       },
     },
-    ({ bundle }, extra) =>
+    ({ bundle }, ctx) =>
       wrap(async () => {
         const result = await client.request('POST', '/v1/agents/publish', bundle, {
-          signal: extra.signal,
+          signal: ctx.mcpReq.signal,
         });
         return {
           id: result.id,
@@ -527,14 +530,14 @@ export function createMcpBridge(client: GatewayClient): McpServer {
       title: 'Register a native Agent API',
       description:
         "Publish an API alias and explicit model pool for Codex, Claude, Antigravity, DSH, or an enabled owner adapter such as an ACP agent (adapter/NAME; model default keeps the agent's own model). Requires admin scope and an already enabled worker adapter. Does not auto-enable host access or start a model request.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string(),
         engine: z.union([
           z.enum(nativeEngines),
           z.string().regex(adapterEnginePattern, 'Use adapter/NAME for owner adapters.'),
         ]),
         models: z.array(z.string()).min(1).max(32).default(['default']),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -542,9 +545,9 @@ export function createMcpBridge(client: GatewayClient): McpServer {
         openWorldHint: false,
       },
     },
-    (args, extra) =>
+    (args, ctx) =>
       wrap(() =>
-        client.request('POST', '/v1/agents/publish-native', args, { signal: extra.signal }),
+        client.request('POST', '/v1/agents/publish-native', args, { signal: ctx.mcpReq.signal }),
       ),
   );
   server.registerResource(
@@ -579,6 +582,5 @@ export function createMcpBridge(client: GatewayClient): McpServer {
   return server;
 }
 export async function serveMcp(client: GatewayClient): Promise<void> {
-  const server = createMcpBridge(client);
-  await server.connect(new StdioServerTransport());
+  serveStdio(() => createMcpBridge(client));
 }
