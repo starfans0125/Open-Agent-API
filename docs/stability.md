@@ -501,6 +501,11 @@ journal write contains no image bytes or quota row and is left to ordinary orpha
 
 ## 3. Upgrades, backups and downgrades
 
+When upgrading a legacy catalog that has no per-run API-key usage table, the gateway creates it
+and records all previously counted interrupted-run usage in one transaction. An unreadable
+accounting record aborts the migration instead of publishing a partial table. Existing usage
+receipts are not reconstructed or overwritten from old run snapshots.
+
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database
   at its old version (tests: `streaming.test.ts`, `node-policy.test.ts`). Tests cover upgrades from

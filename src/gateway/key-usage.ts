@@ -4,44 +4,86 @@
  * 一个运行可能多次收尾（中断、恢复后再结束），每次带来的是它的累计 token。api_key_run_tokens
  * 记住每个运行已经计入密钥的数，只累加差额，所以同一运行的 token 只计一次。
  */
-import type { Principal } from '../core/contracts.js';
+import { LEGACY_SUBJECT, type Principal } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
+import { startupRunIds } from '../store/recovery-candidates.js';
+import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
 
 export type KeyUsageView = { usedTokens: number; usedRuns: number; activeRuns: number };
 type CountedRun = { keyId: string; tokens: number; receipt: string | null };
 
-export class KeyUsage {
-  private usageCache = new Map<string, { usedTokens: number; usedRuns: number }>();
-  private activeByKey = new Map<string, Set<string>>();
-  constructor(private readonly store: Store) {
-    const seeded = !!store.db
+function seedLegacyUsage(store: Store): void {
+  const incomplete = () =>
+    new Fault(
+      'persistence_failed',
+      'Could not verify the legacy run usage needed for upgrade.',
+      500,
+    );
+  // Only accounting evidence is needed. A damaged output cannot erase a known prior charge.
+  const read = store.prepare(`SELECT owner,subject,status,CASE WHEN json_valid(payload) THEN
+    CASE WHEN json_type(payload,'$.checkpoint')='object'
+      AND coalesce(json_type(payload,'$.usage'),'null') IN ('object','null') THEN json_extract(payload,
+      '$.id','$.owner','$.subject','$.status','$.checkpoint.keyId','$.usage.total_tokens') END
+    END AS evidence FROM runs WHERE id=?`);
+  const insert = store.prepare(
+    'INSERT INTO api_key_run_tokens(run_id,key_id,tokens) VALUES(?,?,?)',
+  );
+  for (const id of startupRunIds(store, ['interrupted'])) {
+    const row = read.get(id);
+    if (!row || typeof row.evidence !== 'string') throw incomplete();
+    const [savedId, owner, subject, status, keyId, usage] = JSON.parse(row.evidence) as unknown[];
+    if (
+      id !== savedId ||
+      owner !== row.owner ||
+      status !== 'interrupted' ||
+      status !== row.status ||
+      (subject != null && subject !== (row.subject ?? LEGACY_SUBJECT)) ||
+      (keyId != null && typeof keyId !== 'string') ||
+      (usage != null && (typeof usage !== 'number' || !Number.isSafeInteger(Math.floor(usage))))
+    )
+      throw incomplete();
+    const tokens = typeof usage === 'number' ? Math.max(0, Math.floor(usage)) : 0;
+    if (
+      typeof keyId === 'string' &&
+      keyId &&
+      tokens &&
+      Number(insert.run(id, keyId, tokens).changes) !== 1
+    )
+      throw incomplete();
+  }
+}
+
+function installUsageCatalog(store: Store): void {
+  const { db } = store;
+  // The legacy token table itself is the completion marker. Publish it only with the entire seed.
+  withSavepoint(db, () => {
+    const seeded = !!db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='api_key_run_tokens'")
       .get();
-    store.db.exec(
+    db.exec(
       'CREATE TABLE IF NOT EXISTS api_key_usage(key_id TEXT PRIMARY KEY,owner TEXT NOT NULL,used_tokens INTEGER NOT NULL DEFAULT 0,used_runs INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS api_key_run_tokens(run_id TEXT PRIMARY KEY,key_id TEXT NOT NULL,tokens INTEGER NOT NULL,settlement TEXT)',
     );
     if (
-      !store.db
+      !db
         .prepare('PRAGMA table_info(api_key_run_tokens)')
         .all()
         .some((c) => c.name === 'settlement')
     )
-      store.db.exec('ALTER TABLE api_key_run_tokens ADD COLUMN settlement TEXT');
-    store.db.exec(
+      db.exec('ALTER TABLE api_key_run_tokens ADD COLUMN settlement TEXT');
+    db.exec(
       'CREATE TABLE IF NOT EXISTS api_key_pending_runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,key_id TEXT NOT NULL)',
     );
-    // 升级前的版本在运行中断时已经把它的累计 token 整体计入密钥：第一次建表时据此补记，
-    // 这些运行之后恢复并结束，只再计差额。终态的运行不会再收尾，不需要补记。
-    if (!seeded)
-      for (const run of store.recoveryRuns(['interrupted'])) {
-        const keyId = run.checkpoint.keyId;
-        const tokens = Math.max(0, Math.floor(run.usage?.total_tokens ?? 0));
-        if (keyId && tokens > 0)
-          store
-            .prepare('INSERT OR IGNORE INTO api_key_run_tokens(run_id,key_id,tokens) VALUES(?,?,?)')
-            .run(run.id, keyId, tokens);
-      }
+    // Those older interruptions already charged their cumulative usage. Only a later delta is new.
+    if (!seeded) seedLegacyUsage(store);
+  });
+}
+
+export class KeyUsage {
+  private usageCache = new Map<string, { usedTokens: number; usedRuns: number }>();
+  private activeByKey = new Map<string, Set<string>>();
+  constructor(private readonly store: Store) {
+    installUsageCatalog(store);
     for (const row of this.store
       .prepare('SELECT key_id,used_tokens,used_runs FROM api_key_usage')
       .all()) {
