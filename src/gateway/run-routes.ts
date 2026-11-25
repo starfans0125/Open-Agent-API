@@ -152,6 +152,30 @@ export function registerRunRoutes(app: FastifyInstance, context: RunRouteContext
       .type('application/json')
       .send(store.stepContent(run.id, run.owner, (req.params as { step: string }).step));
   });
+  app.get('/v1/runs/:id/steps/:step/a2a-task', async (req, reply) => {
+    const params = req.params as { id: string; step: string };
+    const release = streamSlots(store).acquire(req.principal);
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    const off = observeAuthorization(auth, req, (error) => controller.abort(error));
+    reply.raw.once('close', disconnect);
+    try {
+      revalidateObservation(auth, req);
+      const observed = await kernel.lookupA2ATask(
+        req.principal,
+        params.id,
+        params.step,
+        controller.signal,
+      );
+      revalidateObservation(auth, req);
+      reply.header('Cache-Control', 'no-store');
+      return { evidence: 'a2a_task_observation', ...observed };
+    } finally {
+      release();
+      off();
+      reply.raw.off('close', disconnect);
+    }
+  });
   app.get('/v1/runs/:id/actions', async (req) => {
     const run = ownedIdentity(req);
     const issue = store.terminalPublications.issue(run.id);

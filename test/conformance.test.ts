@@ -15,6 +15,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpBridge } from '../src/client/mcp.js';
 import { GatewayClient } from '../src/client/client.js';
 import { runA2A } from '../src/engines/a2a.js';
+import type { A2AReceiptObservation } from '../src/core/a2a-receipt.js';
 import { runAdapter } from '../src/engines/adapter.js';
 import { builtin, makeBundle } from '../src/lang/bundle.js';
 import { workerSchema } from '../src/config/config.js';
@@ -1184,8 +1185,11 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
       'diverged',
       'no-id',
       'continued',
+      'conflicting-task',
+      'conflicting-context',
     ] as const) {
       const calls: string[] = [];
+      const receipts: A2AReceiptObservation[] = [];
       const legacy = protocolVersion === '0.3';
       const state = (value: string) => (legacy ? value : 'TASK_STATE_' + value.toUpperCase());
       const envelope = (id: unknown, result: Json) => ({ jsonrpc: '2.0', id, result });
@@ -1203,10 +1207,14 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
         if (calls.length === 1) {
           const marked = scenario === 'no-id' ? '' : 'acknowledged';
           const update = task(marked, 'working', 'some ');
-          const frame =
+          const event = (snapshot: Json) =>
             'data: ' +
-            JSON.stringify(envelope(rpc.id, legacy ? update : { task: update })) +
+            JSON.stringify(envelope(rpc.id, legacy ? snapshot : { task: snapshot })) +
             '\n\n';
+          let frame = event(update);
+          if (scenario === 'conflicting-task') frame += event(task('unrelated-task', 'working'));
+          if (scenario === 'conflicting-context')
+            frame += event({ ...update, contextId: 'other-cx' });
           let sent = false;
           const dropped = new ReadableStream<Uint8Array>({
             pull(controller) {
@@ -1244,6 +1252,9 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
           ? { state: 'input-required', taskId: 'acknowledged', contextId: 'cx' }
           : undefined,
         fake,
+        async (receipt) => {
+          receipts.push(receipt);
+        },
       );
       if (scenario === 'complete' || scenario === 'transport-lost') {
         const answer = await run;
@@ -1255,10 +1266,20 @@ test('A2A checks an acknowledged new task after an early EOF without resending i
           (e) => e instanceof Fault && e.code === 'native_incomplete' && e.uncertain,
         );
       }
+      const hasReceipt = !['no-id', 'continued'].includes(scenario);
+      const conflicting = scenario.startsWith('conflicting-');
       assert.deepEqual(calls, [
         legacy ? 'message/stream' : 'SendStreamingMessage',
-        ...(['no-id', 'continued'].includes(scenario) ? [] : [legacy ? 'tasks/get' : 'GetTask']),
+        ...(hasReceipt && !conflicting ? [legacy ? 'tasks/get' : 'GetTask'] : []),
       ]);
+      assert.equal(receipts.length, hasReceipt ? (conflicting ? 2 : 1) : 0);
+      if (hasReceipt) {
+        assert.equal(receipts[0]!.receipt.taskId, 'acknowledged');
+        assert.equal(receipts[0]!.receipt.contextId, 'cx');
+        assert.equal(receipts[0]!.invalidated, undefined);
+      }
+      if (conflicting)
+        assert.deepEqual(receipts[1], { receipt: receipts[0]!.receipt, invalidated: true });
     }
   }
 });

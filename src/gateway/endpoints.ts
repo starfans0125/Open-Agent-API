@@ -1,4 +1,5 @@
 /** 网关版本号：`/health`、`/v1/portal/site` 与 OpenAPI 描述共用这一处。 */
+import { A2A_TASK_RECOVERY } from '../core/a2a-receipt.js';
 export { PRODUCT_VERSION as GATEWAY_VERSION } from '../core/version.js';
 
 /** Versioned optional gateway capabilities; transport support is still checked per agent. */
@@ -8,6 +9,7 @@ export const GATEWAY_FEATURES = [
   'visual-workflows-v1',
   'media-jobs-v1',
   'a2a-adapters-v1',
+  A2A_TASK_RECOVERY,
   'acp-adapters-v1',
   'adapter-stream-v1',
   'agent-orchestration-v1',

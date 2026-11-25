@@ -18,6 +18,8 @@ import type { KernelRuntime } from './runtime.js';
 import { projectBrief } from './project-memory.js';
 import { mediaInstruction } from '../core/media.js';
 import { callerToolChoiceInstruction } from '../core/tool-choice.js';
+import { a2aReceiptObservation } from '../core/a2a-receipt.js';
+import { recordA2ATaskReceipt } from '../store/a2a-task-receipts.js';
 
 /**
  * 运行一个外部智能体（Claude Code、Codex、Antigravity、ACP、A2A、适配器）的一整轮：
@@ -69,6 +71,8 @@ export async function runNativeAgent(
   const preparing = rt.store.prepareSteps(run, [{ step: nativeStep }], signal);
   if (preparing) await preparing;
   const nativeStarted = Date.now();
+  const wantsReceipts = agent.engine.startsWith('adapter/');
+  let receiptWorker: string | undefined;
   session.pending(true);
   const result = await rt.hub
     .execute(
@@ -90,6 +94,7 @@ export async function runNativeAgent(
           projectBrief(rt.store, run) +
           mediaInstruction(run.checkpoint.media),
         nativeState: run.checkpoint.nativeState,
+        ...(wantsReceipts ? { a2aReceipts: true } : {}),
         context: await rt.context(run),
         ...(runSandboxed(run) ? { isolation: 'sandbox' as const } : {}),
         ...(nativeKey !== undefined ? { credential: { apiKey: nativeKey } } : {}),
@@ -99,7 +104,35 @@ export async function runNativeAgent(
       },
       bundle,
       signal,
-      session.emit,
+      async (event) => {
+        if (event.type !== 'a2a_receipt') return session.emit(event);
+        const observation = a2aReceiptObservation.safeParse(event.data);
+        if (!receiptWorker || !observation.success)
+          throw new Fault(
+            'invalid_protocol',
+            'Worker sent an invalid A2A task receipt.',
+            502,
+            true,
+          );
+        try {
+          await recordA2ATaskReceipt(
+            rt.store,
+            run,
+            nativeStep,
+            receiptWorker,
+            observation.data,
+            signal,
+          );
+        } catch {
+          throw new Fault(
+            'persistence_failed',
+            'Could not confirm the A2A task receipt.',
+            500,
+            true,
+          );
+        }
+        return { recorded: true };
+      },
       {
         requireStartReceipt: true,
         preferred:
@@ -107,6 +140,7 @@ export async function runNativeAgent(
             ? run.checkpoint.nativeState.nodeId
             : undefined,
         onStart: (node, fence) => {
+          if (wantsReceipts) receiptWorker = rt.hub.a2aReceiptWorker(node);
           nativeStep.status = 'running';
           nativeStep.nodeId = node;
           nativeStep.startedAt = Date.now();

@@ -564,6 +564,8 @@ export type Work =
       agent: AgentDefinition;
       input: string;
       nativeState?: Record<string, unknown>;
+      /** For a negotiated worker, request private acknowledgements of newly identified A2A tasks. */
+      a2aReceipts?: boolean;
       context: WorkContext;
       /** `sandbox`: run the CLI inside the worker's OS sandbox with an isolated HOME, or not at all. */
       isolation?: 'sandbox';
@@ -589,6 +591,6 @@ export type WorkResult =
  * `{ output: string }` or `{ error: string }`.
  */
 export type WorkEvent = {
-  type: 'text' | 'progress' | 'approval' | 'client_tool';
+  type: 'text' | 'progress' | 'approval' | 'client_tool' | 'a2a_receipt';
   data: Record<string, unknown>;
 };

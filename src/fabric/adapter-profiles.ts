@@ -31,16 +31,19 @@ export function advertisedAdapterProfiles(
 }
 
 /** Advertisement fragment for `WorkerRuntime.advertisement()`. */
-export function adapterProfileAdvert(
+export function adapterExecutionAdvert(
   config: WorkerConfig,
-  adapters: readonly (readonly [string, unknown])[],
-): { adapterProfiles?: Record<string, ConversionProfile> } {
+  adapters: readonly (readonly [string, WorkerConfig['adapters'][string]])[],
+): Pick<NonNullable<NodeAdvertisement['execution']>, 'adapterProfiles' | 'a2aTaskRecoveryVersion'> {
   return adapters.length
     ? {
         adapterProfiles: advertisedAdapterProfiles(
           config,
           adapters.map(([n]) => n),
         ),
+        ...(adapters.some(([, adapter]) => adapter.transport === 'a2a')
+          ? { a2aTaskRecoveryVersion: 1 as const }
+          : {}),
       }
     : {};
 }

@@ -16,6 +16,7 @@ import { NO_NEGOTIATION, advertisedExecution } from './advertised-execution.js';
 import { type Executor, WorkerRuntime } from './worker.js';
 import { sendArtifacts } from './artifact-transfer.js';
 import { NODE_HANDSHAKE_MS } from './node-messages.js';
+import { A2A_TASK_RECOVERY, a2aTaskReceipt } from '../core/a2a-receipt.js';
 
 type Emit = (event: WorkEvent) => Promise<Record<string, unknown> | void>;
 type WorkerJob = {
@@ -23,7 +24,7 @@ type WorkerJob = {
   leaseId: string;
   timer: NodeJS.Timeout;
   actions: Map<string, (answer: Record<string, unknown>) => void>;
-  kind: 'install' | 'execute';
+  kind: 'install' | 'execute' | 'a2a_lookup';
   failure?: Fault;
   chunk?: { index: number; offset: number; acknowledge: () => void };
 };
@@ -166,6 +167,7 @@ async function workerConnection(
             negotiated.traceContext = metadataUpdates && features.includes('trace-context-v1');
             negotiated.adapterProfiles =
               metadataUpdates && features.includes('conversion-profiles-v1');
+            negotiated.a2aTaskRecovery = metadataUpdates && features.includes(A2A_TASK_RECOVERY);
             if (Object.values(negotiated).some(Boolean)) advertise('advertisement');
             heartbeat = setInterval(
               () => {
@@ -215,7 +217,7 @@ async function workerConnection(
             return;
           }
           if (
-            !['install', 'execute'].includes(msg.type) ||
+            !['install', 'execute', 'a2a_lookup'].includes(msg.type) ||
             msg.protocol !== 'oaa/1' ||
             typeof msg.id !== 'string' ||
             typeof msg.leaseId !== 'string' ||
@@ -224,8 +226,8 @@ async function workerConnection(
             throw new Error('Invalid dispatch');
           if (
             jobs.size >= config.concurrency + 4 ||
-            (msg.type === 'execute' &&
-              [...jobs.values()].filter((j) => j.kind === 'execute').length >= config.concurrency)
+            (msg.type !== 'install' &&
+              [...jobs.values()].filter((j) => j.kind !== 'install').length >= config.concurrency)
           ) {
             send(ws, {
               type: 'result',
@@ -252,7 +254,12 @@ async function workerConnection(
           jobs.set(msg.id, job);
           const emit: Emit = async (event) => {
             if (controller.signal.aborted || ended) return noAnswer(event);
-            if (event.type !== 'approval' && event.type !== 'client_tool') {
+            if (event.type === 'a2a_receipt' && !negotiated.a2aTaskRecovery) return;
+            if (
+              event.type !== 'approval' &&
+              event.type !== 'client_tool' &&
+              event.type !== 'a2a_receipt'
+            ) {
               try {
                 send(ws, { type: 'event', id: msg.id, leaseId: job.leaseId, event });
               } catch (error) {
@@ -265,7 +272,9 @@ async function workerConnection(
               const actionId = id('action');
               const onAbort = () => {
                 actions.delete(actionId);
-                rejectAction(new Fault('cancelled', 'Approval interrupted.', 409));
+                rejectAction(
+                  new Fault('cancelled', 'Worker event acknowledgement interrupted.', 409),
+                );
               };
               controller.signal.addEventListener('abort', onAbort, { once: true });
               actions.set(actionId, (result) => {
@@ -282,6 +291,19 @@ async function workerConnection(
           };
           const task = (async () => {
             try {
+              if (msg.type === 'a2a_lookup') {
+                const payload = a2aTaskReceipt.safeParse(msg.payload);
+                if (!negotiated.a2aTaskRecovery || !runtime.lookupA2ATask || !payload.success)
+                  throw new Fault(
+                    'a2a_receipt_unavailable',
+                    'Cannot verify this A2A task receipt.',
+                    409,
+                  );
+                const result = await runtime.lookupA2ATask(payload.data, controller.signal);
+                checkAbort(controller.signal);
+                send(ws, { type: 'result', id: msg.id, leaseId: job.leaseId, result });
+                return;
+              }
               if (
                 msg.type === 'execute' &&
                 msg.payload?.kind === 'model' &&
@@ -298,12 +320,22 @@ async function workerConnection(
                   'Gateway did not negotiate native provider turn state.',
                   503,
                 );
+              let work = msg.payload as Work;
+              if (
+                msg.type === 'execute' &&
+                work.kind === 'native' &&
+                work.a2aReceipts &&
+                !negotiated.a2aTaskRecovery
+              ) {
+                const { a2aReceipts: _a2aReceipts, ...legacy } = work;
+                work = legacy;
+              }
               const result =
                 msg.type === 'install'
                   ? await runtime
                       .install(msg.payload, controller.signal)
                       .then(() => ({ installed: true }))
-                  : await runtime.execute(msg.payload as Work, controller.signal, emit);
+                  : await runtime.execute(work, controller.signal, emit);
               if (job.failure) throw job.failure;
               if ('providerState' in result && result.providerState && !negotiated.providerState)
                 throw new Fault(

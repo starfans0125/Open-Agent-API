@@ -219,6 +219,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS event_reconciliation ON events(run_id,id) WHERE type='step.reconciled';
       CREATE TABLE IF NOT EXISTS steps (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS step_run ON steps(run_id);
+      CREATE TABLE IF NOT EXISTS a2a_task_receipts (step_id TEXT PRIMARY KEY REFERENCES steps(id) ON DELETE CASCADE, started_at INTEGER NOT NULL, worker TEXT NOT NULL, payload TEXT NOT NULL, valid INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL, subject TEXT);
       CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), owner TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS approval_run ON approvals(run_id);

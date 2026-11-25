@@ -239,6 +239,11 @@ export const openapi = {
         'Bounded step previews and latest operator reconciliation',
       ],
       ['/v1/runs/{id}/steps/{step}/content', 'get', 'Download the full execution step JSON'],
+      [
+        '/v1/runs/{id}/steps/{step}/a2a-task',
+        'get',
+        'Owner-wide admin: read the original peer task for an uncertain A2A step; never resumes it',
+      ],
       ['/v1/runs/{id}/actions', 'get', 'Paginated pending approvals with bounded detail previews'],
       ['/v1/runs/{id}/actions/{action}/content', 'get', 'Download the full owned approval JSON'],
       [

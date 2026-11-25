@@ -159,6 +159,8 @@ const ROWS: Row[] = [
   ['run_not_attached', 409, 'run', _, '运行不在本网关进程中执行，无法在此取消', '稍后读取运行状态；仍无变化时联系 owner'],
   ['run_key_inactive', 409, 'run', _, '运行所属的密钥已过期、被吊销或已删除，不能恢复', '用仍然有效的密钥重新提交'],
   ['invalid_reconciliation', 409, 'run', _, '没有匹配的待核对步骤'],
+  ['a2a_receipt_unavailable', 409, 'run', _, '该步骤没有当前可验证的 A2A 任务凭据'],
+  ['a2a_recovery_unconfirmed', 502, 'run', _, '原对端未确认匹配的 A2A 任务状态'],
   ['effect_outcome_unknown', 409, 'run', _, '有副作用的操作结果未确认（运行记为 interrupted）'],
   ['gateway_restarted', null, 'run', _, '网关重启导致执行中断（运行错误码）'],
   ['run_timeout', null, 'run', _, '运行超过截止时间（运行错误码，状态 incomplete）'],

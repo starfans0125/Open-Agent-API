@@ -63,6 +63,7 @@ export const executionCapabilitiesSchema = z
       .optional(),
     /** W3C Trace Context + caller subject propagation; sent after `trace-context-v1`. */
     traceContextVersion: z.literal(1).optional(),
+    a2aTaskRecoveryVersion: z.literal(1).optional(),
     /** Static ConversionProfiles of enabled `adapter/<name>` entries; sent after `conversion-profiles-v1`. */
     adapterProfiles: z.record(z.string().max(200), conversionProfileSchema).optional(),
   })

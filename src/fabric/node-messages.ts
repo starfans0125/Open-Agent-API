@@ -9,6 +9,7 @@
 import { z } from 'zod';
 import type { Work, WorkEvent } from '../core/contracts.js';
 import { LIMITS } from '../core/limits.js';
+import { a2aTaskObservation } from '../core/a2a-receipt.js';
 
 const usageSchema = z
   .object({
@@ -67,7 +68,9 @@ const nativeResultSchema = z
   .passthrough();
 
 /** 按请求的种类校验 `result`；install 的结果网关不读，只要求是对象或缺失。 */
-export function workResultSchema(kind: 'install' | Work['kind']): z.ZodType<unknown> {
+export type NodeCallKind = 'install' | 'a2a_lookup' | Work['kind'];
+export function workResultSchema(kind: NodeCallKind): z.ZodType<unknown> {
+  if (kind === 'a2a_lookup') return a2aTaskObservation;
   if (kind === 'model') return modelResultSchema;
   if (kind === 'tool') return toolResultSchema;
   if (kind === 'native') return nativeResultSchema;
@@ -100,7 +103,7 @@ const eventSchema = z
     actionId: z.string().max(200).optional(),
     event: z
       .object({
-        type: z.enum(['text', 'progress', 'approval', 'client_tool']),
+        type: z.enum(['text', 'progress', 'approval', 'client_tool', 'a2a_receipt']),
         data: z.record(z.string(), z.unknown()),
       })
       .passthrough(),
@@ -188,7 +191,7 @@ export function parseNodeMessage(raw: string): NodeMessage {
 }
 
 /** 校验执行结果；不合规时抛 NodeProtocolError。 */
-export function checkWorkResult(kind: 'install' | Work['kind'], result: unknown): unknown {
+export function checkWorkResult(kind: NodeCallKind, result: unknown): unknown {
   const parsed = workResultSchema(kind).safeParse(result);
   if (!parsed.success)
     throw new NodeProtocolError(`invalid ${kind} result: ${issue(parsed.error)}`);

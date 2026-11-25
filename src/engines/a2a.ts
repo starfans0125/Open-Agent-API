@@ -16,7 +16,15 @@ import type { AgentDefinition } from '../core/contracts.js';
 import type { WorkerConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
 import type { NativeResult } from './native.js';
-import { Fault, checkAbort, redact } from '../core/util.js';
+import { Fault, checkAbort, redact, sha } from '../core/util.js';
+import {
+  A2A_LOOKUP_MS,
+  a2aTaskReceipt,
+  a2aTaskObservation,
+  type A2AReceiptObservation,
+  type A2ATaskReceipt,
+  type A2ATaskObservation,
+} from '../core/a2a-receipt.js';
 import { readResponseText, readSseStream } from '../providers/http-stream.js';
 import { AGENT_IO_LIMITS, bounded, record, type Emit } from './shared.js';
 
@@ -25,7 +33,6 @@ export type A2AAdapterConfig = Extract<WorkerConfig['adapters'][string], { trans
 export type FetchLike = typeof fetch;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
 const MAX_STREAM_BYTES = AGENT_IO_LIMITS.frameBytes;
-const READBACK_TIMEOUT_MS = 5_000;
 /** Terminal and interrupted states: the turn ends (and a 1.0 stream closes) on any of them. */
 const TERMINAL = new Set([
   'completed',
@@ -97,6 +104,115 @@ function headers(
   };
 }
 
+function configuredPeer(adapter: A2AAdapterConfig) {
+  validateEndpoint(adapter.url);
+  const version = adapter.protocolVersion ?? '1.0';
+  const fixed = headers(adapter, 'application/json', version);
+  // Only the digest is persisted. A credential or endpoint change revokes this receipt's use.
+  const peer = sha(JSON.stringify([adapter.url, version, fixed.authorization ?? null]));
+  return { url: adapter.url, version, fixed, peer };
+}
+
+function rpcFor(peer: ReturnType<typeof configuredPeer>, fetchImpl: FetchLike) {
+  return (method: string, params: Json, accept: string, signal: AbortSignal, id = randomUUID()) =>
+    fetchImpl(peer.url, {
+      method: 'POST',
+      redirect: 'error',
+      signal,
+      headers: { ...peer.fixed, accept },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+    });
+}
+
+async function taskSnapshot(
+  rpc: ReturnType<typeof rpcFor>,
+  version: '1.0' | '0.3',
+  taskId: string,
+  contextId: string | undefined,
+  signal: AbortSignal,
+): Promise<Json | undefined> {
+  const requestId = randomUUID();
+  const readSignal = AbortSignal.any([signal, AbortSignal.timeout(A2A_LOOKUP_MS)]);
+  try {
+    const response = await rpc(
+      version === '1.0' ? 'GetTask' : 'tasks/get',
+      { id: taskId },
+      'application/json',
+      readSignal,
+      requestId,
+    );
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const envelope = record(
+      JSON.parse(
+        await readResponseText(response, readSignal, {
+          maxBytes: MAX_STREAM_BYTES,
+          limitCode: 'adapter_output_limit',
+        }),
+      ),
+    );
+    if (envelope.jsonrpc !== '2.0' || envelope.id !== requestId || envelope.error) return undefined;
+    const task = record(envelope.result);
+    return task.id === taskId && (!contextId || task.contextId === contextId) ? task : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotText(task: Json) {
+  const artifacts = Array.isArray(task.artifacts)
+    ? task.artifacts.map((artifact) => partsText(record(artifact).parts)).join('')
+    : '';
+  return artifacts || partsText(record(record(task.status).message).parts);
+}
+
+export async function lookupA2ATask(
+  config: WorkerConfig,
+  receipt: A2ATaskReceipt,
+  signal: AbortSignal,
+  fetchImpl: FetchLike = globalThis.fetch,
+): Promise<A2ATaskObservation> {
+  checkAbort(signal);
+  const unavailable = () =>
+    new Fault(
+      'a2a_receipt_unavailable',
+      'The original A2A peer or credential is no longer configured.',
+      409,
+    );
+  const adapter = config.adapters[receipt.adapter];
+  if (!adapter?.enabled || adapter.transport !== 'a2a') throw unavailable();
+  let peer;
+  try {
+    peer = configuredPeer(adapter);
+  } catch {
+    throw unavailable();
+  }
+  if (receipt.peer !== peer.peer) throw unavailable();
+  const task = await taskSnapshot(
+    rpcFor(peer, fetchImpl),
+    peer.version,
+    receipt.taskId,
+    receipt.contextId,
+    signal,
+  );
+  checkAbort(signal);
+  const state = task && stateName(record(task.status).state);
+  const text = task && state === 'completed' ? snapshotText(task) : '';
+  const result = a2aTaskObservation.safeParse({
+    state,
+    ...(text && text.length <= MAX_TEXT ? { text } : {}),
+  });
+  if (!result.success)
+    throw new Fault(
+      'a2a_recovery_unconfirmed',
+      'The peer did not confirm the original A2A task outcome.',
+      502,
+    );
+  return result.data;
+}
+
 export async function runA2A(
   agent: AgentDefinition,
   config: WorkerConfig,
@@ -105,6 +221,7 @@ export async function runA2A(
   emit: Emit,
   state?: Record<string, unknown>,
   fetchImpl: FetchLike = globalThis.fetch,
+  remember?: (data: A2AReceiptObservation) => Promise<void>,
 ): Promise<NativeResult> {
   const name = agent.engine.startsWith('adapter/') ? agent.engine.slice('adapter/'.length) : '';
   const adapter = config.adapters[name];
@@ -113,8 +230,8 @@ export async function runA2A(
   if (adapter.transport !== 'a2a')
     throw new Fault('invalid_engine', 'This adapter does not use the A2A transport.');
   checkAbort(signal);
-  validateEndpoint(adapter.url);
-  const version = adapter.protocolVersion ?? '1.0';
+  const peer = configuredPeer(adapter);
+  const { version } = peer;
   const v1 = version === '1.0';
   const streaming = adapter.streaming !== false;
   let contextId = typeof state?.contextId === 'string' ? state.contextId : undefined;
@@ -128,22 +245,10 @@ export async function runA2A(
   const sendId = randomUUID();
   let observedTask: string | undefined;
   let conflictingTask = false;
+  let acknowledged: A2ATaskReceipt | undefined;
   const prompt = agent.instructions ? `${agent.instructions}\n\n${input}` : input;
   const controller = new AbortController();
-  const rpc = (
-    method: string,
-    params: Json,
-    accept: string,
-    abort: AbortSignal,
-    id = randomUUID(),
-  ) =>
-    fetchImpl(adapter.url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: abort,
-      headers: headers(adapter, accept, version),
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-    });
+  const rpc = rpcFor(peer, fetchImpl);
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
   let text = '';
@@ -198,6 +303,30 @@ export async function runA2A(
     ) {
       if (observedTask && observedTask !== seenId) conflictingTask = true;
       observedTask ??= seenId;
+      if (
+        acknowledged &&
+        typeof value.contextId === 'string' &&
+        value.contextId !== acknowledged.contextId
+      )
+        conflictingTask = true;
+      if (remember && !continuingTask) {
+        if (conflictingTask && acknowledged) {
+          await remember({ receipt: acknowledged, invalidated: true });
+          acknowledged = undefined;
+        }
+        if (!conflictingTask && !acknowledged) {
+          const proof = a2aTaskReceipt.safeParse({
+            adapter: name,
+            taskId: seenId,
+            contextId: value.contextId,
+            peer: peer.peer,
+          });
+          if (proof.success) {
+            await remember({ receipt: proof.data });
+            acknowledged = proof.data;
+          }
+        }
+      }
     }
     contextId = bounded(value.contextId, 256) ?? contextId;
     if (event.type === 'message') {
@@ -221,51 +350,12 @@ export async function runA2A(
   const readBack = async (): Promise<boolean> => {
     // An inherited task ID cannot by itself prove delivery of this continuation.
     if (continuingTask || conflictingTask || !observedTask || taskId !== observedTask) return false;
-    const requestId = randomUUID();
-    const readSignal = AbortSignal.any([
-      controller.signal,
-      AbortSignal.timeout(READBACK_TIMEOUT_MS),
-    ]);
-    let recovered: Json;
-    try {
-      const receipt = await rpc(
-        v1 ? 'GetTask' : 'tasks/get',
-        { id: observedTask },
-        'application/json',
-        readSignal,
-        requestId,
-      );
-      if (!receipt.ok) {
-        await receipt.body?.cancel().catch(() => {});
-        return false;
-      }
-      const envelope = record(
-        JSON.parse(
-          await readResponseText(receipt, readSignal, {
-            maxBytes: MAX_STREAM_BYTES,
-            limitCode: 'adapter_output_limit',
-          }),
-        ),
-      );
-      if (envelope.jsonrpc !== '2.0' || envelope.id !== requestId || envelope.error) return false;
-      recovered = record(envelope.result);
-    } catch {
-      return false;
-    }
+    const recovered = await taskSnapshot(rpc, version, observedTask, contextId, controller.signal);
     checkAbort(signal);
-    const result = record(recovered.status);
-    const current = stateName(result.state);
-    if (
-      recovered.id !== observedTask ||
-      (contextId && recovered.contextId !== contextId) ||
-      !current ||
-      !TERMINAL.has(current)
-    )
-      return false;
-    const snapshot = Array.isArray(recovered.artifacts)
-      ? recovered.artifacts.map((artifact) => partsText(record(artifact).parts)).join('')
-      : '';
-    const completeText = snapshot || partsText(record(result.message).parts);
+    if (!recovered) return false;
+    const current = stateName(record(recovered.status).state);
+    if (!current || !TERMINAL.has(current)) return false;
+    const completeText = snapshotText(recovered);
     if (current === 'completed' || current === 'input-required' || current === 'auth-required') {
       // Already delivered bytes are immutable. Never concatenate an unrelated or reordered snapshot.
       if (!completeText.startsWith(text) || completeText.length > MAX_TEXT) return false;

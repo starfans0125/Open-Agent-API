@@ -15,6 +15,7 @@ export type Negotiated = {
   toolFreeReasoning?: boolean;
   traceContext?: boolean;
   adapterProfiles?: boolean;
+  a2aTaskRecovery?: boolean;
 };
 export const NO_NEGOTIATION: Negotiated = {
   byok: false,
@@ -27,6 +28,7 @@ export const NO_NEGOTIATION: Negotiated = {
   toolFreeReasoning: false,
   traceContext: false,
   adapterProfiles: false,
+  a2aTaskRecovery: false,
 };
 
 export function advertisedExecution(
@@ -47,6 +49,7 @@ export function advertisedExecution(
     toolFreeReasoning,
     traceContextVersion,
     adapterProfiles,
+    a2aTaskRecoveryVersion,
     ...legacy
   } = execution;
   return {
@@ -62,6 +65,7 @@ export function advertisedExecution(
     ...(negotiated.agentPolicy && projectEngines ? { projectEngines } : {}),
     ...(negotiated.toolFreeReasoning && toolFreeReasoning ? { toolFreeReasoning } : {}),
     ...(negotiated.traceContext && traceContextVersion ? { traceContextVersion } : {}),
+    ...(negotiated.a2aTaskRecovery && a2aTaskRecoveryVersion ? { a2aTaskRecoveryVersion } : {}),
     ...(negotiated.adapterProfiles && adapterProfiles && Object.keys(adapterProfiles).length
       ? { adapterProfiles }
       : {}),

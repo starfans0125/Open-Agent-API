@@ -4,6 +4,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+- Owners can check an acknowledged A2A task on its original worker and peer after a gateway restart. The lookup never resends the message or changes the interrupted run.
 - ACP cancels ambiguous permission choices instead of selecting the first option. A2A can check an acknowledged new task once after early stream completion without re-sending the message.
 
 - Profile writers now report which protection or revision check stopped an edit. Windows staging verifies the actual permissions after an unconfirmed ACL update before retrying; it still refuses to publish from an unprotected temporary path.

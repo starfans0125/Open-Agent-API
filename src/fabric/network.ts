@@ -22,6 +22,7 @@ export { connectWorker };
 import {
   permits,
   modelPlacement,
+  permitsA2ATaskLookup,
   toolPlacement,
   workPlacement,
   workTarget,
@@ -46,11 +47,18 @@ import {
   checkWorkResult,
   parseNodeMessage,
   NODE_HANDSHAKE_MS,
+  type NodeCallKind,
   type NodeMessage,
 } from './node-messages.js';
 import type { ArtifactWriteStore } from '../store/large-artifacts.js';
 import type { DispatchFence } from '../store/step-preparation.js';
 import { IncomingArtifacts, ReceivedResultFault } from './artifact-transfer.js';
+import {
+  A2A_LOOKUP_MS,
+  A2A_TASK_RECOVERY,
+  type A2ATaskReceipt,
+  type A2ATaskObservation,
+} from '../core/a2a-receipt.js';
 
 const advertisementSchema = z
   .object({
@@ -76,7 +84,8 @@ type Pending = {
   leaseId: string;
   deadline: number;
   finishing?: boolean;
-  kind: 'install' | Work['kind'];
+  kind: NodeCallKind;
+  a2aReceipts?: true;
   cancellation?: Fault;
   transfers?: IncomingArtifacts;
 };
@@ -155,11 +164,15 @@ export class RemoteExecutor implements Executor {
     clearTimeout(p.timer);
     clearInterval(p.lease);
     // A sent cancellation is not evidence that the worker released its execution slot.
-    p.timer = setTimeout(() => this.socket.terminate(), this.leaseMs);
+    p.timer = setTimeout(() => {
+      if (p.kind === 'a2a_lookup') this.rejectPending(requestId, p, fault);
+      else this.socket.terminate();
+    }, this.leaseMs);
     try {
       send(this.socket, { type: 'cancel', id: requestId, leaseId: p.leaseId });
     } catch {
-      this.socket.terminate();
+      if (p.kind === 'a2a_lookup') this.rejectPending(requestId, p, fault);
+      else this.socket.terminate();
     }
   }
   /** 最近的线协议问题（拒绝的、忽略的消息），最多 50 条；只在内存，供诊断与测试。 */
@@ -225,10 +238,15 @@ export class RemoteExecutor implements Executor {
       if (msg.type === 'event') {
         if (p.cancellation) return;
         const event = msg.event;
+        if (event.type === 'a2a_receipt' && (!p.a2aReceipts || !msg.actionId))
+          return this.refuse('Unexpected private A2A receipt');
         void p
           .emit(event)
           .then((answer) => {
-            const answered = event.type === 'approval' || event.type === 'client_tool';
+            const answered =
+              event.type === 'approval' ||
+              event.type === 'client_tool' ||
+              event.type === 'a2a_receipt';
             if (answered && this.pending.get(key) === p && !p.cancellation && !p.finishing)
               send(this.socket, {
                 type: 'action',
@@ -247,7 +265,12 @@ export class RemoteExecutor implements Executor {
         this.cleanup(key);
         return p.reject(
           p.cancellation ??
-            new Fault(msg.error!.code, msg.error!.message, 502, msg.error!.uncertain),
+            new Fault(
+              msg.error!.code,
+              msg.error!.message,
+              p.kind === 'a2a_lookup' && msg.error!.code === 'a2a_receipt_unavailable' ? 409 : 502,
+              msg.error!.uncertain,
+            ),
         );
       }
       let result: unknown;
@@ -322,7 +345,7 @@ export class RemoteExecutor implements Executor {
     }
   }
   private call(
-    type: string,
+    type: 'install' | 'execute' | 'a2a_lookup',
     payload: unknown,
     signal: AbortSignal,
     emit: Emit,
@@ -356,7 +379,8 @@ export class RemoteExecutor implements Executor {
         Math.max(50, this.leaseMs / 3),
       );
       lease.unref();
-      const kind = type === 'execute' ? (payload as Work).kind : 'install';
+      const work = type === 'execute' ? (payload as Work) : undefined;
+      const kind = work?.kind ?? (type === 'a2a_lookup' ? type : 'install');
       this.pending.set(requestId, {
         resolve,
         reject,
@@ -368,6 +392,7 @@ export class RemoteExecutor implements Executor {
         leaseId,
         deadline: performance.now() + timeoutMs,
         kind,
+        ...(work?.kind === 'native' && work.a2aReceipts ? { a2aReceipts: true } : {}),
         ...((kind === 'native' || kind === 'tool') && this.artifactStore
           ? {
               transfers: new IncomingArtifacts(
@@ -419,6 +444,14 @@ export class RemoteExecutor implements Executor {
       const { trace: _trace, subject: _subject, ...legacyContext } = work.context;
       outbound = { ...work, context: legacyContext };
     }
+    if (
+      outbound.kind === 'native' &&
+      outbound.a2aReceipts &&
+      this.advert.execution?.a2aTaskRecoveryVersion !== 1
+    ) {
+      const { a2aReceipts: _a2aReceipts, ...legacy } = outbound;
+      outbound = legacy;
+    }
     return (await this.call(
       'execute',
       outbound,
@@ -427,6 +460,21 @@ export class RemoteExecutor implements Executor {
       work.kind === 'tool' ? work.binding.capability.timeoutMs : work.agent.limits.timeoutMs,
       allowedNodes,
     )) as WorkResult;
+  }
+  async lookupA2ATask(receipt: A2ATaskReceipt, signal: AbortSignal): Promise<A2ATaskObservation> {
+    if (this.advert.execution?.a2aTaskRecoveryVersion !== 1)
+      throw new Fault(
+        'capability_unavailable',
+        'The original worker cannot look up A2A tasks.',
+        503,
+      );
+    return (await this.call(
+      'a2a_lookup',
+      receipt,
+      signal,
+      async () => {},
+      A2A_LOOKUP_MS + 1_000,
+    )) as A2ATaskObservation;
   }
   async close(): Promise<void> {
     this.disconnect();
@@ -572,6 +620,52 @@ export class NodeHub {
     const node = this.nodes.get(nodeId);
     return !!node && !(node.executor instanceof RemoteExecutor);
   }
+  a2aReceiptWorker(id: string): string | undefined {
+    const node = this.nodes.get(id);
+    if (!node?.executor.lookupA2ATask) return undefined;
+    const { nodeId, owner, token } = node.credential;
+    const local = !(node.executor instanceof RemoteExecutor);
+    return sha(JSON.stringify([local, nodeId, owner, token]));
+  }
+  async lookupA2ATask(
+    owner: string,
+    agent: AgentDefinition,
+    source: { nodeId: string; worker: string; receipt: A2ATaskReceipt },
+    signal: AbortSignal,
+  ): Promise<A2ATaskObservation> {
+    checkAbort(signal);
+    const node = this.nodes.get(source.nodeId);
+    const unavailable = () =>
+      new Fault(
+        'capability_unavailable',
+        'The original authorized A2A worker is not available.',
+        503,
+      );
+    if (
+      this.closing ||
+      this.policy(source.nodeId) !== 'active' ||
+      !node?.executor.lookupA2ATask ||
+      this.a2aReceiptWorker(source.nodeId) !== source.worker
+    )
+      throw unavailable();
+    const advertisement = node.executor.advertisement();
+    const participant = { credential: node.credential, advertisement };
+    if (!permitsA2ATaskLookup(owner, agent, source.receipt.adapter, participant))
+      throw unavailable();
+    if (node.active >= advertisement.concurrency)
+      throw new Fault('queue_full', 'The original worker has no free lookup slot.', 429);
+    node.active++;
+    try {
+      const result = await node.executor.lookupA2ATask(source.receipt, signal);
+      checkAbort(signal);
+      if (this.policy(source.nodeId) !== 'active' || this.nodes.get(source.nodeId) !== node)
+        throw unavailable();
+      return result;
+    } finally {
+      node.active--;
+      this.pump();
+    }
+  }
   applyPolicy(policy: NodePolicy) {
     if (this.isLocal(policy.nodeId))
       throw new Fault(
@@ -711,6 +805,7 @@ export class NodeHub {
               'tool-free-reasoning-v1',
               'trace-context-v1',
               'conversion-profiles-v1',
+              A2A_TASK_RECOVERY,
               ...(this.artifactStore ? ['artifact-chunks-v1'] : []),
             ],
           });

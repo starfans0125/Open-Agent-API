@@ -354,6 +354,12 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 
 所有检查端点都需要 `read` scope 与该运行所属智能体的授权，即使是同一个 owner。它们不做任何模型/工具调用。偏移量分页是当前视图，不是跨请求的快照；待审批与按条件过滤的步骤计数可能减少。控制台会调整失效的页，并在刷新时保留审批草稿。它只为显式的下载读取完整记录，从不自动恢复一个不确定的操作。`reconcile` 记录一条人工断言，同时让运行保持中断；`resume` 是另一个需要调用授权的操作。OpenAPI 端点目录包含检查路径、路径参数与分页边界；它不是每个响应体的完整生成 schema。
 
+### 核对中断的 A2A 任务
+
+同一 owner 下具备全部智能体访问权限的 `admin` 可以调用 `GET /v1/runs/{id}/steps/{step}/a2a-task`。只接受 `interrupted` 运行中状态为 `uncertain` 的原生步骤，且该步骤曾收到并保存新任务的私有回执。网关与原执行节点都需支持此能力，节点和对端仍要与回执及原路由授权匹配。
+
+接口执行一次限时只读查询（1.0 的 `GetTask` 或 0.3 的 `tasks/get`），返回 `{evidence: "a2a_task_observation", state, text?}`；已完成任务可能附带有长度上限的文本。不返回远端标识或凭据。没有回执、回执矛盾、原授权失效或节点、对端身份发生变化，都可能使查询不可用。超时、对端 404 或不合法的响应只表示未能核实，不证明任务没有执行。查询不重发消息、不取消对端任务、不导入产物，也不修改运行状态；人工对账仍需单独操作。
+
 MCP 桥接复用这些端点。生成的启动器在免费测试套件里经官方 SDK 真实的 stdio 客户端演练过。`oaa_upload_text` 只接受显式提供的文本，从不接受本地路径。`oaa_invoke` 支持稳定的幂等键；已接受任务的回执保留 ID，而不是嵌入完整输出。`oaa_wait_run`、`oaa_read_output` 与 `oaa_list_artifacts` 补全了取回的流程。不暴露任何授予审批的 MCP 工具。
 
 产物按标准的 [MCP 资源链接与资源读取](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)暴露。`oaa://files/{id}` 返回经鉴权的 base64 文件字节，不是公开 URL，也不是本地文件系统路径。MCP 读取限制为 4 MiB 以约束传输帧；更大的文件明确失败，请改用经鉴权的 HTTP 或 `oaa download`。资源的内容是不受信任的数据。宿主专属的界面与安装行为，并不由 SDK 的互操作性推出。[MCP 请求取消](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)会传到待处理的 HTTP 等待/读取，而任务取消仍然是显式的 `oaa_cancel` 操作。
@@ -822,6 +828,8 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `run_not_attached` | 409 | 运行显示为进行中，但不在本网关进程中执行（数据不一致或由别的进程持有），取消请求没有被受理 |
 | `run_key_inactive` | 409 | 运行所属的密钥已过期、被吊销或已删除（或其账号已不存在），不能恢复。由 owner 的管理员密钥代为恢复别人的运行时出现；原密钥自己发起恢复时，过期与吊销在鉴权阶段就以 `key_expired` / `unauthorized` 拒绝 |
 | `invalid_reconciliation` | 409 | 没有匹配的待核对步骤 |
+| `a2a_receipt_unavailable` | 409 | 不存在可用回执，或原 A2A 执行节点或对端不可用 |
+| `a2a_recovery_unconfirmed` | 502 | 只读查询未确认原 A2A 任务状态 |
 | `effect_outcome_unknown` | 409 | 执行中的副作用无法确认，运行记为 interrupted。若运行创建时提交应答丢失且无法回读，错误中附分配的 `run_id`；先按 ID 查询，不要当作未创建而直接重发。 |
 | `gateway_restarted` | — | 网关重启导致执行中断（运行错误码） |
 | `run_timeout` | — | 运行超过截止时间（运行错误码，状态 incomplete） |

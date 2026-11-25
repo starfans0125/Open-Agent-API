@@ -123,7 +123,28 @@ export async function executeNative(
       root,
     );
   }
-  if (transport === 'a2a') return runA2A(agent, config, work.input, signal, emit, work.nativeState);
+  if (transport === 'a2a')
+    return runA2A(
+      agent,
+      config,
+      work.input,
+      signal,
+      emit,
+      work.nativeState,
+      undefined,
+      work.a2aReceipts
+        ? async (data) => {
+            const ack = await emit({ type: 'a2a_receipt', data });
+            if (ack?.recorded !== true)
+              throw new Fault(
+                'persistence_failed',
+                'A2A receipt publication was not confirmed.',
+                500,
+                true,
+              );
+          }
+        : undefined,
+    );
   if (transport === 'acp')
     return runAcp(
       agent,

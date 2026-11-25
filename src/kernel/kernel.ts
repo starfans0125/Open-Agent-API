@@ -1,6 +1,9 @@
 import { JsonSchemas } from '../core/schemas.js';
 import { setMaxListeners } from 'node:events';
 import type { Principal, Run, TraceContext, WorkContext } from '../core/contracts.js';
+import { isOwnerWide, visibleSubject } from '../core/contracts.js';
+import { Fault, scopeDenied } from '../core/util.js';
+import { recoverableA2ATask } from '../store/a2a-task-receipts.js';
 import { Store } from '../store/store.js';
 import type { RunWriteMode } from '../store/write-lock.js';
 import { NodeHub } from '../fabric/network.js';
@@ -218,6 +221,33 @@ export class Kernel {
   }
   cancel(principal: Principal, runId: string): Promise<Run> {
     return cancel(this.rt, principal, runId);
+  }
+  async lookupA2ATask(principal: Principal, runId: string, stepId: string, signal: AbortSignal) {
+    if (!isOwnerWide(principal)) throw scopeDenied();
+    const source = () => {
+      const run = this.store.runIdentity(runId, principal.owner, visibleSubject(principal));
+      authorize(principal, run.agentId, 'read');
+      this.store.terminalPublications.requireConfirmed(runId);
+      return {
+        run,
+        evidence: recoverableA2ATask(this.store, run.id, stepId),
+      };
+    };
+    const { run, evidence } = source();
+    const bundle = this.store.bundle(run.owner, run.agentId, evidence.digest);
+    const observation = await this.hub.lookupA2ATask(
+      run.owner,
+      bundle.agent,
+      evidence,
+      AbortSignal.any([signal, this.shutdown.signal]),
+    );
+    if (JSON.stringify(source().evidence) !== JSON.stringify(evidence))
+      throw new Fault(
+        'a2a_receipt_unavailable',
+        'The original A2A task receipt is no longer current.',
+        409,
+      );
+    return observation;
   }
   resume(principal: Principal, runId: string, providerKey?: string): Run {
     return resume(this.rt, principal, runId, providerKey);

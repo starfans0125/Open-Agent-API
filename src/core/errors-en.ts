@@ -102,6 +102,8 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   run_not_attached: ['The run is not executing in this gateway process, so it cannot be cancelled here.', 'Read the run status later; if nothing changes, contact the owner.'],
   run_key_inactive: ['The key that owns this run has expired, been revoked, or been deleted, so the run cannot be resumed.', 'Submit again with a key that is still valid.'],
   invalid_reconciliation: ['No matching step is waiting for reconciliation.'],
+  a2a_receipt_unavailable: ['There is no current verified A2A task receipt for this step.'],
+  a2a_recovery_unconfirmed: ['The original peer did not confirm a matching A2A task.'],
   effect_outcome_unknown: ['The outcome of an operation with side effects is unconfirmed (the run is marked interrupted).'],
   gateway_restarted: ['A gateway restart interrupted execution (run error code).'],
   run_timeout: ['The run passed its deadline (run error code, status incomplete).'],

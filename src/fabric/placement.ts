@@ -89,6 +89,21 @@ export function commonPlacement(request: PlacementRequest, node: PlacementNode):
     );
   return reasons;
 }
+export function permitsA2ATaskLookup(
+  owner: string,
+  agent: AgentDefinition,
+  adapter: string,
+  node: PlacementNode,
+): boolean {
+  const { advertisement, credential } = node;
+  return (
+    advertisement.execution?.a2aTaskRecoveryVersion === 1 &&
+    agent.engine === `adapter/${adapter}` &&
+    !commonPlacement({ owner, agent, files: [] }, node).length &&
+    permits(credential.capabilities, `native/${agent.engine}`) &&
+    advertisement.natives.includes(agent.engine)
+  );
+}
 export function modelPlacement(
   request: PlacementRequest,
   node: PlacementNode,

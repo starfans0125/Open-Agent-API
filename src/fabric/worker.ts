@@ -36,7 +36,9 @@ import {
 import type { NativeSandbox } from '../engines/native.js';
 import type { AcpTimings } from '../engines/acp.js';
 import * as img from './image-capabilities.js';
-import { adapterProfileAdvert } from './adapter-profiles.js';
+import { adapterExecutionAdvert } from './adapter-profiles.js';
+import { type A2ATaskReceipt, type A2ATaskObservation } from '../core/a2a-receipt.js';
+import { lookupA2ATask } from '../engines/a2a.js';
 import { safeEmit, type Emit } from '../engines/shared.js';
 import { adapterNamePattern } from '../config/agent-presets.js';
 import { collectProcess } from '../engines/process.js';
@@ -56,6 +58,7 @@ export interface Executor {
   advertisement(): NodeAdvertisement;
   install(bundle: AgentBundle, signal?: AbortSignal): Promise<void>;
   execute(work: Work, signal: AbortSignal, emit: Emit): Promise<WorkResult>;
+  lookupA2ATask?(receipt: A2ATaskReceipt, signal: AbortSignal): Promise<A2ATaskObservation>;
   close(): Promise<void>;
 }
 export type LocalHandler = (
@@ -173,7 +176,7 @@ export class WorkerRuntime implements Executor {
       execution: {
         agentPolicyVersion: 1,
         traceContextVersion: 1,
-        ...adapterProfileAdvert(this.config, adapters),
+        ...adapterExecutionAdvert(this.config, adapters),
         toolFreeReasoning: [
           'kernel',
           ...native
@@ -388,6 +391,9 @@ export class WorkerRuntime implements Executor {
     } finally {
       this.workspaceInFlight.delete(sessionKey);
     }
+  }
+  lookupA2ATask(receipt: A2ATaskReceipt, signal: AbortSignal): Promise<A2ATaskObservation> {
+    return lookupA2ATask(this.config, receipt, signal);
   }
   async execute(work: Work, signal: AbortSignal, emit: Emit): Promise<WorkResult> {
     checkAbort(signal);
