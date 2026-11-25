@@ -24,7 +24,7 @@ import { PRODUCT_VERSION } from '../core/version.js';
 import { acpImageBlocks, type EngineImages } from './image-blocks.js';
 import { reasoningPrompt } from './reasoning-policy.js';
 import { acpApprovalDetail, AcpApprovalEvidence } from './acp-approval.js';
-import { AcpFrameReader } from './acp-framing.js';
+import { NdjsonFrameReader } from './ndjson-framing.js';
 
 export const ACP_PROTOCOL_VERSION = 1;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
@@ -130,7 +130,7 @@ export class AcpPeer {
       receipt?: ResponseReceipt;
     }
   >();
-  private readonly frames = new AcpFrameReader(
+  private readonly frames = new NdjsonFrameReader(
     (line) => {
       this.dispatch(line);
       return !this.failure;

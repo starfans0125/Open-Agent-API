@@ -23,14 +23,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ClientTool } from '../core/contracts.js';
 import { id } from '../core/util.js';
-import { AGENT_IO_LIMITS, record, type Emit } from './shared.js';
+import { record, type Emit } from './shared.js';
+import { NdjsonFrameReader } from './ndjson-framing.js';
 
 export const CALLER_RELAY_NAME = 'oaa-caller';
 /** macOS 的 Unix 套接字路径上限约 104 字节；留出余量。 */
 const MAX_SOCKET_PATH = 100;
 /** 单次调用的参数、单次结果（序列化后）的字节上限。 */
 export const CALLER_RELAY_PAYLOAD_BYTES = 4 * 1024 * 1024;
-const MAX_FRAME_BYTES = AGENT_IO_LIMITS.frameBytes;
 
 /** ACP `session/new` 的 `mcpServers` 条目（stdio 形式）。 */
 export type AcpStdioMcpServer = {
@@ -53,27 +53,29 @@ export function relayTools(tools: ClientTool[]) {
   });
 }
 
-/** 换行分隔 JSON 的读取器；超过单条上限时调用 `overflow`。 */
-export function lineReader(onLine: (value: Record<string, unknown>) => void, overflow: () => void) {
-  let buffered = '';
-  return (chunk: Buffer | string) => {
-    buffered += chunk.toString();
-    let newline: number;
-    while ((newline = buffered.indexOf('\n')) >= 0) {
-      const line = buffered.slice(0, newline).trim();
-      buffered = buffered.slice(newline + 1);
-      if (!line) continue;
+/** Both ends of the relay use the same byte framing and stop when the socket closes. */
+export function readRelayLines(
+  socket: net.Socket,
+  onLine: (value: Record<string, unknown>) => void,
+) {
+  const reader = new NdjsonFrameReader(
+    (line) => {
       let parsed: unknown;
       try {
         parsed = JSON.parse(line);
       } catch {
-        overflow();
-        return;
+        socket.destroy();
+        return false;
       }
       onLine(record(parsed));
-    }
-    if (Buffer.byteLength(buffered) > MAX_FRAME_BYTES) overflow();
-  };
+      return !socket.destroyed;
+    },
+    () => socket.destroy(),
+  );
+  socket.on('data', (chunk: Buffer) => {
+    if (!socket.destroyed) reader.push(chunk);
+  });
+  socket.once('close', () => reader.clear());
 }
 
 const cliPath = () => fileURLToPath(new URL('../cli.js', import.meta.url));
@@ -139,50 +141,44 @@ export async function openCallerRelay(
         message = { type: 'result', id: callId, error: 'The caller tool result is too large.' };
       send(message);
     };
-    socket.on(
-      'data',
-      lineReader(
-        (message) => {
-          if (closed) return;
-          if (!authenticated) {
-            const offered = Buffer.from(typeof message.token === 'string' ? message.token : '');
-            const expected = Buffer.from(token);
-            // 只接受持有令牌的第一个连接。
-            if (
-              message.type !== 'hello' ||
-              claimed ||
-              offered.length !== expected.length ||
-              !timingSafeEqual(offered, expected)
-            ) {
-              socket.destroy();
-              return;
-            }
-            claimed = authenticated = true;
-            send({ type: 'tools', tools: listed });
-            return;
-          }
-          if (message.type !== 'call') return;
-          const callId = message.id;
-          const args = message.arguments ?? {};
-          if (Buffer.byteLength(JSON.stringify(args)) > CALLER_RELAY_PAYLOAD_BYTES) {
-            reply(callId, { error: 'The tool arguments are too large.' });
-            return;
-          }
-          const relayCallId = id('relay');
-          waiting.add(relayCallId);
-          emit({
-            type: 'client_tool',
-            data: { name: String(message.name ?? ''), arguments: args, relay_call_id: relayCallId },
-          })
-            .then(
-              (answer) => reply(callId, answer),
-              () => reply(callId, { error: 'The caller tool call ended without a result.' }),
-            )
-            .finally(() => waiting.delete(relayCallId));
-        },
-        () => socket.destroy(),
-      ),
-    );
+    readRelayLines(socket, (message) => {
+      if (closed) return;
+      if (!authenticated) {
+        const offered = Buffer.from(typeof message.token === 'string' ? message.token : '');
+        const expected = Buffer.from(token);
+        // 只接受持有令牌的第一个连接。
+        if (
+          message.type !== 'hello' ||
+          claimed ||
+          offered.length !== expected.length ||
+          !timingSafeEqual(offered, expected)
+        ) {
+          socket.destroy();
+          return;
+        }
+        claimed = authenticated = true;
+        send({ type: 'tools', tools: listed });
+        return;
+      }
+      if (message.type !== 'call') return;
+      const callId = message.id;
+      const args = message.arguments ?? {};
+      if (Buffer.byteLength(JSON.stringify(args)) > CALLER_RELAY_PAYLOAD_BYTES) {
+        reply(callId, { error: 'The tool arguments are too large.' });
+        return;
+      }
+      const relayCallId = id('relay');
+      waiting.add(relayCallId);
+      emit({
+        type: 'client_tool',
+        data: { name: String(message.name ?? ''), arguments: args, relay_call_id: relayCallId },
+      })
+        .then(
+          (answer) => reply(callId, answer),
+          () => reply(callId, { error: 'The caller tool call ended without a result.' }),
+        )
+        .finally(() => waiting.delete(relayCallId));
+    });
   });
   try {
     await new Promise<void>((resolve, reject) => {

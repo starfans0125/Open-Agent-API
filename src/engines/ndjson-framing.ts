@@ -5,7 +5,7 @@ const RETAIN_FRAGMENT_BYTES = 64 * 1024;
 const DIRECT_FRAGMENT_BYTES = 32 * 1024;
 
 /** Complete lines decode from the input chunk; only split lines use the bounded byte buffer. */
-export class AcpFrameReader {
+export class NdjsonFrameReader {
   private fragment: Buffer | undefined;
   private fragmentLength = 0;
   private blocks: Buffer[] | undefined;

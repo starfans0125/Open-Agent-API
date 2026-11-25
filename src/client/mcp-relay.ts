@@ -20,7 +20,7 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { CALLER_RELAY_NAME, lineReader } from '../engines/caller-relay.js';
+import { CALLER_RELAY_NAME, readRelayLines } from '../engines/caller-relay.js';
 import { Fault } from '../core/util.js';
 import { PRODUCT_VERSION } from '../core/version.js';
 
@@ -55,21 +55,15 @@ export async function runMcpRelay(
     log(ready ? 'socket closed' : 'connection refused by the worker');
     finished(ready ? 2 : 3);
   });
-  socket.on(
-    'data',
-    lineReader(
-      (message) => {
-        if (message.type === 'tools' && Array.isArray(message.tools)) {
-          ready = true;
-          onTools(message.tools as Tool[]);
-        } else if (message.type === 'result' && typeof message.id === 'number') {
-          waiting.get(message.id)?.(message);
-          waiting.delete(message.id);
-        }
-      },
-      () => socket.destroy(),
-    ),
-  );
+  readRelayLines(socket, (message) => {
+    if (message.type === 'tools' && Array.isArray(message.tools)) {
+      ready = true;
+      onTools(message.tools as Tool[]);
+    } else if (message.type === 'result' && typeof message.id === 'number') {
+      waiting.get(message.id)?.(message);
+      waiting.delete(message.id);
+    }
+  });
   socket.once('connect', () => socket.write(JSON.stringify({ type: 'hello', token }) + '\n'));
 
   const tools = await Promise.race([listed, done.then(() => undefined)]);

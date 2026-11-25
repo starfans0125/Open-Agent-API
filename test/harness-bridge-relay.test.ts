@@ -47,7 +47,8 @@ test('mcp-relay: a waiting tools/call with a progressToken receives progress not
       }),
     );
     const progress: { progress: number; message?: string }[] = [];
-    const call = client.callTool({ name: 'lint', arguments: {} }, undefined, {
+    const text = '\u4e2d\ud83d\ude42';
+    const call = client.callTool({ name: 'lint', arguments: { text } }, undefined, {
       onprogress: (p) => progress.push(p),
       timeout: 10_000,
     });
@@ -57,9 +58,10 @@ test('mcp-relay: a waiting tools/call with a progressToken receives progress not
       [1, 2, 3],
     );
     assert.ok(progress.every((p) => typeof p.message === 'string' && p.message.length > 0));
-    answer.resolve({ output: 'clean' });
+    assert.deepEqual(events[0]?.data.arguments, { text });
+    answer.resolve({ output: text });
     const result = await call;
-    assert.deepEqual(result.content, [{ type: 'text', text: 'clean' }]);
+    assert.deepEqual(result.content, [{ type: 'text', text }]);
     const after = progress.length;
     await new Promise((resolve) => setTimeout(resolve, 150));
     assert.equal(progress.length, after, 'no progress after the call ended');
