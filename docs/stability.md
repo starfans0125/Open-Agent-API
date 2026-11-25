@@ -562,8 +562,9 @@ Live deletion checks current age, scope, ancestry and readbacks inside each
 after its window was visited is picked up on a later sweep. Dry runs use the same windows
 without taking the writer lock. Blobs
 are removed after their rows commit; a crash in between leaves orphaned blobs. A global prune
-walks the directory with a bounded read buffer instead of collecting all names and rechecks
-catalog rows, pending input claims and active writers before removing an old blob.
+walks the directory with a bounded read buffer and filters catalog records in batches.
+Before removing an old blob it still checks catalog rows and pending input claims together
+in one SQLite read, then checks for an active writer.
 On a live gateway a contended write lock is retried between event-loop turns within the existing SQLite timeout. After deletion the gateway uses a passive WAL checkpoint rather than waiting for long-lived readers; the WAL may stay allocated for reuse. An offline prune still uses a truncating checkpoint. Without `--vacuum`, SQLite reuses the freed pages, so the file stops
 growing at the size of the retained window instead of shrinking.
 

@@ -53,17 +53,24 @@ async function trial() {
     gc!();
     const baseline = process.memoryUsage().heapUsed;
     let firstLookupHeap: number | undefined;
-    let lookups = 0;
+    let catalogBatches = 0;
+    let finalLookups = 0;
     const prepare = db.prepare.bind(db);
     db.prepare = (sql) => {
       const stmt = prepare(sql);
-      if (sql === 'SELECT 1 FROM files WHERE id=?') {
-        const get = stmt.get.bind(stmt);
-        stmt.get = (...args: unknown[]) => {
-          if (lookups++ === 0) {
+      if (sql.startsWith('SELECT entry.value AS name FROM json_each(?)')) {
+        const all = stmt.all.bind(stmt);
+        stmt.all = (...args: unknown[]) => {
+          if (catalogBatches++ === 0) {
             gc!();
             firstLookupHeap = process.memoryUsage().heapUsed - baseline;
           }
+          return Reflect.apply(all, stmt, args) as ReturnType<typeof all>;
+        };
+      } else if (sql.startsWith('SELECT 1 FROM (SELECT ? AS value) AS entry')) {
+        const get = stmt.get.bind(stmt);
+        stmt.get = (...args: unknown[]) => {
+          finalLookups++;
           return Reflect.apply(get, stmt, args) as ReturnType<typeof get>;
         };
       }
@@ -71,11 +78,17 @@ async function trial() {
     };
     pruneChannel.subscribe(profile);
     assert.equal((await prune(store, { olderThanMs: 60_000, now })).files, 0);
-    assert.equal(lookups, files + 2);
+    assert.equal(catalogBatches, Math.ceil((files + 1) / 128));
+    assert.equal(finalLookups, 1);
     await assert.rejects(stat(orphan), { code: 'ENOENT' });
     assert.equal(db.prepare('SELECT count(*) AS n FROM files').get()!.n, files);
     assert.notEqual(firstLookupHeap, undefined);
-    return { post_gc_heap_delta_at_first_lookup: firstLookupHeap, sweep_ms: sweepMs, lookups };
+    return {
+      post_gc_heap_delta_at_first_lookup: firstLookupHeap,
+      sweep_ms: sweepMs,
+      catalog_batches: catalogBatches,
+      final_lookups: finalLookups,
+    };
   } finally {
     pruneChannel.unsubscribe(profile);
     store?.close();

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { isStagingArtifact, stageArtifact } from '../src/store/large-artifacts.js';
@@ -29,6 +30,7 @@ test('orphan sweep continues past the first directory buffer without deleting yo
 
 test('orphan sweep rechecks file registrations and input claims made during the stat', async (t) => {
   const s = await setup();
+  let writer: DatabaseSync | undefined;
   try {
     const db = s.store.db;
     const prepare = db.prepare.bind(db);
@@ -36,67 +38,99 @@ test('orphan sweep rechecks file registrations and input claims made during the 
     const known = 'file_' + 'a'.repeat(32);
     const pending = 'file_' + 'b'.repeat(32);
     const orphan = 'file_' + 'c'.repeat(32);
+    const moving = 'file_' + 'd'.repeat(32);
     const past = new Date(Date.now() - 120_000);
     await mkdir(dir, { recursive: true });
-    for (const name of [known, pending, orphan]) {
+    for (const name of [known, pending, orphan, moving]) {
       const file = path.join(dir, name);
       await writeFile(file, name);
       await utimes(file, past, past);
     }
     const observed = new Set<string>();
     let failure: unknown;
+    let transferred = false;
+    let finalChecks = 0;
+    writer = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
+    const publish = (db: DatabaseSync, id: string) => {
+      db.prepare('INSERT INTO files(id,owner,subject,payload) VALUES(?,?,?,?)').run(
+        id,
+        'owner',
+        'fixture',
+        JSON.stringify({
+          id,
+          owner: 'owner',
+          name: id + '.txt',
+          bytes: id.length,
+          sha256: 'fixture',
+          createdAt: Date.now(),
+        }),
+      );
+    };
     t.mock.method(db, 'prepare', (sql: string) => {
       const stmt = prepare(sql);
-      if (sql !== 'SELECT 1 FROM files WHERE id=?') return stmt;
-      const get = stmt.get.bind(stmt);
-      t.mock.method(stmt, 'get', (...args: Parameters<typeof get>) => {
-        const row = get(...args);
-        const name = String(args[0]);
-        if ((name === known || name === pending) && !observed.has(name) && !row) {
-          observed.add(name);
-          // The initial lookup saw no owner. The awaited stat lets this writer commit.
-          queueMicrotask(() => {
-            try {
-              if (name === known) {
-                prepare('INSERT INTO files(id,owner,subject,payload) VALUES(?,?,?,?)').run(
-                  known,
-                  'owner',
-                  'fixture',
-                  JSON.stringify({
-                    id: known,
-                    owner: 'owner',
-                    name: 'known.txt',
-                    bytes: known.length,
-                    createdAt: Date.now(),
-                  }),
-                );
-              } else {
-                prepare(`INSERT INTO oaa_inline_inputs(file_id,owner,subject,digest,bytes,identity,phase)
-                  VALUES(?,?,?,?,?,?,'writing')`).run(
-                  pending,
-                  'owner',
-                  'fixture',
-                  'fixture',
-                  pending.length,
-                  'fixture',
-                );
+      if (sql.startsWith('SELECT entry.value AS name FROM json_each(?)')) {
+        const all = stmt.all.bind(stmt);
+        t.mock.method(stmt, 'all', (...args: Parameters<typeof all>) => {
+          const rows = all(...args);
+          for (const row of rows) {
+            const name = String(row.name);
+            if (![known, pending, moving].includes(name)) continue;
+            observed.add(name);
+            // The batch saw no protection. The awaited stat lets these writes commit.
+            queueMicrotask(() => {
+              try {
+                if (name === known) publish(db, name);
+                else
+                  prepare(`INSERT INTO oaa_inline_inputs(file_id,owner,subject,digest,bytes,identity,phase)
+                    VALUES(?,?,?,?,?,?,'writing')`).run(
+                    name,
+                    'owner',
+                    'fixture',
+                    'fixture',
+                    name.length,
+                    'fixture',
+                  );
+              } catch (error) {
+                failure = error;
               }
+            });
+          }
+          return rows;
+        });
+      } else if (sql.startsWith('SELECT 1 FROM (SELECT ? AS value) AS entry')) {
+        const get = stmt.get.bind(stmt);
+        t.mock.method(stmt, 'get', (...args: Parameters<typeof get>) => {
+          const row = get(...args);
+          finalChecks++;
+          if (String(args[0]) === moving) {
+            assert.ok(row, 'the final snapshot still sees the pending claim');
+            writer!.exec('BEGIN IMMEDIATE');
+            try {
+              publish(writer!, moving);
+              writer!.prepare('DELETE FROM oaa_inline_inputs WHERE file_id=?').run(moving);
+              writer!.exec('COMMIT');
             } catch (error) {
-              failure = error;
+              if (writer!.isTransaction) writer!.exec('ROLLBACK');
+              throw error;
             }
-          });
-        }
-        return row;
-      });
+            transferred = true;
+          }
+          return row;
+        });
+      }
       return stmt;
     });
     await prune(s.store, { olderThanMs: 60_000, live: true });
     assert.ifError(failure);
-    assert.deepEqual([...observed].sort(), [known, pending]);
-    assert.equal(await readFile(path.join(dir, known), 'utf8'), known);
-    assert.equal(await readFile(path.join(dir, pending), 'utf8'), pending);
+    assert.deepEqual([...observed].sort(), [known, pending, moving]);
+    assert.equal(transferred, true);
+    assert.equal(finalChecks, 4);
+    for (const name of [known, pending, moving])
+      assert.equal(await readFile(path.join(dir, name), 'utf8'), name);
+    assert.ok(prepare('SELECT 1 FROM files WHERE id=?').get(moving));
     await assert.rejects(readFile(path.join(dir, orphan)), { code: 'ENOENT' });
   } finally {
+    writer?.close();
     await s.cleanup();
   }
 });

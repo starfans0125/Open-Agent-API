@@ -398,21 +398,44 @@ async function executePrune(
 /** Blobs left behind by an interrupted prune (row gone, file still on disk). */
 async function sweepOrphanBlobs(db: DatabaseSync, root: string, cutoff: number): Promise<void> {
   const dir = path.join(root, 'files');
-  const known = db.prepare('SELECT 1 FROM files WHERE id=?');
-  const pending = hasTable(db, 'oaa_inline_inputs')
-    ? db.prepare('SELECT 1 FROM oaa_inline_inputs WHERE file_id=?')
-    : undefined;
-  const protectedBlob = (name: string) =>
-    known.get(name) || pending?.get(name) || isStagingArtifact(db, name);
-  const entries = await opendir(dir, { bufferSize: 128 }).catch(() => undefined);
+  const protectedInCatalog = `EXISTS(SELECT 1 FROM main.files WHERE id=entry.value)
+    ${
+      hasTable(db, 'oaa_inline_inputs')
+        ? 'OR EXISTS(SELECT 1 FROM main.oaa_inline_inputs WHERE file_id=entry.value)'
+        : ''
+    }`;
+  const candidates = db.prepare(
+    `SELECT entry.value AS name FROM json_each(?) AS entry WHERE NOT (${protectedInCatalog})`,
+  );
+  // A claim can move from pending inputs to files. Both guards must see the same snapshot.
+  const protectedBlob = db.prepare(
+    `SELECT 1 FROM (SELECT ? AS value) AS entry WHERE ${protectedInCatalog}`,
+  );
+  const batchSize = 128;
+  const entries = await opendir(dir, { bufferSize: batchSize }).catch(() => undefined);
   if (!entries) return;
+  const names: string[] = [];
+  const sweepBatch = async () => {
+    for (const row of candidates.all(JSON.stringify(names))) {
+      const name = String(row.name);
+      if (isStagingArtifact(db, name)) continue;
+      const file = path.join(dir, name);
+      const info = await stat(file).catch(() => undefined);
+      if (
+        info?.isFile() &&
+        info.mtimeMs < cutoff &&
+        !protectedBlob.get(name) &&
+        !isStagingArtifact(db, name)
+      )
+        await rm(file, { force: true });
+    }
+    names.length = 0;
+  };
   for await (const { name } of entries) {
-    if (protectedBlob(name)) continue;
-    const file = path.join(dir, name);
-    const info = await stat(file).catch(() => undefined);
-    if (info?.isFile() && info.mtimeMs < cutoff && !protectedBlob(name))
-      await rm(file, { force: true });
+    names.push(name);
+    if (names.length === batchSize) await sweepBatch();
   }
+  if (names.length) await sweepBatch();
 }
 
 /**
