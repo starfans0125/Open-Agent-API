@@ -316,6 +316,7 @@ export function openEventStream(
     onTransportClose(dispose: () => void) {
       if (transportDone) dispose();
       else transportCleanup.add(dispose);
+      return () => transportCleanup.delete(dispose);
     },
   };
 }

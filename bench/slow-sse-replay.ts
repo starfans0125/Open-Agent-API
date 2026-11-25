@@ -8,6 +8,7 @@ import { AbortableWait } from '../src/core/abortable-wait.js';
 import type { RunEvent } from '../src/core/contracts.js';
 import { sha } from '../src/core/util.js';
 import { createGateway } from '../src/gateway/server.js';
+import { replayBudget } from '../src/gateway/replay-budget.js';
 import { streamSlots } from '../src/gateway/stream-slots.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { agent, FixtureModel, setup, token, waitFor } from '../test/helpers.js';
@@ -197,8 +198,11 @@ async function trial() {
     const timings = await new AbortableWait(report.promise).wait(AbortSignal.timeout(10_000));
     const memory = profiling?.finish();
     profiling = undefined;
+    const budget = replayBudget(gw.store);
+    const pausedBudget = budget.usage();
     requests.forEach((request) => request.destroy());
     await waitFor(() => streamSlots(gw.store).count(principal).subject === 0);
+    assert.deepEqual(budget.usage(), { bytes: 0, waiting: 0 });
     gw.store.recentHistory = recent;
     if (replay) gw.store.replayHistory = replay;
     gw.store.run = snapshot;
@@ -244,6 +248,7 @@ async function trial() {
       full_run_reads: snapshotReads,
       max_response_queue_bytes: Math.max(...queued),
       per_connection_queue_bytes: queued,
+      paused_replay_budget: pausedBudget,
       health_under_load: healthSummary(timings, launch, stopped),
       health_first_400ms: healthSummary(timings, launch, launch + 400),
       ...(memory ? { memory } : {}),

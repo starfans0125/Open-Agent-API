@@ -6,7 +6,7 @@ import type { Store } from '../store/store.js';
 import { terminal, type Run, type RunEvent, type Usage } from '../core/contracts.js';
 import { chatUsage, responseObject } from './protocol.js';
 import { claudeDelta, claudeDeltaUsage, claudeMessage } from './claude.js';
-import { openEventStream } from './streams.js';
+import { openEventStream, revalidateObservation } from './streams.js';
 import { writeNativeReplay } from './native-replay-wire.js';
 import { attachRunReplay } from './run-replay.js';
 import { streamSlots } from './stream-slots.js';
@@ -559,6 +559,8 @@ export function streamEvents(
   };
   attachRunReplay(store, runId, stream, {
     native: mode === 'native',
+    subject: req.principal.keyId ?? `${req.principal.owner}\n${req.principal.name}`,
+    revalidate: () => revalidateObservation(auth, req),
     cursor: () => last,
     event: onEvent,
     ready: afterReplay,

@@ -92,14 +92,13 @@ export function readEventHistory(
     });
 }
 
-/** Bound payloads before materializing them; a single oversized event can still advance. */
-export function readReplayPage(
+/** Plan without fetching payloads; a single oversized event can still advance. */
+export function planReplayPage(
   store: HistoryReader,
   runId: string,
   after: number,
   limit: number,
   maxBytes: number,
-  native: boolean,
 ) {
   let count = 0;
   let bytes = 0;
@@ -121,5 +120,22 @@ export function readReplayPage(
       break;
     }
   }
-  return { events: count ? readEventHistory(store, runId, after, count, native) : [], more };
+  return { count, bytes, more };
+}
+
+export type ReplayPagePlan = ReturnType<typeof planReplayPage>;
+
+export function readReplayPage(
+  store: HistoryReader,
+  runId: string,
+  after: number,
+  limit: number,
+  maxBytes: number,
+  native: boolean,
+  plan = planReplayPage(store, runId, after, limit, maxBytes),
+) {
+  return {
+    events: plan.count ? readEventHistory(store, runId, after, plan.count, native) : [],
+    more: plan.more,
+  };
 }
