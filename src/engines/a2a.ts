@@ -41,15 +41,8 @@ export type A2AAdapterConfig = Extract<WorkerConfig['adapters'][string], { trans
 export type FetchLike = typeof fetch;
 const MAX_TEXT = AGENT_IO_LIMITS.textChars;
 const MAX_STREAM_BYTES = AGENT_IO_LIMITS.frameBytes;
-/** Terminal and interrupted states: the turn ends (and a 1.0 stream closes) on any of them. */
-const TERMINAL = new Set([
-  'completed',
-  'failed',
-  'rejected',
-  'canceled',
-  'input-required',
-  'auth-required',
-]);
+const FINISHED_TASK = new Set(['completed', 'failed', 'rejected', 'canceled']);
+const TURN_END = new Set([...FINISHED_TASK, 'input-required', 'auth-required']);
 
 function headers(
   adapter: A2AAdapterConfig,
@@ -211,6 +204,7 @@ export async function runA2A(
   let acknowledged: A2ATaskReceipt | undefined;
   let sendAttempted = false;
   let outcomeConfirmed = false;
+  let peerFinished = false;
   const prompt = agent.instructions ? `${agent.instructions}\n\n${input}` : input;
   const controller = new AbortController();
   const rpc = rpcFor(peer, fetchImpl);
@@ -228,11 +222,9 @@ export async function runA2A(
     text += delta;
     await emit({ type: 'text', data: { delta } });
   };
-  const status = async (raw: unknown, final: boolean) => {
-    const value = record(raw);
-    const current = stateName(value.state) ?? 'unknown';
-    const said = partsText(record(value.message).parts);
-    if (TERMINAL.has(current)) {
+  const status = async (value: Json | undefined, current: string, final: boolean) => {
+    const said = partsText(record(value?.message).parts);
+    if (TURN_END.has(current)) {
       if (!observedTask)
         throw invalidA2AReply('A2A terminal status has no confirmed task identity.');
       finalState = current;
@@ -263,6 +255,8 @@ export async function runA2A(
     const value = event.value;
     const seenId = exactA2APeerId(event.type === 'task' ? value.id : value.taskId);
     const seenContext = exactA2APeerId(value.contextId);
+    if (event.type === 'task' && !seenId)
+      throw invalidA2AReply('A2A task reply did not identify its task.');
     if (
       (taskId && seenId && taskId !== seenId) ||
       (observedContext && seenContext && observedContext !== seenContext)
@@ -272,9 +266,14 @@ export async function runA2A(
     }
     observedContext ??= seenContext;
     contextId = observedContext ?? contextId;
+    const taskStatus =
+      event.type === 'task' || event.type === 'status' ? record(value.status) : undefined;
+    const current = stateName(taskStatus?.state) ?? 'unknown';
     if (event.type !== 'message') {
       observedTask ??= seenId;
       taskId ??= seenId;
+      // Remember the peer's terminal state before a local receipt/output callback can abort.
+      if (observedTask && FINISHED_TASK.has(current)) peerFinished = true;
       if (remember && !continuingTask && !acknowledged && seenId && seenContext) {
         const proof = a2aTaskReceipt.safeParse({
           adapter: name,
@@ -295,26 +294,26 @@ export async function runA2A(
       await append(partsText(value.parts));
       finalState ??= 'completed';
     } else if (event.type === 'task') {
-      if (!seenId) throw invalidA2AReply('A2A task reply did not identify its task.');
       if (!text)
         for (const artifact of Array.isArray(value.artifacts) ? value.artifacts : [])
           await append(partsText(record(artifact).parts));
-      await status(value.status, false);
+      await status(taskStatus, current, false);
     } else if (event.type === 'artifact') {
       if (!observedTask) throw invalidA2AReply('A2A artifact has no confirmed task identity.');
       await append(partsText(record(value.artifact).parts));
     } else {
-      await status(value.status, event.final);
+      await status(taskStatus, current, event.final);
     }
   };
   const readBack = async (): Promise<boolean> => {
     // An inherited task ID cannot by itself prove delivery of this continuation.
     if (continuingTask || !observedTask) return false;
     const recovered = await taskSnapshot(rpc, version, observedTask, contextId, controller.signal);
+    const taskStatus = record(recovered?.status);
+    const current = stateName(taskStatus.state);
+    if (current && FINISHED_TASK.has(current)) peerFinished = true;
     checkAbort(signal);
-    if (!recovered) return false;
-    const current = stateName(record(recovered.status).state);
-    if (!current || !TERMINAL.has(current)) return false;
+    if (!recovered || !current || !TURN_END.has(current)) return false;
     const completeText = snapshotText(recovered);
     if (current === 'completed' || current === 'input-required' || current === 'auth-required') {
       // Already delivered bytes are immutable. Never concatenate an unrelated or reordered snapshot.
@@ -322,7 +321,7 @@ export async function runA2A(
       await append(completeText.slice(text.length));
     }
     contextId = exactA2APeerId(recovered.contextId) ?? contextId;
-    await status(recovered.status, true);
+    await status(taskStatus, current, true);
     return true;
   };
   try {
@@ -411,7 +410,7 @@ export async function runA2A(
     }
     checkAbort(signal);
     // A stream marked final in a non-terminal state (or `unknown`) is not a completed turn.
-    if ((!finalState || !TERMINAL.has(finalState)) && !(await readBack())) {
+    if ((!finalState || !TURN_END.has(finalState)) && !(await readBack())) {
       checkAbort(signal);
       throw new Fault(
         'native_incomplete',
@@ -420,8 +419,10 @@ export async function runA2A(
         true,
       );
     }
-    if ((finalState === 'input-required' || finalState === 'auth-required') && !text)
+    if ((finalState === 'input-required' || finalState === 'auth-required') && !text) {
       await append(question);
+      checkAbort(signal);
+    }
     outcomeConfirmed = true;
     if (finalState === 'failed' || finalState === 'rejected')
       throw new Fault(
@@ -447,7 +448,7 @@ export async function runA2A(
     };
   } catch (error) {
     if (signal.aborted) {
-      if (sendAttempted && taskId)
+      if (sendAttempted && taskId && !peerFinished)
         await rpc(
           v1 ? 'CancelTask' : 'tasks/cancel',
           { id: taskId },

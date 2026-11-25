@@ -13,6 +13,7 @@ import { permits } from '../fabric/network.js';
 import { responseObject } from './response-object.js';
 import { ElapsedRunDeadline, Fault, checkAbort, faultOf, id } from '../core/util.js';
 import { isWriteUnavailable, isCheckpointUnavailable } from '../store/checkpoint.js';
+import { hasA2ATaskReceipt } from '../store/a2a-task-receipts.js';
 import { commitTerminal } from './terminal-checkpoint.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
 import { hasUnconfirmedSteps, UnconfirmedStepCommit } from '../store/step-commit.js';
@@ -450,9 +451,11 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
           !!unconfirmed ||
           !!fault.uncertain ||
           (fault.code === 'persistence_failed' &&
-            (sawStorageOutage || isWriteUnavailable(error)) &&
             step?.status === 'running' &&
-            step.effect !== 'read');
+            step.effect !== 'read' &&
+            (sawStorageOutage ||
+              isWriteUnavailable(error) ||
+              (!!eventError && step.runId === run.id && hasA2ATaskReceipt(rt.store, step))));
         const classification = classifyFailure({
           ...failure,
           fault: { code: fault.code, message: fault.message, uncertain },

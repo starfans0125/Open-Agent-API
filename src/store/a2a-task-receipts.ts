@@ -103,6 +103,17 @@ export function recordA2ATaskReceipt(
   });
 }
 
+export function hasA2ATaskReceipt(store: Pick<Storage, 'prepare'>, step: ExecutionStep): boolean {
+  return (
+    step.callId === 'native' &&
+    step.name.startsWith('adapter/') &&
+    Number.isSafeInteger(step.startedAt) &&
+    !!store
+      .prepare('SELECT 1 FROM a2a_task_receipts WHERE step_id=? AND valid=1 AND started_at=?')
+      .get(step.id, step.startedAt!)
+  );
+}
+
 export function recoverableA2ATask(store: Pick<Storage, 'prepare'>, runId: string, stepId: string) {
   const unavailable = () =>
     new Fault(
