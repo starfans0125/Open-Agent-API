@@ -96,6 +96,8 @@ npm run soak -- --minutes 30 --concurrency 8 --retention-minutes 5 [--dir DIR] [
 
 ## 2. 崩溃恢复语义
 
+启动恢复按行序每批读取 64 个运行 ID，固定本轮行号上界，再逐个加载快照；恢复写入时不挂着 SQLite 读取游标。不可读或与目录归属不一致的快照不派发，其他运行仍可恢复。目录证据确认没有同作用域活跃父任务委托关系的排队子任务，仍可按原规则取消；其余异常快照保留原记录。数据库整体读失败仍会终止启动。`node --expose-gc dist/bench/recovery-scan.js --mode bounded` 在临时库测扫描保留的堆内存，`--mode materialized` 对照原来一次读完的方式。
+
 网关停止后，运行呈现的状态取决于停止方式：
 
 | 停止时的运行状态 | 正常停止（SIGTERM、`oaa stop`） | 崩溃（SIGKILL、断电） |

@@ -1,4 +1,4 @@
-import type { StatementSync } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import { LEGACY_SUBJECT, type Run } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import type { Projection } from './output.js';
@@ -19,6 +19,77 @@ const scheduling = `SELECT r.owner,r.subject,r.agent_id,r.session_id,r.status,r.
 const queued = scheduling + "r.status='queued'",
   parked = scheduling + "r.status IN ('requires_action','queued')";
 type Scope = { owner?: string; subject?: string };
+const matchesIndexedRun = (run: Run, row: Record<string, SQLOutputValue>, id: string) =>
+  run?.checkpoint &&
+  Array.isArray(run.checkpoint.messages) &&
+  run.metadata &&
+  run.route &&
+  typeof run.digest === 'string' &&
+  run.id === id &&
+  run.owner === row.owner &&
+  run.status === row.status &&
+  run.agentId === row.agent_id &&
+  run.sessionId === row.session_id;
+const matchesSubject = (run: Run, subject: string) =>
+  run.subject == null || run.subject === subject;
+
+/** A mismatched subject is never returned as a recoverable run. The scheduler can
+ * use the indexed subject only to retire a queued child with no scoped parent. */
+export function readRecoveryRun(
+  store: Reader,
+  id: string,
+  project: Project,
+  cancelMismatchedChild?: (run: Run) => boolean,
+): Run | undefined {
+  const row = store
+    .prepare('SELECT owner,subject,agent_id,session_id,status,payload FROM runs WHERE id=?')
+    .get(id);
+  if (!row) return;
+  const subject = String(row.subject ?? LEGACY_SUBJECT);
+  const quarantine = () => {
+    store.terminalPublications.detachedRun(id);
+    return undefined;
+  };
+  let run: Run;
+  let wrongSubject: boolean;
+  try {
+    run = JSON.parse(String(row.payload)) as Run;
+    if (
+      !matchesIndexedRun(run, row, id) ||
+      typeof run.metadata !== 'object' ||
+      Array.isArray(run.metadata) ||
+      Object.values(run.metadata).some((value) => typeof value !== 'string') ||
+      typeof run.input !== 'string' ||
+      typeof run.route.id !== 'string' ||
+      typeof run.route.model !== 'string' ||
+      !Array.isArray(run.fileIds) ||
+      !Array.isArray(run.artifactIds) ||
+      (run.checkpoint.keyId !== undefined && typeof run.checkpoint.keyId !== 'string') ||
+      (run.checkpoint.parentStepId !== undefined &&
+        typeof run.checkpoint.parentStepId !== 'string') ||
+      (run.checkpoint.suspension && !Array.isArray(run.checkpoint.suspension.approvalIds))
+    )
+      return quarantine();
+    wrongSubject = !matchesSubject(run, subject);
+    if (wrongSubject && (!cancelMismatchedChild || run.status !== 'queued')) return quarantine();
+    const projection = project(id, run.owner);
+    run.subject = subject;
+    run.output = projection.messages.map((m) => ({ ...m }));
+    run.updatedAt = Math.max(run.updatedAt, projection.updatedAt);
+  } catch (error) {
+    if (
+      error instanceof SyntaxError ||
+      (error instanceof Fault &&
+        (error.code === 'invalid_output_event' || error.code === 'run_not_found'))
+    )
+      return quarantine();
+    throw error;
+  }
+  if (!wrongSubject) return run;
+  if (!cancelMismatchedChild?.(run)) return quarantine();
+  return undefined;
+}
+
 export function readRun(store: Reader, id: string, project: Project, scope: Scope): Run;
 export function readRun(
   store: Reader,
@@ -63,17 +134,8 @@ export function readRun(
   const subject = String(row.subject ?? LEGACY_SUBJECT);
   if (
     admit &&
-    (!run?.checkpoint ||
-      !Array.isArray(run.checkpoint.messages) ||
-      !run.metadata ||
-      !run.route ||
-      typeof run.digest !== 'string' ||
-      run.id !== id ||
-      run.owner !== row.owner ||
-      run.status !== row.status ||
-      run.agentId !== row.agent_id ||
-      run.sessionId !== row.session_id ||
-      (run.subject != null && run.subject !== subject) ||
+    (!matchesIndexedRun(run, row, id) ||
+      !matchesSubject(run, subject) ||
       typeof row.summary !== 'string')
   ) {
     store.terminalPublications.detachedRun(id, boundary);

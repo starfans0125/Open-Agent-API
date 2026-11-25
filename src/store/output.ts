@@ -18,6 +18,9 @@ export type Projection = {
   base: number;
   baseline: string;
 };
+const invalidOutput = () =>
+  new Fault('invalid_output_event', 'Invalid output event transition.', 500);
+
 export function replayOutput(
   db: { prepare(sql: string): StatementSync },
   runId: string,
@@ -31,6 +34,11 @@ export function replayOutput(
   let messages = JSON.parse(baseline) as OutputMessage[],
     cursor = base,
     updatedAt = 0;
+  if (
+    !Array.isArray(messages) ||
+    messages.some((m) => !m || typeof m.id !== 'string' || typeof m.text !== 'string')
+  )
+    throw invalidOutput();
   for (const event of db
     .prepare(
       `SELECT id,type,time,payload FROM events WHERE run_id=? AND id>? AND type IN (${projectedTypesSql}) ORDER BY id`,
@@ -51,9 +59,10 @@ export const isOutputEvent = (type: string) =>
 // The durable stream is the source of truth for text, not a second mutable snapshot.
 export function projectOutput(messages: OutputMessage[], event: EventInput): OutputMessage[] {
   if (!isOutputEvent(event.type)) return messages;
-  const invalid = () => new Fault('invalid_output_event', 'Invalid output event transition.', 500);
+  if (!event.data || typeof event.data !== 'object' || Array.isArray(event.data))
+    throw invalidOutput();
   const index = event.data.output_index;
-  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) throw invalid();
+  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) throw invalidOutput();
   const item = event.data.item as Record<string, unknown> | undefined;
   if (event.type === 'response.output_item.added') {
     if (
@@ -68,11 +77,11 @@ export function projectOutput(messages: OutputMessage[], event: EventInput): Out
       !Array.isArray(item.content) ||
       item.content.length !== 0
     )
-      throw invalid();
+      throw invalidOutput();
     return [...messages, { id: item.id, text: '', status: 'in_progress' }];
   }
   const message = messages[index];
-  if (!message || (message.status && message.status !== 'in_progress')) throw invalid();
+  if (!message || (message.status && message.status !== 'in_progress')) throw invalidOutput();
   let next: OutputMessage;
   if (event.type === 'response.output_text.delta') {
     if (
@@ -80,7 +89,7 @@ export function projectOutput(messages: OutputMessage[], event: EventInput): Out
       event.data.content_index !== 0 ||
       typeof event.data.delta !== 'string'
     )
-      throw invalid();
+      throw invalidOutput();
     next = { ...message, text: message.text + event.data.delta, status: 'in_progress' };
   } else {
     const content = item?.content as { type?: unknown; text?: unknown }[] | undefined;
@@ -94,7 +103,7 @@ export function projectOutput(messages: OutputMessage[], event: EventInput): Out
       content[0]?.type !== 'output_text' ||
       content[0]?.text !== message.text
     )
-      throw invalid();
+      throw invalidOutput();
     next = { ...message, status: item!.status as 'completed' | 'incomplete' };
   }
   return messages.map((m, i) => (i === index ? next : m));

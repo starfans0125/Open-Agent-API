@@ -34,7 +34,7 @@ export class KeyUsage {
     // 升级前的版本在运行中断时已经把它的累计 token 整体计入密钥：第一次建表时据此补记，
     // 这些运行之后恢复并结束，只再计差额。终态的运行不会再收尾，不需要补记。
     if (!seeded)
-      for (const run of store.allRuns(['interrupted'])) {
+      for (const run of store.recoveryRuns(['interrupted'])) {
         const keyId = run.checkpoint.keyId;
         const tokens = Math.max(0, Math.floor(run.usage?.total_tokens ?? 0));
         if (keyId && tokens > 0)

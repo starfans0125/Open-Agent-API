@@ -17,7 +17,19 @@ import { recoveryNeedsReconciliation } from '../store/step-recovery.js';
 
 export function start(rt: KernelRuntime): void {
   recoverDurable(rt, (principal, id) => resume(rt, principal, id, undefined, 'automatic'));
-  for (const run of rt.store.allRuns(['queued', 'requires_action'])) {
+  const cancelMismatchedChild = (run: Run) => {
+    if (
+      !run.metadata['oaa.parent_run_id'] ||
+      rt.store.terminalPublications.issue(run.id) ||
+      !registrationIsIntact(rt.store, run)
+    )
+      return false;
+    const blocked = delegateRecoveryBlock(rt.store, run);
+    if (!blocked) return false;
+    finishOrphan(rt, run, blocked === 'unlinked');
+    return true;
+  };
+  for (const run of rt.store.recoveryRuns(['queued', 'requires_action'], cancelMismatchedChild)) {
     if (
       rt.store.terminalPublications.issue(run.id) ||
       (run.status === 'queued' && !registrationIsIntact(rt.store, run))

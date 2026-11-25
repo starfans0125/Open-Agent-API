@@ -214,6 +214,15 @@ by 0.8 MB/min; after them, by 0.008 and 0.0 MB/min.
 
 ## 2. Crash recovery semantics
 
+Startup walks recovery IDs in row order, 64 at a time with a fixed upper row ID.
+It loads one run snapshot at a time and does not keep a SQLite cursor open across recovery
+writes. Unreadable or mismatched snapshots remain in storage, are not dispatched, and do
+not prevent other runs from recovering. A scope-mismatched queued child can still be
+cancelled if the catalog proves it has no active parent link in scope. A database-wide read
+failure still aborts startup.
+`node --expose-gc dist/bench/recovery-scan.js --mode bounded` measures retained heap for
+the scan on a temporary catalog; `--mode materialized` runs the former bulk-load pattern.
+
 What a run looks like after the gateway stops, by how it stopped:
 
 | Run state at the stop | Graceful stop (SIGTERM, `oaa stop`) | Crash (SIGKILL, power loss) |

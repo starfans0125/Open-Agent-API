@@ -22,7 +22,7 @@ import {
   summaryRow,
   type SummaryRow,
 } from './run-snapshot.js';
-import { readRun } from './run-read.js';
+import { readRecoveryRun, readRun } from './run-read.js';
 import {
   installEventWireFormat,
   planReplayPage,
@@ -48,7 +48,7 @@ import { markOversizedEvent } from './event-replay-size.js';
 import { putPrivateMemory, deletePrivateMemory } from './private-memory.js';
 import { installRunOutcomes } from './run-outcomes.js';
 import { installArtifactOrigins } from './artifact-origin.js';
-import { indexRecoveryCandidates } from './recovery-candidates.js';
+import { indexRecoveryCandidates, startupRunIds } from './recovery-candidates.js';
 import { interruptRunningStep } from './step-recovery.js';
 import { getArtifactByteLimit } from './large-artifacts.js';
 import { FileWriter } from './file-writer.js';
@@ -1169,6 +1169,18 @@ export class Store {
       .all(...(statuses ?? []))
       .map((r) => this.run(r.id as string));
   }
+  recoveryRun(id: string): Run | undefined {
+    return readRecoveryRun(this, id, this.runProjection);
+  }
+  *recoveryRuns(
+    statuses: readonly RunStatus[],
+    cancelMismatchedChild?: (run: Run) => boolean,
+  ): IterableIterator<Run> {
+    for (const id of startupRunIds(this, statuses)) {
+      const run = readRecoveryRun(this, id, this.runProjection, cancelMismatchedChild);
+      if (run && statuses.includes(run.status)) yield run;
+    }
+  }
   /** Summary filter: owner, granted agents and, unless owner-wide, the caller's own subject. */
   summaryScope(owner: string, agents: string[], subject?: string) {
     const base = agents.includes('*')
@@ -1478,7 +1490,7 @@ export class Store {
     return pendingWaiter(this, runId) === 'caller';
   }
   recover(): void {
-    for (const run of this.allRuns(['in_progress', 'requires_action'])) {
+    for (const run of this.recoveryRuns(['in_progress', 'requires_action'])) {
       if (keepParkedOnRestart(this, run)) continue;
       for (const step of this.steps(run.id).filter((s) => s.status === 'running')) {
         this.step(interruptRunningStep(step));

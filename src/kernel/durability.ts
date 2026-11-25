@@ -45,7 +45,8 @@ export function recoverDurable(
   resume: (principal: Principal, id: string) => Run,
 ) {
   for (const id of recoveryCandidates(rt.store)) {
-    const run = rt.store.run(id);
+    const run = rt.store.recoveryRun(id);
+    if (!run) continue;
     const policy = run.checkpoint.durability;
     if (!policy || run.status !== 'interrupted' || !isRecoveryCause(run.error?.code)) continue;
     let attempted = false;
@@ -96,8 +97,8 @@ export function recoverDurable(
     } catch (error) {
       const code = faultOf(error).code;
       if (!attempted && run.metadata['oaa.recovery'] === code) continue;
-      const current = rt.store.run(id);
-      if (current.status !== 'interrupted' || !current.checkpoint.durability) continue;
+      const current = rt.store.recoveryRun(id);
+      if (current?.status !== 'interrupted' || !current.checkpoint.durability) continue;
       if (attempted) current.checkpoint.durability.attempts++;
       current.metadata['oaa.recovery'] = code;
       rt.store.save(current);
