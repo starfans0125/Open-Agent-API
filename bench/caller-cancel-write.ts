@@ -15,6 +15,7 @@ const { values } = parseArgs({
   options: {
     'argument-bytes': { type: 'string', default: '0' },
     'read-probe': { type: 'boolean' },
+    profile: { type: 'boolean' },
   },
 });
 const argumentBytes = Number(values['argument-bytes']);
@@ -62,12 +63,21 @@ async function trial(locked: boolean) {
   const exec = db.exec.bind(db);
   const other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
   let probe: ReturnType<typeof readProbe> | undefined;
+  const stateCalls: { at: number; ms: number }[] = [];
+  const expiryWrites: number[] = [],
+    stepWrites: number[] = [],
+    combinedWrites: number[] = [];
   let touched = false,
+    stepTouched = false,
     rows = 0,
     commits = 0,
     writtenBytes = 0,
     largestBatchBytes = 0,
-    signals = 0;
+    signals = 0,
+    firstSignalAt: number | undefined,
+    firstExpiryAt: number | undefined,
+    writeStart: number | undefined;
+  const originalRead = s.store.runState.bind(s.store);
   try {
     s.runtime.config.adapters.bench = {
       transport: 'acp',
@@ -78,10 +88,12 @@ async function trial(locked: boolean) {
     const execute = s.runtime.execute.bind(s.runtime);
     s.runtime.execute = (work, signal, emit) =>
       execute(work, signal, (event) => {
-        if (event.type === 'client_tool' && event.data.abandoned === true)
+        if (event.type === 'client_tool' && event.data.abandoned === true) {
+          firstSignalAt ??= performance.now();
           signals += Array.isArray(event.data.relay_call_ids)
             ? event.data.relay_call_ids.length
             : 1;
+        }
         return emit(event);
       });
     s.store.publish(
@@ -125,6 +137,15 @@ async function trial(locked: boolean) {
     const run = String(response.headers['x-run-id']);
     await waitFor(() => s.store.approvals(run).length === count);
     if (values['read-probe']) {
+      if (values.profile)
+        s.store.runState = (...args) => {
+          const at = performance.now();
+          try {
+            return originalRead(...args);
+          } finally {
+            stateCalls.push({ at, ms: performance.now() - at });
+          }
+        };
       const base = await s.listen();
       assert.equal(new URL(base).hostname, '127.0.0.1');
       probe = readProbe(`${base}/v1/runs/${run}/state`);
@@ -141,15 +162,33 @@ async function trial(locked: boolean) {
       WHEN json_extract(NEW.payload,'$.response.abandoned')=1
         AND json_extract(OLD.payload,'$.status')='pending'
       BEGIN SELECT measure_abandonment(length(CAST(OLD.payload AS BLOB))); END`);
+    if (values.profile) {
+      db.function('measure_step', () => {
+        stepTouched = true;
+        return 1;
+      });
+      db.exec(`CREATE TEMP TRIGGER measure_step AFTER INSERT ON events
+        WHEN NEW.type='tool.failed' AND json_extract(NEW.payload,'$.code')='client_tool_abandoned'
+        BEGIN SELECT measure_step(); END`);
+    }
     db.exec = (sql) => {
       exec(sql);
+      if (values.profile && sql === 'BEGIN IMMEDIATE') writeStart = performance.now();
       if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+        const end = performance.now();
         if (sql === 'COMMIT' && touched) {
           commits++;
           largestBatchBytes = Math.max(largestBatchBytes, writtenBytes);
+          firstExpiryAt ??= end;
+          if (writeStart !== undefined)
+            (stepTouched ? combinedWrites : expiryWrites).push(end - writeStart);
         }
+        if (sql === 'COMMIT' && !touched && stepTouched && writeStart !== undefined)
+          stepWrites.push(end - writeStart);
         writtenBytes = 0;
         touched = false;
+        stepTouched = false;
+        writeStart = undefined;
       }
     };
     const finished = Promise.withResolvers<void>();
@@ -183,13 +222,33 @@ async function trial(locked: boolean) {
     ]);
     assert.equal(rows, count);
     assert.equal(failed, count);
-    const measured = performance.now() - start;
+    const end = performance.now();
+    const measured = end - start;
     const readEnd = Date.now();
     probe?.worker.postMessage('stop');
+    const durations = (samples: number[]) => ({
+      count: samples.length,
+      total_ms: samples.reduce((a, b) => a + b, 0),
+      max_ms: Math.max(0, ...samples),
+    });
     return {
       measured_ms: measured,
       abandonment_commits: commits,
       largest_batch_bytes: largestBatchBytes,
+      ...(values.profile
+        ? {
+            phases: {
+              first_signal_ms: firstSignalAt === undefined ? null : firstSignalAt - start,
+              first_expiry_ms: firstExpiryAt === undefined ? null : firstExpiryAt - start,
+              expiry_transactions: durations(expiryWrites),
+              step_failure_transactions: durations(stepWrites),
+              combined_transactions: durations(combinedWrites),
+              state_reads_on_gateway: durations(
+                stateCalls.filter(({ at }) => at >= start && at <= end).map(({ ms }) => ms),
+              ),
+            },
+          }
+        : {}),
       ...(probe
         ? {
             reads: summarizeReads(
@@ -202,6 +261,7 @@ async function trial(locked: boolean) {
     };
   } finally {
     db.exec = exec;
+    s.store.runState = originalRead;
     await probe?.worker.terminate();
     if (other.isTransaction) other.exec('ROLLBACK');
     other.close();

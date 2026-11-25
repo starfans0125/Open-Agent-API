@@ -1,10 +1,15 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import type { Run } from '../core/contracts.js';
+import type { ExecutionStep, Run } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
-import { changeApprovalRows, type Approval } from './approval-rows.js';
-import { checkpointProof } from './checkpoint-proof.js';
+import { changeApprovalRows, pendingWaiter, type Approval } from './approval-rows.js';
+import {
+  checkpointProof,
+  decodeCheckpointEvents,
+  encodeCheckpointEvents,
+} from './checkpoint-proof.js';
 import type { EventInput } from './output.js';
 import type { RunCheckpointCommit } from './run-checkpoints.js';
+import { writeStepRow } from './step-commit.js';
 import type { TerminalPublications } from './terminal-publication.js';
 
 type Storage = {
@@ -20,7 +25,11 @@ export class CallerAbandonments {
   ) {}
 
   /** Owns the commit. An acknowledgement error is not evidence of rollback. */
-  commit(run: Run, pending: { action: Approval; raw: string }[]): void {
+  commit(
+    live: Run,
+    run: Run,
+    pending: { action: Approval; raw: string; stepBytes: number }[],
+  ): void {
     const s = this.store;
     const actions = pending.map(({ action }) => ({
       ...action,
@@ -30,6 +39,41 @@ export class CallerAbandonments {
     const approvals = new Map<string, string>();
     const notSaved = () =>
       new Fault('persistence_failed', 'Could not verify the caller cancellation checkpoint.', 500);
+    const bridge = live.checkpoint.bridge;
+    const savedBridge = run.checkpoint.bridge;
+    if (!bridge || !savedBridge) throw s.terminalPublications.detachedRun(run.id, 'caller');
+    const next: Run = {
+      ...live,
+      checkpoint: {
+        ...live.checkpoint,
+        bridge: { ...bridge, delivered: savedBridge.delivered },
+        ...(run.checkpoint.toolChoice?.mode === 'none' ? { toolChoice: { mode: 'none' } } : {}),
+      },
+    };
+    const oldSteps = new Map<string, string>();
+    const steps: ExecutionStep[] = [];
+    const events: EventInput[] = [];
+    for (const { action, stepBytes } of pending) {
+      const raw = s
+        .prepare('SELECT payload FROM steps WHERE id=? AND run_id=?')
+        .get(action.stepId, run.id)?.payload;
+      if (typeof raw !== 'string' || Buffer.byteLength(raw) > stepBytes)
+        throw s.terminalPublications.detachedRun(run.id, 'caller');
+      const step = JSON.parse(raw) as ExecutionStep;
+      if (
+        step.id !== action.stepId ||
+        step.runId !== run.id ||
+        step.status !== 'pending' ||
+        step.callId !== action.detail.relay_call_id
+      )
+        throw s.terminalPublications.detachedRun(run.id, 'caller');
+      oldSteps.set(step.id, raw);
+      steps.push({ ...step, status: 'failed', error: 'client_tool_abandoned' });
+      events.push({
+        type: 'tool.failed',
+        data: { step_id: step.id, code: 'client_tool_abandoned', uncertain: false },
+      });
+    }
     const prior = s
       .prepare(
         `SELECT r.payload AS saved,m.payload AS summary FROM runs r
@@ -39,15 +83,22 @@ export class CallerAbandonments {
     if (!prior) throw notSaved();
     const before = checkpointProof(s, run, String(prior.saved), String(prior.summary), '[]', {
       steps: [],
+      rawSteps: oldSteps,
       approvals: new Map(pending.map(({ action, raw }) => [action.id, raw])),
     });
-    this.record(run, [], {
-      live: run,
-      resolveActions: (view) => changeApprovalRows(s, view, actions, approvals),
+    this.record(next, events, {
+      live,
+      resolveActions: (view) => {
+        for (const step of steps) writeStepRow(s, step);
+        const changed = changeApprovalRows(s, view, actions, approvals);
+        view.status = pendingWaiter(s, view.id) ? 'requires_action' : 'in_progress';
+        return changed;
+      },
       commit: (view, saved, summary, events, publish) => {
-        // Reuse the exact snapshot/summary/approval proof. This checkpoint has no new events.
-        const matches = checkpointProof(s, view, saved, summary, '[]', { steps: [], approvals });
-        if (events.length || approvals.size !== actions.length || !matches()) throw notSaved();
+        const audit = encodeCheckpointEvents(events);
+        const matches = checkpointProof(s, view, saved, summary, audit, { steps, approvals });
+        if (events.length !== steps.length || approvals.size !== actions.length || !matches())
+          throw notSaved();
         try {
           s.db.exec('COMMIT');
         } catch (error) {
@@ -71,7 +122,7 @@ export class CallerAbandonments {
           throw s.terminalPublications.hold(run.id, 'caller', inspect, () => {
             const confirmed = JSON.parse(saved) as Run;
             confirmed.output = JSON.parse(output);
-            publish(confirmed, []);
+            publish(confirmed, decodeCheckpointEvents(run.id, audit));
           });
         }
         if (s.db.isTransaction) throw notSaved();

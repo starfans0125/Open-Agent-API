@@ -89,9 +89,25 @@ export async function failCallerWait(
   run: Run,
   original: Approval,
   signal: AbortSignal,
+  knownAbandoned = false,
 ): Promise<'retry' | 'abandoned' | 'timeout'> {
   let outcome: 'retry' | 'abandoned' | 'timeout' = 'retry';
   const guard = store.runCheckpoints.guard(run, signal);
+  if (knownAbandoned) {
+    guard();
+    // New abandonment checkpoints already wrote the failed step in the same transaction.
+    // Old expired actions are handled by the ordinary writer path below.
+    const recorded = store
+      .prepare(
+        `SELECT 1 FROM steps WHERE id=? AND run_id=?
+      AND json_extract(payload,'$.id')=id AND json_extract(payload,'$.runId')=run_id
+      AND json_extract(payload,'$.callId')=?
+      AND json_extract(payload,'$.status')='failed'
+      AND json_extract(payload,'$.error')='client_tool_abandoned'`,
+      )
+      .get(original.stepId, run.id, String(original.detail.relay_call_id));
+    if (recorded) return 'abandoned';
+  }
   const wait = store.fileWriter.prepare(run.owner, guard, () => {
     guard();
     const { action } = callerAction(store, run, original);

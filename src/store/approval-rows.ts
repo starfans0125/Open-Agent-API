@@ -25,7 +25,12 @@ export function findPendingRelayApproval(
   return row ? publicApproval(row.payload) : undefined;
 }
 
-export type PendingRelayRef = { id: string; stepId: string; payloadBytes: number };
+export type PendingRelayRef = {
+  id: string;
+  stepId: string;
+  payloadBytes: number;
+  stepBytes: number;
+};
 
 /** Budget a queued cancellation without retaining its potentially large arguments. */
 export function findPendingRelayRef(
@@ -36,17 +41,21 @@ export function findPendingRelayRef(
 ): PendingRelayRef | undefined {
   const row = db
     .prepare(
-      `SELECT id,json_extract(payload,'$.stepId') AS step_id,length(CAST(payload AS BLOB)) AS bytes ${pendingRelayRow}`,
+      `SELECT id,json_extract(payload,'$.stepId') AS step_id,length(CAST(payload AS BLOB)) AS bytes,
+       coalesce((SELECT length(CAST(s.payload AS BLOB)) FROM steps s
+        WHERE s.run_id=approvals.run_id AND s.id=json_extract(approvals.payload,'$.stepId')),0) AS step_bytes
+       ${pendingRelayRow}`,
     )
     .get(runId, owner, callId);
   if (!row) return;
   if (
     typeof row.id !== 'string' ||
     typeof row.step_id !== 'string' ||
-    typeof row.bytes !== 'number'
+    typeof row.bytes !== 'number' ||
+    typeof row.step_bytes !== 'number'
   )
     throw new Fault('persistence_failed', 'Invalid stored caller action reference.', 500);
-  return { id: row.id, stepId: row.step_id, payloadBytes: row.bytes };
+  return { id: row.id, stepId: row.step_id, payloadBytes: row.bytes, stepBytes: row.step_bytes };
 }
 export function approvalRows(db: Db, runId: string): Approval[] {
   return db

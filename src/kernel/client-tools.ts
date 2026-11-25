@@ -412,7 +412,13 @@ export async function awaitCallerTool(
           signal.addEventListener('abort', check, { once: true });
           check();
         };
-        void failCallerWait(store, run, approval, signal).then(
+        void failCallerWait(
+          store,
+          run,
+          approval,
+          signal,
+          current.status === 'expired' && current.response?.abandoned === true,
+        ).then(
           (outcome) => {
             if (outcome === 'retry') retry();
             else if (outcome === 'abandoned') resolve({ error: agentAbandoned });

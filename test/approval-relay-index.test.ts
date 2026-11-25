@@ -12,7 +12,7 @@ test('pending relay lookup is indexed and scoped to owner, run, kind, and curren
   const db = new DatabaseSync(':memory:');
   try {
     db.exec(
-      'CREATE TABLE approvals(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,owner TEXT NOT NULL,payload TEXT NOT NULL)',
+      'CREATE TABLE approvals(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,owner TEXT NOT NULL,payload TEXT NOT NULL); CREATE TABLE steps(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,payload TEXT NOT NULL)',
     );
     const put = (id: string, overrides: Partial<Approval>) => {
       const row: Approval = {
@@ -41,6 +41,8 @@ test('pending relay lookup is indexed and scoped to owner, run, kind, and curren
       detail: { relay_call_id: 'relay-1', arguments: { sample: '\u4e2d\ud83d\ude42' } },
     });
     put('next', {});
+    const stepRaw = JSON.stringify({ status: 'pending', sample: '\u4e2d' });
+    db.prepare('INSERT INTO steps VALUES(?,?,?)').run('first', 'run', stepRaw);
     db.prepare('INSERT INTO approvals VALUES(?,?,?,?)').run('malformed', 'run', 'owner', '{');
     installApprovalIndexes(db);
     let sql = '';
@@ -60,6 +62,7 @@ test('pending relay lookup is indexed and scoped to owner, run, kind, and curren
       id: 'first',
       stepId: 'first',
       payloadBytes: Buffer.byteLength(raw),
+      stepBytes: Buffer.byteLength(stepRaw),
     });
     assert.match(
       db

@@ -20,7 +20,7 @@ type Evidence =
     }
   | { output: OutputCursor }
   | { step: ExecutionStep; artifacts: string[] }
-  | { steps: ExecutionStep[]; approvals?: Map<string, string> };
+  | { steps: ExecutionStep[]; approvals?: Map<string, string>; rawSteps?: Map<string, string> };
 const eventRowsMatch = `NOT EXISTS(SELECT 1 FROM json_each($events) j WHERE NOT EXISTS(
       SELECT 1 FROM events e WHERE e.id=json_extract(j.value,'$[0]') AND e.run_id=$run
       AND e.type=json_extract(j.value,'$[1]') AND e.time=json_extract(j.value,'$[2]') AND e.payload=json_extract(j.value,'$[3]')))`;
@@ -221,7 +221,11 @@ export function checkpointProof(
     Object.assign(facts, { cursor, base, baseline });
   } else {
     sql = terminalProof;
-    facts.steps = JSON.stringify(evidence.steps.map((s) => [s.id, JSON.stringify(s)]));
+    facts.steps = JSON.stringify(
+      evidence.rawSteps
+        ? [...evidence.rawSteps]
+        : evidence.steps.map((s) => [s.id, JSON.stringify(s)]),
+    );
     facts.approvals = JSON.stringify(evidence.approvals ? [...evidence.approvals] : []);
   }
   return () => !!store.prepare(sql).get(facts);

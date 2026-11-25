@@ -1,4 +1,5 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +16,7 @@ import { GATEWAY_FEATURES } from '../src/gateway/server.js';
 import { abandonCallerTool } from '../src/kernel/client-tools.js';
 import { queueCallerAbandonments } from '../src/kernel/caller-abandonment.js';
 import { makeBundle, builtin } from '../src/lang/bundle.js';
-import type { WorkEvent } from '../src/core/contracts.js';
+import type { Run, WorkEvent } from '../src/core/contracts.js';
 import { sha } from '../src/core/util.js';
 import { agent, setup, token, waitFor } from './helpers.js';
 
@@ -76,6 +77,19 @@ async function acpSetup(extra: Record<string, unknown> = {}) {
   });
   assert.equal(published.statusCode, 200, published.body);
   return s;
+}
+
+function liveCallerRun(t: TestContext, s: Fixture) {
+  let live: Run | undefined;
+  const open = s.store.openApproval.bind(s.store);
+  t.mock.method(s.store, 'openApproval', (...args: Parameters<typeof open>) => {
+    if (args[1].kind === 'client_tool') live = args[0];
+    return open(...args);
+  });
+  return () => {
+    assert.ok(live);
+    return live;
+  };
 }
 const chat = (
   s: Fixture,
@@ -273,10 +287,11 @@ for (const first of ['return', 'abandon'] as const)
     async (t) => {
       const s = await acpSetup({ approvalTimeoutMs: 60000 });
       t.after(() => s.cleanup());
+      const live = liveCallerRun(t, s);
       const base = await s.listen(),
         opening = await chat(s, { messages: [user(script([[edit()]]))] }),
         id = String(opening.headers['x-run-id']);
-      const run = s.store.run(id),
+      const run = live(),
         action = s.store.approvals(id)[0]!,
         db = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
       const ctl = new AbortController(),
@@ -332,6 +347,7 @@ for (const rollback of [false, true])
   test(`acp bridge: batched cancellation checks a lost acknowledgement without losing a prior result (rollback=${rollback})`, async (t) => {
     const s = await acpSetup();
     t.after(() => s.cleanup());
+    const live = liveCallerRun(t, s);
     const messages = [
       user(script([[edit('result.ts'), edit('drop-a.ts'), edit('drop-b.ts'), edit('keep.ts')]])),
     ];
@@ -342,7 +358,13 @@ for (const rollback of [false, true])
     const byPath = (path: string) =>
       s.store.approvals(id).find((a) => (a.detail.arguments as { path: string }).path === path)!;
     const result = byPath('result.ts');
-    const run = s.store.run(id);
+    const droppedSteps = new Set([byPath('drop-a.ts').stepId, byPath('drop-b.ts').stepId]);
+    const publishedFailures: string[] = [];
+    s.store.events.on(id, (event) => {
+      const step = String(event.data.step_id);
+      if (event.type === 'tool.failed' && droppedSteps.has(step)) publishedFailures.push(step);
+    });
+    const run = live();
     const stop = new AbortController();
     const abandon = queueCallerAbandonments(s.store, run, stop.signal);
     const external = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
@@ -401,15 +423,11 @@ for (const rollback of [false, true])
       const held = s.store.terminalPublications.issue(id);
       const returnError = await returnAck;
       if (returnError !== undefined) assert.equal(returnError, held);
-      const pendingSteps = new Set([byPath('drop-a.ts').stepId, byPath('drop-b.ts').stepId]);
-      assert.equal(
-        s.store
-          .history(id)
-          .some((e) => e.type === 'tool.failed' && pendingSteps.has(String(e.data.step_id))),
-        false,
-      );
+      assert.deepEqual(publishedFailures, []);
       readable = true;
       await dropping;
+      assert.deepEqual(new Set(publishedFailures), droppedSteps);
+      assert.equal(publishedFailures.length, 2);
       assert.equal(commits, rollback ? 2 : 1);
       assert.equal(byPath('result.ts').response?.output, 'returned first');
       for (const name of ['drop-a.ts', 'drop-b.ts']) {
@@ -436,6 +454,7 @@ for (const rollback of [false, true])
 test('acp bridge: cancellation bounds multi-action bytes and still accepts a large singleton', async (t) => {
   const s = await acpSetup();
   t.after(() => s.cleanup());
+  const live = liveCallerRun(t, s);
   const messages = [
     user(
       script([
@@ -457,7 +476,7 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   const db = s.store.db;
   const exec = db.exec.bind(db);
   const groups: { count: number; bytes: number }[] = [];
-  const observed = Promise.withResolvers<{ pending: number; writing: boolean }>();
+  const observed = Promise.withResolvers<{ pending: number; failed: number; writing: boolean }>();
   let count = 0,
     bytes = 0;
   db.function('mark_cancel_bytes', (size) => {
@@ -477,8 +496,10 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
         if (groups.length === 1)
           setImmediate(() => {
             try {
+              const state = s.store.runState(id, 'owner');
               observed.resolve({
-                pending: s.store.runState(id, 'owner').pending_actions.length,
+                pending: state.pending_actions.length,
+                failed: state.steps.failed ?? 0,
                 writing: db.isTransaction,
               });
             } catch (error) {
@@ -489,12 +510,12 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
       bytes = count = 0;
     }
   });
-  const abandon = queueCallerAbandonments(s.store, s.store.run(id), AbortSignal.timeout(10_000));
+  const abandon = queueCallerAbandonments(s.store, live(), AbortSignal.timeout(10_000));
   const [between] = await Promise.all([
     observed.promise,
     Promise.all(actions.map((action) => abandon(String(action.detail.relay_call_id)))),
   ]);
-  assert.deepEqual(between, { pending: 3, writing: false });
+  assert.deepEqual(between, { pending: 3, failed: 2, writing: false });
   assert.deepEqual(
     groups.map((group) => group.count),
     [2, 1, 1, 1],
@@ -504,6 +525,33 @@ test('acp bridge: cancellation bounds multi-action bytes and still accepts a lar
   const final = await s.kernel.wait(id, false, AbortSignal.timeout(10_000));
   assert.equal(final.status, 'completed');
   assert.ok(s.store.approvals(id).every((action) => action.status === 'expired'));
+});
+
+test('acp bridge: a legacy expired action still finishes its separately pending step', async () => {
+  const s = await acpSetup();
+  try {
+    const first = await chat(s, { messages: [user(script([[edit()]]))] });
+    assert.equal(first.statusCode, 200, first.body);
+    const id = String(first.headers['x-run-id']);
+    const pending = s.store.approvals(id)[0]!;
+    s.store.checkpointActions(
+      s.store.run(id),
+      [{ ...pending, status: 'expired', response: { abandoned: true } }],
+      [],
+    );
+    const final = await s.kernel.wait(id, false, AbortSignal.timeout(10_000));
+    assert.equal(final.status, 'completed');
+    assert.equal(s.store.getStep(pending.stepId)?.error, 'client_tool_abandoned');
+    assert.equal(
+      s.store
+        .history(id)
+        .filter((event) => event.type === 'tool.failed' && event.data.step_id === pending.stepId)
+        .length,
+      1,
+    );
+  } finally {
+    await s.cleanup();
+  }
 });
 
 test('acp bridge: an unconfirmed cancellation does not keep the local relay alive after a run stop', async (t) => {

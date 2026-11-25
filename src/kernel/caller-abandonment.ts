@@ -1,5 +1,5 @@
 import type { Run } from '../core/contracts.js';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { setTimeout as yieldTurn } from 'node:timers/promises';
 import { checkAbort } from '../core/util.js';
 import { runActionScope } from '../store/action-writes.js';
 import { findPendingRelayRef, type PendingRelayRef } from '../store/approval-rows.js';
@@ -13,6 +13,7 @@ import { callerAction } from './caller-handoff.js';
 
 const MAX_BATCH = 32;
 const MAX_BATCH_BYTES = 1024 * 1024;
+const BETWEEN_BATCH_MS = 4;
 
 async function abandonPending(
   store: Store,
@@ -27,13 +28,13 @@ async function abandonPending(
       const wait = store.fileWriter.prepare(run.owner, guard, () => {
         guard();
         // A result can commit while the abandonment is waiting for the writer.
-        const pending: ReturnType<typeof callerAction>[] = [];
+        const pending: (ReturnType<typeof callerAction> & { stepBytes: number })[] = [];
         for (const expected of actions) {
           const current = callerAction(store, run, expected);
           if (current.action.status !== 'pending') continue;
           if (Buffer.byteLength(current.raw) > expected.payloadBytes)
             throw store.terminalPublications.detachedRun(run.id, 'caller');
-          pending.push(current);
+          pending.push({ ...current, stepBytes: expected.stepBytes });
         }
         if (!pending.length) {
           store.db.exec('ROLLBACK');
@@ -42,7 +43,7 @@ async function abandonPending(
         const saved = store.run(run.id, run.owner, run.subject);
         if (runActionScope(saved) !== runActionScope(run))
           throw store.terminalPublications.detachedRun(run.id, 'caller');
-        store.callerAbandonments.commit(saved, pending);
+        store.callerAbandonments.commit(run, saved, pending);
       });
       if (wait) await wait;
       return;
@@ -76,7 +77,7 @@ export async function abandonCallerTool(store: Store, run: Run, id: unknown, sig
 export function queueCallerAbandonments(store: Store, run: Run, signal: AbortSignal) {
   type Waiter = ReturnType<typeof Promise.withResolvers<void>>;
   type Batch = [string, Waiter][];
-  type Group = { refs: PendingRelayRef[]; waiters: Waiter[]; bytes: number };
+  type Group = { refs: PendingRelayRef[]; waiters: Waiter[]; bytes: number; stepBytes: number };
   const queued = new Map<string, Waiter>();
   let scheduled = false;
   const dispatch = async (batch: Batch) => {
@@ -93,20 +94,25 @@ export function queueCallerAbandonments(store: Store, run: Run, signal: AbortSig
           waiter.resolve();
           continue;
         }
-        if (!group || group.bytes + ref.payloadBytes > MAX_BATCH_BYTES) {
-          group = { refs: [], waiters: [], bytes: 0 };
+        if (
+          !group ||
+          group.bytes + ref.payloadBytes > MAX_BATCH_BYTES ||
+          group.stepBytes + ref.stepBytes > MAX_BATCH_BYTES
+        ) {
+          group = { refs: [], waiters: [], bytes: 0, stepBytes: 0 };
           groups.push(group);
         }
         // A previously accepted large action can always be cancelled on its own.
         group.refs.push(ref);
         group.waiters.push(waiter);
         group.bytes += ref.payloadBytes;
+        group.stepBytes += ref.stepBytes;
       }
     };
     const ready = afterRegistration(store.terminalPublications, run.id, prepare, true, signal);
     if (ready) await ready;
     for (const [index, { refs, waiters }] of groups.entries()) {
-      if (index && !signal.aborted) await yieldTurn();
+      if (index && !signal.aborted) await yieldTurn(BETWEEN_BATCH_MS);
       try {
         await abandonPending(store, run, refs, signal);
         for (const waiter of waiters) waiter.resolve();
@@ -128,7 +134,7 @@ export function queueCallerAbandonments(store: Store, run: Run, signal: AbortSig
       } catch (error) {
         for (const [, waiter] of batch) waiter.reject(error);
       }
-      if (queued.size && !signal.aborted) await yieldTurn();
+      if (queued.size && !signal.aborted) await yieldTurn(BETWEEN_BATCH_MS);
     }
     scheduled = false;
   };
