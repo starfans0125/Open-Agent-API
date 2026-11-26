@@ -10,6 +10,7 @@ import type { UsagePublication } from '../kernel/types.js';
 import { startupRunIds } from '../store/recovery-candidates.js';
 import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
+import { installKeySettlementCandidates } from './key-settlement-candidates.js';
 
 export type KeyUsageView = { usedTokens: number; usedRuns: number; activeRuns: number };
 type Totals = Omit<KeyUsageView, 'activeRuns'>;
@@ -83,6 +84,7 @@ function installUsageCatalog(store: Store): void {
     db.exec(
       'CREATE TABLE IF NOT EXISTS api_key_pending_runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,key_id TEXT NOT NULL)',
     );
+    installKeySettlementCandidates(db);
     // Those older interruptions already charged their cumulative usage. Only a later delta is new.
     if (!seeded) seedLegacyUsage(store);
   });

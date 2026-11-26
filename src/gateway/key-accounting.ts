@@ -9,12 +9,9 @@ import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
 import type { AccountKeyPolicy } from './key-types.js';
 import type { KeyUsage } from './key-usage.js';
+import { keySettlements, keySettlementsForKey } from './key-settlement-candidates.js';
 
 const RECOVERY_PAGE = 64;
-const pendingTerminal = `SELECT p.*,s.status,s.total_tokens,CAST(p.rowid AS TEXT) AS recovery_ordinal
-  FROM api_key_pending_runs p
-  JOIN run_summaries s ON s.run_id=p.run_id AND s.owner=p.owner
-  WHERE s.status IN ('completed','failed','cancelled','incomplete','interrupted')`;
 
 type AccountingWitness = {
   pendingOwner: string | null;
@@ -176,11 +173,11 @@ export class KeyAccounting {
           .get(run, owner, keyId);
       } catch {
         // The durable admission journal can be retried once storage is readable.
-        this.schedule(5000);
+        this.requestSweep();
         return;
       }
       if (!pending) throw error;
-      this.schedule(5000);
+      this.requestSweep();
     }
   }
   private requireSettled(keyId: string, owner?: string) {
@@ -322,9 +319,7 @@ export class KeyAccounting {
         if (!this.held.has(key)) this.store.accountingReadbacks.delete(ticket.run);
       }
       // Only admissions in the journal are recoverable. Never estimate old, possibly reset usage.
-      const rows = this.store
-        .prepare(pendingTerminal + ' AND p.rowid>CAST(? AS INTEGER) ORDER BY p.rowid LIMIT ?')
-        .all(this.recoveryAfter, RECOVERY_PAGE);
+      const rows = keySettlements(this.store, this.recoveryAfter, RECOVERY_PAGE);
       for (const r of rows) {
         try {
           this.settle(
@@ -357,13 +352,16 @@ export class KeyAccounting {
     this.usage.assertConfirmed(keyId, owner);
     // A delayed pre-reset charge must not appear in the freshly reset totals.
     for (;;) {
-      const rows = this.store
-        .prepare(pendingTerminal + ' AND p.owner=? AND p.key_id=? ORDER BY p.rowid LIMIT 64')
-        .all(owner, keyId);
+      const rows = keySettlementsForKey(this.store, owner, keyId, RECOVERY_PAGE);
       for (const r of rows)
         this.settle(keyId, owner, String(r.run_id), Number(r.total_tokens), r.status as RunStatus);
-      if (rows.length < 64) return;
+      if (rows.length < RECOVERY_PAGE) return;
     }
+  }
+  private requestSweep() {
+    // A newly terminal run may be behind a page cursor while another sweep is already queued.
+    if (this.recoveryAfter !== '0') this.retrySweep = true;
+    this.schedule(5000);
   }
   private schedule(delay: number) {
     if (this.timer) return;

@@ -431,6 +431,59 @@ test('accounting recovery moves past a full page of unconfirmed checkpoints', as
   }
 });
 
+test('a failed settlement behind the current recovery cursor schedules a fresh pass', async () => {
+  const s = await setup();
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const key = s.auth.authenticate('Bearer ' + token).keyId!;
+    const created = await s.request('POST', '/v1/responses', {
+      model: 'agent/test',
+      input: 'fixture',
+    });
+    assert.equal(created.statusCode, 200, created.body);
+    const source = s.store.run(created.json().id);
+    const early = {
+      ...source,
+      id: 'resp_before_page',
+      sessionId: 'before-page',
+      status: 'queued' as const,
+      output: [],
+      usage: null,
+    };
+    s.store.createRun(early);
+    s.auth.accounting.begin(key, 'owner', early.id);
+    for (let i = 0; i < 64; i++) {
+      const id = `resp_page_${i}`;
+      s.store.createRun({ ...source, id });
+      s.auth.accounting.begin(key, 'owner', id);
+    }
+    const pending = s.store.prepare('SELECT run_id FROM api_key_pending_runs ORDER BY rowid');
+    s.auth.accounting.recover();
+    assert.deepEqual(
+      pending.all().map((row) => row.run_id),
+      [early.id],
+    );
+
+    s.store.checkpointTerminal({ ...early, status: 'cancelled' }, [], () => ({
+      type: 'response.cancelled',
+      data: {},
+    }));
+    s.store.db.exec(`CREATE TEMP TRIGGER fail_before_page BEFORE DELETE ON api_key_pending_runs
+      WHEN OLD.run_id='resp_before_page' BEGIN SELECT RAISE(ABORT,'fixture settlement failure'); END`);
+    s.auth.accounting.finish(key, 'owner', early.id, 0, 'cancelled');
+    s.store.db.exec('DROP TRIGGER fail_before_page');
+    assert.deepEqual(
+      pending.all().map((row) => row.run_id),
+      [early.id],
+    );
+    await waitFor(() => pending.all().length === 0, 8000);
+    assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 66, usedTokens: 975, activeRuns: 0 });
+    assert.equal(s.driver.calls, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('an existing usage catalog gains settlement receipts without changing old counters', async () => {
   const s = await setup();
   let next: Awaited<ReturnType<typeof createGateway>> | undefined;

@@ -512,6 +512,10 @@ occupies its reservation. If admission cannot confirm its commit, the key keeps 
 confirmed totals and rejects new accounting writes while the gateway checks the original run,
 initial event and key reservation. A confirmed commit publishes accounting; a confirmed
 rollback unlocks the key without charging it. Readback never starts the run or resubmits it.
+In the usual sparse case, settlement recovery looks up terminal candidates without scanning
+queued or active admissions. A dense backlog uses the original ordered journal pagination.
+The candidate catalog changes in the same transaction as its source rows; the accounting
+journal remains the source of truth and retains its original layout and order.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database
