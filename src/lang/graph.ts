@@ -24,9 +24,12 @@ import {
 import {
   CollectionBudget,
   ExpressionBudget,
+  FOREACH_ARGUMENT_TEXT_BYTES,
   FOREACH_COLLECTION_LIMIT,
   PreparedArgumentsBudget,
+  TextBudget,
 } from './expression-budget.js';
+import { renderBoundedTemplate, templateReferences } from './template-text.js';
 
 export function graphEffect(
   steps: readonly { tool?: unknown; fallback?: unknown }[],
@@ -971,10 +974,11 @@ export function resolveReferences(
   value: unknown,
   results: Map<string, unknown>,
   shared?: CollectionBudget,
+  templateBudget?: TextBudget,
 ): unknown {
   if (Array.isArray(value)) {
     shared?.scan(value.length);
-    return value.map((v) => resolveReferences(v, results, shared));
+    return value.map((v) => resolveReferences(v, results, shared, templateBudget));
   }
   if (!value || typeof value !== 'object') return value;
   const o = value as Record<string, unknown>;
@@ -993,12 +997,17 @@ export function resolveReferences(
     }
   }
   if ('$template' in o && typeof o.$template === 'string') {
-    return o.$template.replaceAll(/\{\{(\$?[A-Za-z0-9_-]+(?:#[^}]*)?)\}\}/g, (_match, ref) => {
-      const [name, pointer] = (ref as string).split('#');
+    const lookup = (ref: string) => {
+      const [name, pointer] = ref.split('#');
       if (!results.has(name!))
         throw new Fault('invalid_reference', 'Referenced step has not completed.');
       const val = copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
       shared?.visitShape(val);
+      return val;
+    };
+    if (templateBudget) return renderBoundedTemplate(o.$template, lookup, templateBudget);
+    return o.$template.replaceAll(templateReferences, (_match, ref: string) => {
+      const val = lookup(ref);
       return typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
     });
   }
@@ -1007,7 +1016,9 @@ export function resolveReferences(
   }
   const entries = Object.entries(o);
   shared?.scan(entries.length);
-  return Object.fromEntries(entries.map(([k, v]) => [k, resolveReferences(v, results, shared)]));
+  return Object.fromEntries(
+    entries.map(([k, v]) => [k, resolveReferences(v, results, shared, templateBudget)]),
+  );
 }
 
 async function runSingleInvocation(
@@ -1192,6 +1203,10 @@ export async function executeGraph(
             state.items = copyResolvedValue(items, preflight) as unknown[];
             if (step.foreach.where !== undefined) {
               // Validate all predicates before dispatching any side effect of this map.
+              const predicateText = new TextBudget(
+                FOREACH_ARGUMENT_TEXT_BYTES,
+                'Foreach predicate template expansion exceeded its byte budget.',
+              );
               state.selected = [];
               for (const [index, item] of state.items.entries()) {
                 // Even an all-false graph must let cancellation and active siblings run.
@@ -1203,6 +1218,7 @@ export async function executeGraph(
                     step.foreach.where,
                     itemScope(step.foreach.as, item, index),
                     preflight,
+                    predicateText,
                   )
                 )
                   state.selected.push(index);
@@ -1222,7 +1238,12 @@ export async function executeGraph(
               if (stopping) break;
               const index = state.selected?.[slot] ?? slot;
               const scope = itemScope(step.foreach.as, state.items[index], index);
-              const args = resolveReferences(step.arguments, scope, preflight);
+              const args = resolveReferences(
+                step.arguments,
+                scope,
+                preflight,
+                argumentBudget.templateDraft(),
+              );
               if (!args || typeof args !== 'object' || Array.isArray(args))
                 throw new Fault(
                   'invalid_tool_arguments',

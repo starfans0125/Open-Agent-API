@@ -46,20 +46,47 @@ export class CollectionBudget {
   }
 }
 
+export class TextBudget {
+  constructor(
+    private remaining: number,
+    private readonly message: string,
+  ) {}
+
+  check(bytes: number): void {
+    if (bytes > this.remaining) throw new Fault('expression_budget_exceeded', this.message);
+  }
+
+  charge(bytes: number): void {
+    this.check(bytes);
+    this.remaining -= bytes;
+  }
+
+  chargeText(text: string): void {
+    this.check(text.length);
+    this.charge(Buffer.byteLength(text));
+  }
+
+  draft(message: string): TextBudget {
+    return new TextBudget(this.remaining, message);
+  }
+}
+
 /** Limit the text retained for a prepared map in addition to its collection slots. */
 export class PreparedArgumentsBudget {
-  private remaining: number = FOREACH_ARGUMENT_TEXT_BYTES;
+  private readonly text = new TextBudget(
+    FOREACH_ARGUMENT_TEXT_BYTES,
+    'Foreach prepared argument text exceeded its byte budget.',
+  );
 
   constructor(private readonly collection: CollectionBudget) {}
 
+  templateDraft(): TextBudget {
+    // Rendering gets a provisional allowance; reserve charges the complete argument only once.
+    return this.text.draft('Foreach argument template expansion exceeded its byte budget.');
+  }
+
   reserve(value: Record<string, unknown>): void {
-    this.collection.visitShape(value, true, (text) => {
-      if (text.length > this.remaining || (this.remaining -= Buffer.byteLength(text)) < 0)
-        throw new Fault(
-          'expression_budget_exceeded',
-          'Foreach prepared argument text exceeded its byte budget.',
-        );
-    });
+    this.collection.visitShape(value, true, (text) => this.text.chargeText(text));
   }
 }
 
