@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { Fault } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
 
@@ -7,6 +8,29 @@ export const FOREACH_COLLECTION_LIMIT = GRAPH_COLLECTION_LIMIT;
 export const FOREACH_ARGUMENT_TEXT_BYTES = LIMITS.nodeMessageBytes;
 export const GRAPH_EXPANSION_TEXT_BYTES = LIMITS.nodeMessageBytes;
 export const EXPRESSION_JSON_TEXT_BYTES = GRAPH_EXPANSION_TEXT_BYTES;
+
+// On an own key this intrinsic detects a getter without invoking it or allocating a descriptor.
+const lookupGetter = Object.getOwnPropertyDescriptor(Object.prototype, '__lookupGetter__')
+  ?.value as ((this: object, key: string | number) => unknown) | undefined;
+
+function inspectArray(array: unknown[], length: number, enqueue: (v: unknown) => void): boolean {
+  if (typeof lookupGetter !== 'function' || types.isProxy(array)) {
+    for (let i = 0; i < length; i++) enqueue(Object.getOwnPropertyDescriptor(array, i)?.value);
+    return false;
+  }
+  let flat = true;
+  for (let i = 0; i < length; i++) {
+    if (!Object.hasOwn(array, i)) continue;
+    if (lookupGetter.call(array, i) !== undefined) {
+      flat = false;
+      continue;
+    }
+    const member = array[i];
+    if (member !== null && typeof member === 'object') flat = false;
+    enqueue(member);
+  }
+  return flat;
+}
 
 export class CollectionBudget {
   constructor(
@@ -19,33 +43,41 @@ export class CollectionBudget {
     if (this.remaining < 0) throw new Fault('expression_budget_exceeded', this.message);
   }
 
-  visitShape(value: unknown, preserveAliases = false, onText?: (text: string) => void): void {
+  /** Returns true for a root array with no indexed getters or object values at inspection. */
+  visitShape(value: unknown, preserveAliases = false, onText?: (text: string) => void): boolean {
     if (typeof value === 'string') onText?.(value);
-    if (!value || typeof value !== 'object') return;
+    if (!value || typeof value !== 'object') return false;
     const stack = [value];
-    const seen = preserveAliases ? new WeakSet<object>(stack) : undefined;
-    const enqueue = (obj: object, key: string | number) => {
-      const v: unknown = Object.getOwnPropertyDescriptor(obj, key)?.value;
+    let flatRoot = false;
+    let seen: WeakSet<object> | undefined;
+    const enqueue = (v: unknown) => {
       if (onText && typeof v === 'string') onText(v);
-      if (v && typeof v === 'object' && !seen?.has(v)) {
-        seen?.add(v);
+      if (v && typeof v === 'object') {
+        if (preserveAliases) {
+          seen ??= new WeakSet([value]);
+          if (seen.has(v)) return;
+          seen.add(v);
+        }
         stack.push(v);
       }
     };
     while (stack.length) {
       const next = stack.pop()!;
       if (Array.isArray(next)) {
-        this.scan(next.length);
-        for (let i = 0; i < next.length; i++) enqueue(next, i);
+        const length = next.length;
+        this.scan(length);
+        const flat = inspectArray(next, length, enqueue);
+        if (next === value) flatRoot = flat;
       } else {
         const keys = Object.keys(next);
         this.scan(keys.length);
         for (const key of keys) {
           onText?.(key);
-          enqueue(next, key);
+          enqueue(Object.getOwnPropertyDescriptor(next, key)?.value);
         }
       }
     }
+    return flatRoot;
   }
 }
 

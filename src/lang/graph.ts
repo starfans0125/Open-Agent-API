@@ -968,12 +968,17 @@ export function validateWorkflows(
   return { effects, workflowPlans };
 }
 
-function copyResolvedValue(value: unknown, shared: CollectionBudget): unknown {
+function copyResolvedValue(value: unknown, shared: CollectionBudget, forTemplate = false): unknown {
   const type = typeof value;
   if (value === null || (type !== 'object' && type !== 'function' && type !== 'symbol'))
     return value;
-  shared.visitShape(value, true);
-  return structuredClone(value);
+  const flatArray = shared.visitShape(value, true);
+  const copy: unknown = structuredClone(value);
+  if (forTemplate) {
+    if (flatArray && Array.isArray(copy)) shared.scan(copy.length);
+    else shared.visitShape(copy);
+  }
+  return copy;
 }
 
 export function resolveReferences(
@@ -1013,9 +1018,7 @@ export function resolveReferences(
       const [name, pointer] = ref.split('#');
       if (!results.has(name!))
         throw new Fault('invalid_reference', 'Referenced step has not completed.');
-      const val = copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
-      shared.visitShape(val);
-      return val;
+      return copyResolvedValue(pointerTarget(results.get(name!), pointer), shared, true);
     };
     return renderBoundedTemplate(o.$template, lookup, expansion);
   }
