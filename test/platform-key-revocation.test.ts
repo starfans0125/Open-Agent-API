@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { KeyRevocations } from '../src/gateway/key-revocation.js';
 import { createGateway } from '../src/gateway/server.js';
-import { principal, waitFor } from './helpers.js';
+import { principal, setup, waitFor } from './helpers.js';
 import { ADMIN, call, newKey, signup, withPlatform } from './platform-http.js';
 
 test('administrator revocation removes the portal key and immediately frees its slot', async () => {
@@ -141,4 +142,171 @@ test('only a durably written revocation releases a quota slot, even after a lost
     assert.deepEqual(s.platform!.keys(dev.account.id), []);
     assert.notEqual((await newKey(s, dev.session, 'replacement')).id, key.id);
   });
+});
+
+for (const outcome of ['commit', 'rollback'] as const) {
+  test(`an unreadable revocation fences the key until online readback proves ${outcome}`, async (t) => {
+    await withPlatform({ maxKeysPerAccount: 1, keyQuota: { rpm: 1 } }, async (s) => {
+      const dev = await signup(s);
+      const other = await signup(s, 'independent@x.io');
+      const key = await newKey(s, dev.session);
+      const independent = await newKey(s, other.session);
+      const header = 'Bearer ' + key.token;
+      const saved = s.auth.revalidate(header);
+      const changes: string[] = [];
+      s.store.events.on('authorization', ({ owner }: { owner: string }) => {
+        if (owner !== saved.owner) return;
+        try {
+          s.auth.revalidate(header);
+        } catch (error) {
+          changes.push((error as { code: string }).code);
+        }
+      });
+      assert.equal((await call(s, 'GET', '/v1/me', undefined, key.token)).statusCode, 200);
+
+      const db = s.store.db;
+      const update = s.store.prepare(
+        'UPDATE api_keys SET payload=? WHERE id=? AND owner=? AND payload=?',
+      );
+      const write = update.run.bind(update);
+      const prepare = s.store.prepare.bind(s.store);
+      const io = () =>
+        Object.assign(new Error('fixture readback unavailable'), {
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 10,
+        });
+      let writes = 0;
+      let readable = false;
+      t.mock.method(update, 'run', (...args: [string, string, string, string]) => {
+        writes++;
+        if (outcome === 'rollback') db.exec('BEGIN IMMEDIATE');
+        write(...args);
+        if (outcome === 'rollback') db.exec('ROLLBACK');
+        throw io();
+      });
+      t.mock.method(s.store, 'prepare', (sql: string) => {
+        if (writes && !readable && sql === 'SELECT payload FROM api_keys WHERE id=? AND owner=?')
+          throw io();
+        return prepare(sql);
+      });
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const url = `/v1/keys/${key.id}`;
+        const revoke = await call(s, 'DELETE', url, undefined, ADMIN);
+        assert.equal(revoke.statusCode, 409, revoke.body);
+        assert.equal(revoke.json().error.code, 'effect_outcome_unknown');
+        assert.deepEqual(
+          changes,
+          ['effect_outcome_unknown'],
+          'existing observers revalidate as soon as the key freezes',
+        );
+        const frozen = await call(s, 'GET', '/v1/me', undefined, key.token);
+        assert.equal(frozen.statusCode, 409, frozen.body);
+        assert.equal(frozen.json().error.code, 'effect_outcome_unknown');
+        assert.throws(() => s.auth.checkQuotaForRun(saved), { code: 'effect_outcome_unknown' });
+        assert.throws(() => s.auth.refreshPrincipal(saved), { code: 'effect_outcome_unknown' });
+        assert.equal(
+          (await call(s, 'GET', '/v1/me', undefined, independent.token)).statusCode,
+          200,
+        );
+        const repeated = await call(
+          s,
+          'DELETE',
+          `/v1/portal/keys/${key.id}`,
+          undefined,
+          dev.session,
+        );
+        assert.equal(repeated.statusCode, 409, repeated.body);
+        assert.equal(writes, 1);
+        const occupied = await call(
+          s,
+          'POST',
+          '/v1/portal/keys',
+          { name: 'replacement' },
+          dev.session,
+        );
+        assert.equal(occupied.json().error.code, 'key_limit_reached');
+
+        t.mock.timers.tick(100);
+        assert.throws(() => s.auth.revalidate(header), { code: 'effect_outcome_unknown' });
+        readable = true;
+        const quota = await call(s, 'POST', `${url}/quota`, { quota: { rpm: 2 } }, ADMIN);
+        assert.equal(quota.statusCode, 409, quota.body);
+        assert.equal(quota.json().error.code, 'effect_outcome_unknown');
+        t.mock.timers.tick(200);
+        if (outcome === 'commit') {
+          assert.throws(() => s.auth.revalidate(header), { code: 'unauthorized' });
+          assert.deepEqual(s.platform!.keys(dev.account.id), []);
+          assert.notEqual((await newKey(s, dev.session, 'replacement')).id, key.id);
+        } else {
+          assert.equal(s.auth.revalidate(header).keyId, key.id);
+          assert.throws(() => s.auth.authenticate(header), { code: 'rate_limited' });
+          assert.deepEqual(
+            s.platform!.keys(dev.account.id).map((row) => row.id),
+            [key.id],
+          );
+        }
+        assert.equal(writes, 1, 'readback never wrote another revocation');
+      } finally {
+        t.mock.timers.reset();
+      }
+    });
+  });
+}
+
+test('revocation readback yields between bounded pages and reaches every queued key', async (t) => {
+  const s = await setup();
+  const recovery = new KeyRevocations(s.store, () =>
+    assert.fail('every fixture write rolled back'),
+  );
+  try {
+    const records = Array.from({ length: 34 }, () => {
+      const made = s.auth.create(principal, 'fixture', ['*'], ['read']);
+      return recovery.readKey(principal.owner, String(made.id))!;
+    });
+    const prepare = s.store.prepare.bind(s.store);
+    const unavailable = () =>
+      Object.assign(new Error('fixture cannot read back'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    let writes = 0,
+      reads = 0,
+      readable = false;
+    t.mock.method(
+      prepare('UPDATE api_keys SET payload=? WHERE id=? AND owner=? AND payload=?'),
+      'run',
+      () => {
+        writes++;
+        throw unavailable();
+      },
+    );
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (sql === 'SELECT payload FROM api_keys WHERE id=? AND owner=?') {
+        if (!readable) throw unavailable();
+        reads++;
+      }
+      return prepare(sql);
+    });
+    t.mock.method(performance, 'now', () => 0);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const record of records)
+      assert.throws(() => recovery.revoke(record), { code: 'effect_outcome_unknown' });
+    readable = true;
+    t.mock.timers.tick(100);
+    assert.equal(reads, 16);
+    assert.throws(() => recovery.requireConfirmed(records[16]!.key.id), {
+      code: 'effect_outcome_unknown',
+    });
+    t.mock.timers.tick(1);
+    assert.equal(reads, 32);
+    t.mock.timers.tick(1);
+    assert.equal(reads, records.length);
+    assert.equal(writes, records.length);
+    for (const { key } of records) assert.doesNotThrow(() => recovery.requireConfirmed(key.id));
+  } finally {
+    recovery.close();
+    t.mock.timers.reset();
+    await s.cleanup();
+  }
 });

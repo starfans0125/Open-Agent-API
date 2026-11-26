@@ -25,7 +25,7 @@ import { generateApiKey, invalidKey, missingKey } from './api-key.js';
 import { prepareKeyQuota } from './key-quota.js';
 import { KeyRateLimits } from './key-rate-limits.js';
 import { assertMayManageKey } from './key-guard.js';
-import { persistKeyRevocation, readManagedKey } from './key-revocation.js';
+import { KeyRevocations } from './key-revocation.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
@@ -40,6 +40,7 @@ export class Auth {
   private configuredByHash = new Map<string, { principal: Principal; token: string }>();
   private managedByHash = new Map<string, StoredKey>();
   private readonly rates = new KeyRateLimits();
+  private readonly revocations: KeyRevocations;
   private readonly usage: KeyUsage;
   readonly accounting: KeyAccounting;
   constructor(readonly store: Store) {
@@ -48,6 +49,7 @@ export class Auth {
     );
     this.usage = new KeyUsage(store);
     this.accounting = new KeyAccounting(store, this.usage, this.accountOfKey, () => this.platform);
+    this.revocations = new KeyRevocations(store, (key) => this.dropManagedKey(key));
     this.reloadManagedKeys();
   }
   private reloadManagedKeys(): void {
@@ -110,6 +112,7 @@ export class Auth {
     }
     const managed = this.managedByHash.get(hash);
     if (managed && !managed.revoked && safeEqual(managed.hash, hash)) {
+      this.revocations.requireConfirmed(managed.id);
       if (managed.quota?.expiresAt && Date.now() >= managed.quota.expiresAt) {
         throw new Fault('key_expired', 'API key has expired.', 401);
       }
@@ -154,6 +157,7 @@ export class Auth {
     return this.usage.keyUsage(keyId);
   }
   checkQuotaForRun(p: Principal, agent?: string): void {
+    this.revocations.requireConfirmed(p.keyId);
     this.accounting.assertQuotaWritable(p.keyId);
     if (p.quota?.expiresAt && Date.now() >= p.quota.expiresAt) {
       throw new Fault('key_expired', 'API key has expired.', 401);
@@ -165,6 +169,7 @@ export class Auth {
     this.accounting.begin(...args);
   }
   stageKeyRun(...args: Parameters<KeyAccounting['stage']>) {
+    this.revocations.requireConfirmed(args[0]);
     return this.accounting.stage(...args);
   }
   holdKeyRun(...args: Parameters<KeyAccounting['holdAdmission']>) {
@@ -174,6 +179,7 @@ export class Auth {
     this.accounting.rejoin(...args);
   }
   stageRejoinKeyRun(...args: Parameters<KeyAccounting['stageRejoin']>) {
+    this.revocations.requireConfirmed(args[0]);
     return this.accounting.stageRejoin(...args);
   }
   /**
@@ -188,6 +194,7 @@ export class Auth {
   ): void {
     const keyId = run.keyId;
     if (!keyId) return;
+    this.revocations.requireConfirmed(keyId);
     const own = principal.keyId === keyId ? principal : this.principalOfKey(keyId, run.owner);
     this.accounting.checkInterruptedResume(own, run, own === principal);
   }
@@ -215,6 +222,7 @@ export class Auth {
       (k) => k.principal.keyId === keyId && k.principal.owner === owner,
     );
     if (cfg) return cfg.principal;
+    this.revocations.requireConfirmed(keyId);
     const row = this.store.db
       .prepare('SELECT payload FROM api_keys WHERE id=? AND owner=?')
       .get(keyId, owner);
@@ -404,11 +412,10 @@ export class Auth {
     };
   }
   revokeAccountKey(owner: string, accountId: string, keyId: string): void {
-    const record = readManagedKey(this.store, owner, keyId);
+    const record = this.revocations.readKey(owner, keyId);
     if (!record || record.key.accountId !== accountId)
       throw new Fault('key_not_found', 'API key was not found for this account.', 404);
-    persistKeyRevocation(this.store, record);
-    this.dropManagedKey(record.key);
+    this.revocations.revoke(record);
   }
   updateQuota(p: Principal, keyId: string, quota: KeyQuota | undefined): Record<string, unknown> {
     this.require(p, 'admin');
@@ -426,7 +433,7 @@ export class Auth {
     return this.quotaResult(keyId, quota, usage);
   }
   private quotaUpdate(p: Principal, keyId: string, quota: KeyQuota | undefined, active: boolean) {
-    return prepareKeyQuota(
+    const stage = prepareKeyQuota(
       this.store,
       this.configured,
       this.managedByHash,
@@ -435,6 +442,8 @@ export class Auth {
       quota,
       active,
     );
+    this.revocations.requireConfirmed(keyId);
+    return stage;
   }
   private quotaResult(keyId: string, quota: KeyQuota | undefined, usage = this.keyUsage(keyId)) {
     return {
@@ -445,11 +454,10 @@ export class Auth {
   }
   revoke(p: Principal, keyId: string): void {
     this.require(p, 'admin');
-    const record = readManagedKey(this.store, p.owner, keyId);
+    const record = this.revocations.readKey(p.owner, keyId);
     if (!record) throw new Fault('key_not_found', 'Only generated keys can be revoked here.', 404);
     assertMayManageKey(p, keyId, record.key.agents, record.key.accountId);
-    persistKeyRevocation(this.store, record);
-    this.dropManagedKey(record.key);
+    this.revocations.revoke(record);
   }
   private dropManagedKey({ id, hash, owner, accountId }: StoredKey): void {
     const dropped = this.managedByHash.get(hash)?.id === id && this.managedByHash.delete(hash);
@@ -461,6 +469,7 @@ export class Auth {
     if (dropped || released) this.store.authorizationChanged(owner);
   }
   close(): void {
+    this.revocations.close();
     this.rates.close();
     this.accounting.close();
   }

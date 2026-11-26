@@ -248,6 +248,8 @@ It returns 201, and the `token` in it starts with `sk-oaa-` (`sk-oaa-` followed 
 
 An owner-wide admin can also revoke a known developer key ID with `DELETE /v1/keys/:id`. Either confirmed revocation frees its slot without removing the key's billing history or cancelling already admitted runs.
 
+If the gateway cannot confirm a revocation, it returns `409 effect_outcome_unknown` and pauses new authentication for that key while it checks the stored record in the background. The slot remains occupied until revocation is confirmed. If the write is proven not to have happened, authentication resumes with the existing rate window; the gateway does not retry the write automatically.
+
 An account key's permissions are fixed: `scopes` are `invoke`, `read` and `files`, with no `approve` and no `admin`. The agents it can see and call are the ones listed and enabled under the owner. The execution level and quota come from the `platform` configuration. Several keys of one account share runs and files.
 
 ### See which agents you can call
