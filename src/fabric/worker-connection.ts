@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { type WorkerConfig, validateEndpoint } from '../config/config.js';
 import type { Work, WorkEvent } from '../core/contracts.js';
@@ -30,6 +31,9 @@ type WorkerJob = {
   chunk?: { index: number; offset: number; acknowledge: () => void };
 };
 
+const INITIAL_RETRY_MS = 250;
+const MAX_RETRY_MS = 5_000;
+
 function send(socket: WebSocket, message: unknown): void {
   if (socket.readyState !== WebSocket.OPEN)
     throw new Fault('node_disconnected', 'Worker connection is closed.', 503);
@@ -59,15 +63,24 @@ export async function connectWorker(
   url.pathname = '/v1/nodes/connect';
   validateEndpoint(url.toString(), true);
   const token = await secret(config);
-  let backoff = 250;
+  let backoff = INITIAL_RETRY_MS;
   try {
     while (!stop.aborted) {
-      await workerConnection(url.toString(), token, config, stop, runtime).catch((e) => {
-        if (!stop.aborted && faultOf(e).code === 'node_authentication_denied') throw e;
-        if (!stop.aborted) process.stderr.write(`Worker connection: ${faultOf(e).code}\n`);
-      });
-      if (!stop.aborted) await sleep(backoff, stop).catch(() => {});
-      backoff = Math.min(5000, backoff * 2);
+      try {
+        await workerConnection(url.toString(), token, config, stop, runtime, () => {
+          backoff = INITIAL_RETRY_MS;
+        });
+      } catch (error) {
+        if (stop.aborted) break;
+        const fault = faultOf(error);
+        if (fault.code === 'node_authentication_denied') throw error;
+        process.stderr.write(`Worker connection: ${fault.code}\n`);
+      }
+      if (stop.aborted) break;
+      const spread = Math.floor(backoff / 5);
+      const delay = randomInt(backoff - spread, Math.min(MAX_RETRY_MS, backoff + spread) + 1);
+      await sleep(delay, stop).catch(() => {});
+      backoff = Math.min(MAX_RETRY_MS, backoff * 2);
     }
   } finally {
     await runtime.close();
@@ -80,6 +93,7 @@ async function workerConnection(
   config: WorkerConfig,
   stop: AbortSignal,
   runtime: Executor,
+  confirmedHealthy: () => void,
 ): Promise<void> {
   const ws = new WebSocket(url, {
     headers: { Authorization: `Bearer ${token}`, 'x-oaa-node-id': config.nodeId },
@@ -93,9 +107,11 @@ async function workerConnection(
   try {
     await new Promise<void>((resolve, reject) => {
       let heartbeat: NodeJS.Timeout | undefined;
-      let lastAck = Date.now();
+      let lastAck = performance.now();
+      let heartbeatPending = false;
       let leaseMs = 15_000;
       let welcomed = false;
+      let healthy = false;
       const abort = () => {
         ended = true;
         if (welcomed) ws.close();
@@ -151,7 +167,7 @@ async function workerConnection(
             welcomed = true;
             clearTimeout(welcomeTimer);
             leaseMs = msg.leaseMs;
-            lastAck = Date.now();
+            lastAck = performance.now();
             metadataUpdates =
               Array.isArray(msg.features) && msg.features.includes('execution-capabilities-v1');
             const features: unknown[] = Array.isArray(msg.features) ? msg.features : [];
@@ -172,12 +188,14 @@ async function workerConnection(
             if (Object.values(negotiated).some(Boolean)) advertise('advertisement');
             heartbeat = setInterval(
               () => {
-                if (Date.now() - lastAck > leaseMs) {
+                if (performance.now() - lastAck > leaseMs) {
+                  ended = true;
                   ws.terminate();
                   return;
                 }
                 try {
                   send(ws, { type: 'heartbeat' });
+                  heartbeatPending = true;
                   if (metadataUpdates) advertise('advertisement');
                 } catch {
                   ws.terminate();
@@ -189,7 +207,14 @@ async function workerConnection(
           }
           if (!welcomed) throw new Error('Dispatch before welcome');
           if (msg.type === 'heartbeat_ack') {
-            lastAck = Date.now();
+            const now = performance.now();
+            if (!heartbeatPending || now - lastAck > leaseMs) return;
+            heartbeatPending = false;
+            lastAck = now;
+            if (!healthy) {
+              healthy = true;
+              confirmedHealthy();
+            }
             return;
           }
           const existing = jobs.get(msg.id);

@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { workerSchema } from '../src/config/config.js';
 import { capabilitySchema, type ToolBinding, type Work } from '../src/core/contracts.js';
 import { WorkerRuntime, type LocalHandler } from '../src/fabric/worker.js';
 import { connectWorker } from '../src/fabric/network.js';
+import { rejectNodeUpgrade } from '../src/fabric/node-connections.js';
 import { makeBundle } from '../src/lang/bundle.js';
 import { invocationSchema } from '../src/gateway/protocol.js';
 import { sleep } from '../src/core/util.js';
@@ -286,6 +289,69 @@ test('a worker reconnects if the transport opens but the gateway never completes
     stop.abort();
     for (const peer of server.clients) peer.terminate();
     await running;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await s.cleanup();
+  }
+});
+
+test('worker reconnect backoff resets after a heartbeat round trip, not welcome or an unsolicited ack', async () => {
+  const s = await setup();
+  const server = createServer();
+  const sockets = new WebSocketServer({ noServer: true });
+  const stop = new AbortController();
+  let running: Promise<void> | undefined;
+  const attempts: number[] = [];
+  let unconfirmedAt = 0;
+  let healthyAt = 0;
+  server.on('upgrade', (request, socket, head) => {
+    const attempt = attempts.push(performance.now());
+    if (attempt === 1 || attempt === 3) {
+      rejectNodeUpgrade(socket, 503);
+      return;
+    }
+    sockets.handleUpgrade(request, socket, head, (peer) => {
+      peer.on('error', () => {});
+      peer.on('message', (bytes) => {
+        const { type } = JSON.parse(bytes.toString());
+        if (type === 'hello') {
+          peer.send(JSON.stringify({ type: 'welcome', protocol: 'oaa/1', leaseMs: 600 }));
+          if (attempt === 2) {
+            // No heartbeat has been sent yet, so this ACK is not health evidence.
+            peer.send(JSON.stringify({ type: 'heartbeat_ack' }));
+            unconfirmedAt = performance.now();
+            peer.close(1012);
+          }
+        } else if (type === 'heartbeat') {
+          peer.send(JSON.stringify({ type: 'heartbeat_ack' }));
+          if (attempt === 4) {
+            healthyAt = performance.now();
+            peer.close(1012);
+          }
+        }
+      });
+    });
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const tokenFile = path.join(s.dir, 'reconnect.token');
+    await writeFile(tokenFile, nodeToken, { mode: 0o600 });
+    const config = workerSchema.parse({
+      nodeId: 'reconnect-node',
+      dataDir: path.join(s.dir, 'reconnect-node'),
+      gatewayUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      tokenFile,
+    });
+    running = connectWorker(config, stop.signal);
+    await waitFor(() => attempts.length >= 5, 10_000);
+    assert.ok(unconfirmedAt && healthyAt);
+    assert.ok(attempts[2]! - unconfirmedAt >= 350, 'the second retry was not reset');
+    assert.ok(attempts[4]! - healthyAt < 1_500, 'the confirmed session reset the stale delay');
+  } finally {
+    stop.abort();
+    for (const peer of sockets.clients) peer.terminate();
+    await running;
+    await new Promise<void>((resolve) => sockets.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await s.cleanup();
   }
