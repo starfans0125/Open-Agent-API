@@ -316,6 +316,7 @@ agent "agent/step-block" {
   - `$(input.limit ?? 10)` 只在字段缺失或为 `null` 时取 10；左侧为 0、`false`、空字符串时保留原值，且不计算右侧。两侧仍须通过编译期检查。它的优先级低于 `||`、高于 `? :`，混用时建议加括号。使用此语法前请升级旧版运行时。
   - `$(input.rows[input.pick] ?? "missing")` 用计算出来的零基下标读取一个数组元素。只接受非负安全整数；无效或越界的下标、缺失的元素、非数组目标都返回 `null`。不会读取对象属性，也不会把数字字符串强转为下标。下标优先于算术，可连续取嵌套数组。使用前检查 `GET /health` 中的 `graph-array-index-v1`，并升级安装这类能力包的 worker。
   - `$(input.rows[input.pick].title ?? "missing")` 可直接读取选中对象的固定字段，不需要扫描整列。后缀 `.字段` 和 `[...]` 同优先级，可以交替使用。只读取对象自有的数据字段，不读取继承属性、getter、方法或 `constructor` 等保留名称。字段缺失或目标不是对象时返回 `null`，不支持动态对象键。使用前检查 `GET /health` 中的 `graph-static-field-v1`，并升级安装这类能力包的 worker。
+  - 每个表达式另有 262,144 项的集合遍历和数据复制预算。遍历数组前按长度预扣，`slice` 只按选中范围计费，读取数组 `len` 不扫描元素。短路跳过的分支不计费，超限抛出 `expression_budget_exceeded`，不会返回 `null`。
 
 ```oaa
 agent "agent/values" {

@@ -23,7 +23,14 @@ import {
   collectSuspensions,
 } from '../core/suspension.js';
 import { JsonSchemas } from '../core/schemas.js';
-import { evalBuiltinCall, SAFE_FUNCTIONS } from './expression-builtins.js';
+import {
+  BORROW_FIRST_ARGUMENT,
+  evalBuiltinCall,
+  expressionArrayIncludes,
+  MAY_RETURN_BORROWED_VALUES,
+  SAFE_FUNCTIONS,
+} from './expression-builtins.js';
+import { ExpressionBudget } from './expression-budget.js';
 
 export function graphEffect(
   steps: readonly { tool?: unknown; fallback?: unknown }[],
@@ -440,25 +447,24 @@ function parseExprAst(expr: string): AstNode {
   return ast;
 }
 
-function selectOwnValue(target: object, key: string | number, copy: boolean): unknown {
+function selectOwnValue(target: object, key: string | number, budget?: ExpressionBudget): unknown {
+  let selected: unknown;
   try {
-    const selected: unknown = Object.getOwnPropertyDescriptor(target, key)?.value ?? null;
-    return copy ? structuredClone(selected) : selected;
+    selected = Object.getOwnPropertyDescriptor(target, key)?.value ?? null;
   } catch {
     return null;
   }
+  return budget ? budget.copy(selected) : selected;
 }
 
 function evalAstNode(
   node: AstNode,
   scope: Map<string, unknown>,
-  budget: { steps: number },
+  budget: ExpressionBudget,
   bareIdentAsLiteral = false,
   copySelected = true,
 ): unknown {
-  if (++budget.steps > 1024) {
-    throw new Fault('expression_budget_exceeded', 'Expression evaluation exceeded step budget.');
-  }
+  budget.node();
   switch (node.kind) {
     case 'literal':
       return node.value;
@@ -470,11 +476,13 @@ function evalAstNode(
         if (bareIdentAsLiteral && pointer === undefined) return node.raw;
         return null;
       }
+      let value: unknown;
       try {
-        return (copySelected ? extractPointerValue : pointerTarget)(scope.get(name!), pointer);
+        value = pointerTarget(scope.get(name!), pointer);
       } catch {
         return null;
       }
+      return copySelected ? budget.copy(value) : value;
     }
     case 'index': {
       // Select before cloning so one lookup does not copy the entire source array.
@@ -488,7 +496,7 @@ function evalAstNode(
         index >= target.length
       )
         return null;
-      return selectOwnValue(target, index, copySelected);
+      return selectOwnValue(target, index, copySelected ? budget : undefined);
     }
     case 'field': {
       const target = evalAstNode(node.target, scope, budget, bareIdentAsLiteral, false);
@@ -499,7 +507,7 @@ function evalAstNode(
         reservedProperty(node.name)
       )
         return null;
-      return selectOwnValue(target, node.name, copySelected);
+      return selectOwnValue(target, node.name, copySelected ? budget : undefined);
     }
     case 'unary': {
       const v = evalAstNode(node.arg, scope, budget, bareIdentAsLiteral);
@@ -510,19 +518,30 @@ function evalAstNode(
     case 'ternary': {
       const cond = evalAstNode(node.cond, scope, budget, bareIdentAsLiteral);
       return cond
-        ? evalAstNode(node.consequent, scope, budget, bareIdentAsLiteral)
-        : evalAstNode(node.alternate, scope, budget, bareIdentAsLiteral);
+        ? evalAstNode(node.consequent, scope, budget, bareIdentAsLiteral, copySelected)
+        : evalAstNode(node.alternate, scope, budget, bareIdentAsLiteral, copySelected);
     }
     case 'call': {
-      const evaluated = node.args.map((a) => evalAstNode(a, scope, budget, bareIdentAsLiteral));
-      return evalBuiltinCall(node.name, evaluated);
+      const evaluated = node.args.map((a, index) =>
+        evalAstNode(
+          a,
+          scope,
+          budget,
+          bareIdentAsLiteral,
+          index !== 0 || !BORROW_FIRST_ARGUMENT.has(node.name),
+        ),
+      );
+      const result = evalBuiltinCall(node.name, evaluated, budget);
+      return copySelected && MAY_RETURN_BORROWED_VALUES.has(node.name)
+        ? budget.copy(result)
+        : result;
     }
     case 'binary': {
       // Short-circuit logical operators
       if (node.op === '??')
         return (
-          evalAstNode(node.left, scope, budget, bareIdentAsLiteral) ??
-          evalAstNode(node.right, scope, budget, bareIdentAsLiteral)
+          evalAstNode(node.left, scope, budget, bareIdentAsLiteral, copySelected) ??
+          evalAstNode(node.right, scope, budget, bareIdentAsLiteral, copySelected)
         );
       if (node.op === '||') {
         const l = evalAstNode(node.left, scope, budget, bareIdentAsLiteral);
@@ -533,14 +552,14 @@ function evalAstNode(
         return !l ? false : Boolean(evalAstNode(node.right, scope, budget, bareIdentAsLiteral));
       }
       const left = evalAstNode(node.left, scope, budget, bareIdentAsLiteral);
-      const right = evalAstNode(node.right, scope, budget, bareIdentAsLiteral);
+      const right = evalAstNode(node.right, scope, budget, bareIdentAsLiteral, node.op !== 'in');
       switch (node.op) {
         case '==':
           return left === right;
         case '!=':
           return left !== right;
         case 'in': {
-          if (Array.isArray(right)) return right.includes(left);
+          if (Array.isArray(right)) return expressionArrayIncludes(right, left, budget);
           if (typeof right === 'string') return right.includes(String(left ?? ''));
           if (right && typeof right === 'object') {
             return (
@@ -590,14 +609,14 @@ export function evaluateAst(expr: string): unknown {
   const s = expr.trim();
   if (!s) return '';
   const ast = parseExprAst(s);
-  return evalAstNode(ast, new Map(), { steps: 0 }, true);
+  return evalAstNode(ast, new Map(), new ExpressionBudget(), true);
 }
 
 export function evaluateSafeExpr(expr: string, results: Map<string, unknown>): unknown {
   const s = expr.trim();
   if (!s) return null;
   const ast = parseExprAst(s);
-  return evalAstNode(ast, results, { steps: 0 }, false);
+  return evalAstNode(ast, results, new ExpressionBudget());
 }
 
 export function validateSafeExpression(expr: string): void {
