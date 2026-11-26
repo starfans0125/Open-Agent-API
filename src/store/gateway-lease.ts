@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Fault, id } from '../core/util.js';
 import { isWriteUnavailable } from './checkpoint.js';
+import { runSqliteWrite } from './sqlite-write.js';
 
 // A PID alone cannot distinguish two connections or worker threads in the same process.
 // Only this module instance can attest that one of its own connections has actually closed.
@@ -18,16 +19,20 @@ export class GatewayLease {
         'Another gateway owns this data directory. Use its API or a different data directory.',
         409,
       );
-    db.prepare(
-      'INSERT INTO gateway_owner VALUES(1,?,?) ON CONFLICT(slot) DO UPDATE SET pid=excluded.pid,lease_id=excluded.lease_id',
-    ).run(process.pid, this.id);
+    runSqliteWrite(
+      db.prepare(
+        'INSERT INTO gateway_owner VALUES(1,?,?) ON CONFLICT(slot) DO UPDATE SET pid=excluded.pid,lease_id=excluded.lease_id',
+      ),
+      process.pid,
+      this.id,
+    );
   }
   acquired() {
     open.add(this.id);
   }
   close(db: DatabaseSync) {
     try {
-      db.prepare('DELETE FROM gateway_owner WHERE slot=1 AND lease_id=?').run(this.id);
+      runSqliteWrite(db.prepare('DELETE FROM gateway_owner WHERE slot=1 AND lease_id=?'), this.id);
     } catch (error) {
       if (!isWriteUnavailable(error)) throw error;
       process.emitWarning('The database closed without clearing its gateway lease.', {

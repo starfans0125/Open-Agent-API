@@ -181,6 +181,7 @@ test('run windows continue across retained rows and preserve signed 64-bit rowid
     const insert = s.store.db.prepare(
       'INSERT INTO runs(rowid,id,owner,agent_id,session_id,status,payload) VALUES(CAST(? AS INTEGER),?,?,?,?,?,?)',
     );
+    insert.setReadBigInts(true);
     for (const [row, id, owner, updatedAt] of [
       ['-9223372036854775808', 'min', 'owner', old],
       ['-1', 'young', 'owner', now],

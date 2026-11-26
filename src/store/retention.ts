@@ -29,6 +29,7 @@ import { PruneProfile, pruneChannel } from './prune-profile.js';
 import { pruneWrite } from './prune-write.js';
 import { prepareArtifactOrigins } from './artifact-origin.js';
 import { watchFileReferences } from './file-reference-clock.js';
+import { runSqliteWrite } from './sqlite-write.js';
 
 /**
  * Bumped whenever a prune deleted runs. Caches built from run summaries (the console's activity
@@ -260,17 +261,19 @@ async function executePrune(
           if (!ids.length) return { ids, owners: [], events: 0 };
           const marks = ids.map(() => '?').join(',');
           const phase = performance.now();
-          preserveOrigins.run(JSON.stringify(ids));
+          runSqliteWrite(preserveOrigins, JSON.stringify(ids));
           const events = Number(
-            db.prepare(`DELETE FROM events WHERE run_id IN (${marks})`).run(...ids).changes,
+            runSqliteWrite(db.prepare(`DELETE FROM events WHERE run_id IN (${marks})`), ...ids)
+              .changes,
           );
           for (const table of RUN_TABLES.slice(1))
-            db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`).run(...ids);
+            runSqliteWrite(db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`), ...ids);
           for (const table of runTables)
-            db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`).run(...ids);
+            runSqliteWrite(db.prepare(`DELETE FROM ${table} WHERE run_id IN (${marks})`), ...ids);
           if (
-            Number(db.prepare(`DELETE FROM runs WHERE id IN (${marks})`).run(...ids).changes) !==
-            ids.length
+            Number(
+              runSqliteWrite(db.prepare(`DELETE FROM runs WHERE id IN (${marks})`), ...ids).changes,
+            ) !== ids.length
           )
             throw new Fault(
               'persistence_failed',
@@ -337,8 +340,10 @@ async function executePrune(
     if (!dryRun && ids.length) {
       if (
         Number(
-          db.prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
-            .changes,
+          runSqliteWrite(
+            db.prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`),
+            ...ids,
+          ).changes,
         ) !== ids.length
       )
         throw new Fault(

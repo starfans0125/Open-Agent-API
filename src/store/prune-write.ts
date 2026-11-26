@@ -5,6 +5,7 @@ import { Fault } from '../core/util.js';
 import { isWriteUnavailable } from './checkpoint.js';
 import type { PruneProfile } from './prune-profile.js';
 import { tryBeginWrite } from './write-lock.js';
+import { runSqliteWrite } from './sqlite-write.js';
 
 /** Retry only BEGIN, never a mutation. Restore the shared connection policy before yielding. */
 export async function pruneWrite<T extends { ids: readonly string[] } | undefined>(
@@ -43,12 +44,13 @@ export async function pruneWrite<T extends { ids: readonly string[] } | undefine
     const receipt = value?.ids.length ? randomUUID() : undefined;
     if (receipt) {
       const receiptChanges = Number(
-        db
-          .prepare(
+        runSqliteWrite(
+          db.prepare(
             'INSERT INTO retention_batch_receipt(slot,receipt) VALUES(1,?) ' +
               'ON CONFLICT(slot) DO UPDATE SET receipt=excluded.receipt',
-          )
-          .run(receipt).changes,
+          ),
+          receipt,
+        ).changes,
       );
       if (receiptChanges !== 1)
         throw new Fault('persistence_failed', 'The maintenance receipt could not be written.', 500);

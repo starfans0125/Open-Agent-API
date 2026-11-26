@@ -17,6 +17,8 @@ test('startup ID pages preserve exact row order across writes and a fixed ceilin
     const minimum = -(2n ** 63n);
     const large = 2n ** 53n + 1n;
     const update = db.prepare("UPDATE runs SET status='interrupted' WHERE id=?");
+    insert.setReadBigInts(true);
+    update.setReadBigInts(true);
     insert.run(minimum, 'signed first', 'queued');
     insert.run(0n, 'not a candidate', 'completed');
     const more = Array.from({ length: 140 }, (_, i) => 'run-' + i);
