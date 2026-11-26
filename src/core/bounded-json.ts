@@ -55,6 +55,15 @@ function unbox(value: unknown): unknown {
 }
 
 export function stringifyBounded(value: unknown, budget: JsonByteBudget): string | undefined {
+  return encode(value, budget, false);
+}
+
+/** Measure the native JSON shape without building another copy of its string payloads. */
+export function chargeJson(value: unknown, budget: JsonByteBudget): void {
+  encode(value, budget, true);
+}
+
+function encode(value: unknown, budget: JsonByteBudget, measureOnly: boolean): string | undefined {
   const emitted = new WeakSet<object>();
   let root = true;
   // The replacer charges the native serializer before it emits each property or element.
@@ -77,13 +86,15 @@ export function stringifyBounded(value: unknown, budget: JsonByteBudget): string
       const raw = member.rawJSON;
       budget.check(raw.length);
       budget.charge(Buffer.byteLength(raw));
-      return member;
+      return measureOnly ? 0 : member;
     }
     const scalar = member !== null && typeof member === 'object' ? unbox(member) : member;
     if (omitted)
       budget.charge(4); // Empty array slots serialize as null.
-    else if (typeof scalar === 'string') chargeQuoted(scalar, budget);
-    else if (scalar && typeof scalar === 'object') {
+    else if (typeof scalar === 'string') {
+      chargeQuoted(scalar, budget);
+      if (measureOnly) return 0;
+    } else if (scalar && typeof scalar === 'object') {
       budget.charge(2);
       emitted.delete(scalar); // A reused object has its own comma count each time it is visited.
     } else if (typeof scalar === 'number')

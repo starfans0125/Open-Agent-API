@@ -33,6 +33,7 @@ import type { KernelRuntime } from './runtime.js';
 import type { ExecutionSlice } from './types.js';
 import { awaitApproval, autoApprove } from './approvals.js';
 import * as clientTools from './client-tools.js';
+import { contextLimit, modelTurnLimit, toolReplyContext } from './model-context.js';
 
 /**
  * 执行模型这一轮要求的全部工具调用，把结果按调用顺序写回对话，然后回到模型阶段。
@@ -105,14 +106,18 @@ export async function runToolPhase(
   if (approvals.length) throw new ApprovalSuspension(approvals);
   // A later encoding failure must not leave only the first tool replies in the checkpoint.
   const messages: ModelMessage[] = [];
+  let reserve: ReturnType<typeof toolReplyContext> | undefined;
   for (const outcome of settled) {
     if (outcome.status !== 'fulfilled') continue;
     const { call, value } = outcome.value;
-    messages.push({
-      role: 'tool',
-      tool_call_id: call.id,
-      content: clientTools.toolMessageContent(value),
-    });
+    const content = clientTools.toolMessageContent(value);
+    reserve ??= toolReplyContext(
+      run.checkpoint,
+      bundle.agent.instructions,
+      () => modelTurnLimit(run, bundle.agent.limits) ?? contextLimit(),
+    );
+    reserve(call.id, content);
+    messages.push({ role: 'tool', tool_call_id: call.id, content });
   }
   for (const message of messages) run.checkpoint.messages.push(message);
   run.checkpoint.pending = [];
