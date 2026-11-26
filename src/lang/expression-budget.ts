@@ -1,24 +1,17 @@
 import { Fault } from '../core/util.js';
 
 export const EXPRESSION_COLLECTION_LIMIT = 262_144;
+export const FOREACH_COLLECTION_LIMIT = 4 * EXPRESSION_COLLECTION_LIMIT;
 
-/** Charge variable-sized data work independently of the size of the expression AST. */
-export class ExpressionBudget {
-  private nodes = 0;
-  private remaining = EXPRESSION_COLLECTION_LIMIT;
-
-  node(): void {
-    if (++this.nodes > 1024)
-      throw new Fault('expression_budget_exceeded', 'Expression evaluation exceeded step budget.');
-  }
+export class CollectionBudget {
+  constructor(
+    private remaining: number,
+    private readonly message: string,
+  ) {}
 
   scan(slots: number): void {
     this.remaining -= slots;
-    if (this.remaining < 0)
-      throw new Fault(
-        'expression_budget_exceeded',
-        'Expression collection work exceeded its item budget.',
-      );
+    if (this.remaining < 0) throw new Fault('expression_budget_exceeded', this.message);
   }
 
   visitShape(value: unknown, preserveAliases = false): void {
@@ -43,6 +36,25 @@ export class ExpressionBudget {
         for (const key of keys) enqueue(next, key);
       }
     }
+  }
+}
+
+/** Charge variable-sized data work independently of the size of the expression AST. */
+export class ExpressionBudget extends CollectionBudget {
+  private nodes = 0;
+
+  constructor(private readonly shared?: CollectionBudget) {
+    super(EXPRESSION_COLLECTION_LIMIT, 'Expression collection work exceeded its item budget.');
+  }
+
+  node(): void {
+    if (++this.nodes > 1024)
+      throw new Fault('expression_budget_exceeded', 'Expression evaluation exceeded step budget.');
+  }
+
+  override scan(slots: number): void {
+    super.scan(slots);
+    this.shared?.scan(slots);
   }
 
   copy(value: unknown): unknown {

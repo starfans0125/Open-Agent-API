@@ -272,6 +272,8 @@ A step can be followed by modifiers, each at most once. An item predicate follow
 
 The source length is checked **before** filtering. All predicates of one map are checked before its first tool call. Rejected items have no tool call, approval or fallback. If only source items 1 and 3 match step `send`, their execution IDs are `send_1` and `send_3`; the result is a compact array in source order. No matches yields `[]`. A false whole-step `when` still yields `{skipped: true}`. Neither loop limits nor tool budgets increase.
 
+Each `foreach` preflight shares a **1,048,576-item collection budget** across its source snapshot and all predicates, including reference copies and template serialization in those predicates. The per-expression limit still applies. If the preflight exceeds its budget, it raises `expression_budget_exceeded` before dispatching any item in that loop.
+
 `retry` and `timeout` are allowed only on read-only or `idempotent-write` tools; otherwise compilation reports `unsafe_graph_retry`. While waiting for approval, when the run is cancelled, or when the outcome of a side effect is unknown, there is no retry, and the failure is not hidden by a fallback value.
 
 ```oaa

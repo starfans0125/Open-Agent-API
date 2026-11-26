@@ -30,7 +30,11 @@ import {
   MAY_RETURN_BORROWED_VALUES,
   SAFE_FUNCTIONS,
 } from './expression-builtins.js';
-import { ExpressionBudget } from './expression-budget.js';
+import {
+  CollectionBudget,
+  ExpressionBudget,
+  FOREACH_COLLECTION_LIMIT,
+} from './expression-budget.js';
 
 export function graphEffect(
   steps: readonly { tool?: unknown; fallback?: unknown }[],
@@ -612,11 +616,15 @@ export function evaluateAst(expr: string): unknown {
   return evalAstNode(ast, new Map(), new ExpressionBudget(), true);
 }
 
-export function evaluateSafeExpr(expr: string, results: Map<string, unknown>): unknown {
+export function evaluateSafeExpr(
+  expr: string,
+  results: Map<string, unknown>,
+  shared?: CollectionBudget,
+): unknown {
   const s = expr.trim();
   if (!s) return null;
   const ast = parseExprAst(s);
-  return evalAstNode(ast, results, new ExpressionBudget());
+  return evalAstNode(ast, results, new ExpressionBudget(shared));
 }
 
 export function validateSafeExpression(expr: string): void {
@@ -962,20 +970,33 @@ export function validateWorkflows(
   return { effects, workflowPlans };
 }
 
-export function resolveReferences(value: unknown, results: Map<string, unknown>): unknown {
-  if (Array.isArray(value)) return value.map((v) => resolveReferences(v, results));
+function copyResolvedValue(value: unknown, shared?: CollectionBudget): unknown {
+  shared?.visitShape(value, true);
+  return structuredClone(value);
+}
+
+export function resolveReferences(
+  value: unknown,
+  results: Map<string, unknown>,
+  shared?: CollectionBudget,
+): unknown {
+  if (Array.isArray(value)) {
+    shared?.scan(value.length);
+    return value.map((v) => resolveReferences(v, results, shared));
+  }
   if (!value || typeof value !== 'object') return value;
   const o = value as Record<string, unknown>;
   if ('$ref' in o) {
     const [name, pointer] = (o.$ref as string).split('#');
     if (!results.has(name!)) {
-      if ('$default' in o) return structuredClone(o.$default);
+      if ('$default' in o) return copyResolvedValue(o.$default, shared);
       throw new Fault('invalid_reference', 'Referenced step has not completed.');
     }
     try {
-      return extractPointerValue(results.get(name!), pointer);
+      return copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
     } catch (e) {
-      if ('$default' in o) return structuredClone(o.$default);
+      if (shared && e instanceof Fault && e.code === 'expression_budget_exceeded') throw e;
+      if ('$default' in o) return copyResolvedValue(o.$default, shared);
       throw e;
     }
   }
@@ -984,14 +1005,17 @@ export function resolveReferences(value: unknown, results: Map<string, unknown>)
       const [name, pointer] = (ref as string).split('#');
       if (!results.has(name!))
         throw new Fault('invalid_reference', 'Referenced step has not completed.');
-      const val = extractPointerValue(results.get(name!), pointer);
+      const val = copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
+      shared?.visitShape(val);
       return typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
     });
   }
   if ('$expr' in o && typeof o.$expr === 'string') {
-    return evaluateSafeExpr(o.$expr, results);
+    return evaluateSafeExpr(o.$expr, results, shared);
   }
-  return Object.fromEntries(Object.entries(o).map(([k, v]) => [k, resolveReferences(v, results)]));
+  const entries = Object.entries(o);
+  shared?.scan(entries.length);
+  return Object.fromEntries(entries.map(([k, v]) => [k, resolveReferences(v, results, shared)]));
 }
 
 // A whole-run interruption or an unconfirmed effect must not become a per-step retry or fallback.
@@ -1201,7 +1225,11 @@ export async function executeGraph(
                 'foreach_limit_exceeded',
                 `foreach array length (${items.length}) exceeds max_items (${step.foreach.max_items}).`,
               );
-            state.items = structuredClone(items) as unknown[];
+            const preflight = new CollectionBudget(
+              FOREACH_COLLECTION_LIMIT,
+              'Foreach preflight exceeded its collection work budget.',
+            );
+            state.items = copyResolvedValue(items, preflight) as unknown[];
             if (step.foreach.where !== undefined) {
               // Validate all predicates before dispatching any side effect of this map.
               state.selected = [];
@@ -1214,7 +1242,13 @@ export async function executeGraph(
                   if (stopping) break;
                   filterUntil = performance.now() + 4;
                 }
-                if (resolveReferences(step.foreach.where, itemScope(step.foreach.as, item, index)))
+                if (
+                  resolveReferences(
+                    step.foreach.where,
+                    itemScope(step.foreach.as, item, index),
+                    preflight,
+                  )
+                )
                   state.selected.push(index);
               }
               if (stopping) break;

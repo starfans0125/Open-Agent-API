@@ -272,6 +272,8 @@ agent "agent/delegates" {
 
 **先检查原列表长度，再筛选。** 同一循环全部条件算完才开始派发；不匹配项不执行工具、不创建审批、不走回退。例如步骤 `send` 只有原索引 1、3 匹配，则执行编号是 `send_1`、`send_3`；返回数组按原顺序紧凑排列。全不匹配返回 `[]`，整个步骤的 `when` 为假仍返回 `{skipped: true}`。循环上限和工具预算都不变。网关通过 `GET /health` 的 `foreach-where-v1` 声明支持此语法，在 JSON 图中对应 `foreach.where`。
 
+一次 `foreach` 预检的源列表快照和全部条件共用 **1,048,576 项集合预算**，包括条件中的引用复制和模板序列化。单个表达式原有的上限仍然有效。预检超限时返回 `expression_budget_exceeded`，不会派发该循环的任何一项。
+
 `retry` 与 `timeout` 只允许用在只读或 `idempotent-write` 的工具上，否则编译期报 `unsafe_graph_retry`。等待审批、运行取消、副作用结果未知时不会重试，也不会被回退值掩盖。
 
 ```oaa
