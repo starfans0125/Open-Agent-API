@@ -15,6 +15,7 @@ import { ElapsedRunDeadline, Fault, checkAbort, faultOf, id } from '../core/util
 import { isWriteUnavailable, isCheckpointUnavailable } from '../store/checkpoint.js';
 import { hasA2ATaskReceipt } from '../store/a2a-task-receipts.js';
 import { commitTerminal } from './terminal-checkpoint.js';
+import { RejectedToolPlan } from './model-context.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
 import { hasUnconfirmedSteps, UnconfirmedStepCommit } from '../store/step-commit.js';
 import { DispatchStateConflict, UnprovedDispatch } from '../store/step-preparation.js';
@@ -426,14 +427,19 @@ export async function execute(rt: KernelRuntime, run: Run, bundle: AgentBundle):
       return;
     if (modelPending) run.metadata['oaa.usage_complete'] = 'false';
     releaseCommitted = false;
+    const rejected = error instanceof RejectedToolPlan && fault === error ? error : undefined;
+    const closing = rt.closing();
+    // Shutdown does not turn a definitive, undispatched plan rejection into replayable work.
     const failure = {
-      closing: rt.closing(),
+      closing: closing && !rejected,
       timedOut,
-      aborted: controller.signal.aborted,
+      aborted: controller.signal.aborted && !(closing && rejected),
       hadEventError: Boolean(eventError),
     };
     delete run.checkpoint.suspension;
-    const finalEvents = stepIssue ? [] : await writer.finish('incomplete');
+    const finalEvents = stepIssue
+      ? []
+      : (rejected?.outputEvents ?? (await writer.finish('incomplete')));
     releaseCommitted = await commitTerminal(
       rt,
       run,

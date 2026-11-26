@@ -1,4 +1,5 @@
 import type { ModelMark, Run } from '../core/contracts.js';
+import type { Fault } from '../core/util.js';
 import type { EventInput } from './output.js';
 import {
   runCheckpointScope,
@@ -29,7 +30,7 @@ export class ModelTurns {
   release(run: Run) {
     this.sent.delete(run);
   }
-  private protectRejectedContext(live: Run, source: CheckpointSource) {
+  private protectTerminalSource(live: Run, source: CheckpointSource) {
     if (this.checkpoints.sourceOf(live) !== source || runCheckpointScope(live) !== source.scope)
       throw this.checkpoints.detached(live);
     this.checkpoints.protectTerminal(
@@ -40,6 +41,9 @@ export class ModelTurns {
         runCheckpointScope(live) === source.scope &&
         source.matches(),
     );
+  }
+  private protectRejectedContext(live: Run, source: CheckpointSource) {
+    this.protectTerminalSource(live, source);
     // Reject from the confirmed conversation, not from mutable input that just failed its check.
     const confirmed = (JSON.parse(source.saved) as Run).checkpoint;
     live.checkpoint.messages = confirmed.messages;
@@ -113,7 +117,12 @@ export class ModelTurns {
     this.sent.set(live, ticket);
     return Object.freeze(ticket.permit);
   }
-  async finish(live: Run, permit: ModelPermit, events: EventInput[], project: (next: Run) => void) {
+  async finish(
+    live: Run,
+    permit: ModelPermit,
+    events: EventInput[],
+    project: (next: Run) => void | Fault,
+  ): Promise<Fault | undefined> {
     const source = this.checkpoints.sourceOf(live),
       ticket = this.sent.get(live);
     if (
@@ -130,13 +139,22 @@ export class ModelTurns {
     this.sent.delete(live);
     // Append the answer to the committed conversation, not a shared, potentially mutated array.
     const next = JSON.parse(source.saved) as Run;
-    project(next);
+    const refusal = project(next);
     if (
       next.checkpoint.turn !== source.turn + 1 ||
       next.checkpoint.marks?.at(-1)?.receipt !== ticket.receipt
     )
       throw this.checkpoints.detached(live);
+    if (refusal) {
+      if (next.checkpoint.phase !== 'model' || next.checkpoint.pending?.length)
+        throw this.checkpoints.detached(live);
+      // The terminal writer commits accounting and the refusal together. There is no replayable tool checkpoint.
+      this.protectTerminalSource(live, source);
+      this.checkpoints.apply(live, { ...next, output: live.output });
+      return refusal;
+    }
     const proof = await this.checkpoints.model(live, next, source, events);
     if (!proof()) throw this.checkpoints.detached(live);
+    return undefined;
   }
 }

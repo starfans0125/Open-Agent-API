@@ -1,6 +1,12 @@
 import { types } from 'node:util';
 import { createHash } from 'node:crypto';
-import type { AgentDefinition, Checkpoint, ModelMessage, Run } from '../core/contracts.js';
+import type {
+  AgentDefinition,
+  Checkpoint,
+  ModelMessage,
+  Run,
+  ToolCall,
+} from '../core/contracts.js';
 import {
   JsonByteBudget,
   chargeJson,
@@ -10,6 +16,7 @@ import {
 import { LIMITS } from '../core/limits.js';
 import { Fault, RunErrorFault, sha } from '../core/util.js';
 import type { ModelContextWitness } from '../store/model-turns.js';
+import type { EventInput } from '../store/output.js';
 
 export const contextLimit = () =>
   new Fault(
@@ -145,6 +152,80 @@ export function baseModelInstructions(text: string): string {
 // The preceding comma and static fields, excluding the two separately charged quoted strings.
 const replyFrame = 1 + '{"role":"tool","tool_call_id":"","content":""}'.length - 4;
 
+function chargeReply(bytes: JsonByteBudget, id: string, text: string): void {
+  bytes.charge(replyFrame);
+  chargeQuoted(id, bytes);
+  chargeQuoted(text, bytes);
+}
+
+export type ToolPlanMessage = ModelMessage & { role: 'assistant'; tool_calls: ToolCall[] };
+
+/** The model returned, but no tool from its proposed batch was admitted. */
+export class RejectedToolPlan extends Fault {
+  constructor(
+    reason: Fault,
+    readonly outputEvents: EventInput[],
+  ) {
+    super(reason.code, reason.text ?? reason.message, reason.status);
+  }
+}
+
+/** A fresh plan needs the assistant message and one reply envelope per call, even for empty results. */
+export function prepareToolPlan(
+  admitted: ModelContextWitness,
+  sentSystem: string,
+  minimumSystem: string,
+  assistant: ToolPlanMessage,
+): ToolPlanMessage {
+  const bytes = new JsonByteBudget(LIMITS.contextBytes, contextLimit);
+  if (sentSystem === minimumSystem) {
+    bytes.charge(admitted.bytes);
+  } else {
+    // Reuse the admitted history. Files and tool availability may change, so replace only the system string.
+    const system = new JsonByteBudget(admitted.bytes, contextLimit);
+    chargeQuoted(sentSystem, system);
+    bytes.charge(system.remainingBytes);
+    chargeQuoted(minimumSystem, bytes);
+  }
+  bytes.charge(1);
+  const identities: Pick<ToolCall, 'id' | 'name'>[] = [];
+  for (const { id, name } of assistant.tool_calls) {
+    chargeReply(bytes, id, '');
+    identities.push({ id, name });
+  }
+  const room = bytes.remainingBytes;
+  let encoded: string;
+  try {
+    const wire = stringifyBounded(assistant, bytes);
+    if (wire === undefined) throw new TypeError();
+    encoded = wire;
+  } catch (error) {
+    if (error instanceof Fault && error.code === 'context_limit') throw error;
+    throw new Fault('invalid_model_result', 'The model tool plan is not JSON.', 502);
+  }
+  const stable = JSON.parse(encoded) as ToolPlanMessage | null;
+  if (
+    stable?.role !== 'assistant' ||
+    stable.content !== assistant.content ||
+    Boolean(stable.providerState) !== Boolean(assistant.providerState) ||
+    !Array.isArray(stable.tool_calls) ||
+    stable.tool_calls.length !== identities.length ||
+    !stable.tool_calls.every(
+      (c, i) => c?.id === identities[i]!.id && c?.name === identities[i]!.name,
+    )
+  )
+    throw new Fault(
+      'invalid_tool_calls',
+      'The model tool plan changed identity while being encoded.',
+      502,
+    );
+  // Parsing raw JSON numbers can expand their next wire representation. Tiny native JSON snapshots
+  // fit even with that expansion; otherwise measure the detached value, not the producer's hooks again.
+  if (encoded.length * 32 > room || 'toJSON' in Object.prototype || 'toJSON' in Array.prototype)
+    chargeJson(stable, new JsonByteBudget(room, contextLimit));
+  return stable;
+}
+
 export function toolReplyContext(
   checkpoint: Pick<Checkpoint, 'messages' | 'modelInstructions'>,
   instructions: string,
@@ -154,9 +235,5 @@ export function toolReplyContext(
   // Placement and files can change between turns. Only the pinned prompt or its mandatory prefix is known.
   const content = checkpoint.modelInstructions ?? baseModelInstructions(instructions);
   chargeJson([{ role: 'system', content }, ...checkpoint.messages], bytes);
-  return (id, text) => {
-    bytes.charge(replyFrame);
-    chargeQuoted(id, bytes);
-    chargeQuoted(text, bytes);
-  };
+  return (id, text) => chargeReply(bytes, id, text);
 }

@@ -11,13 +11,18 @@ import type {
   Work,
 } from '../core/contracts.js';
 import { bindModelRequest } from './model-request.js';
-import { baseModelInstructions, modelContextWitness, modelTurnLimit } from './model-context.js';
+import {
+  baseModelInstructions,
+  RejectedToolPlan,
+  modelContextWitness,
+  modelTurnLimit,
+} from './model-context.js';
 import type { NodeHub } from '../fabric/network.js';
 import { asRoutingStrategy } from './routing.js';
-import { Fault, RunErrorFault, checkAbort, faultOf, id } from '../core/util.js';
+import { Fault, checkAbort, faultOf, id } from '../core/util.js';
 import type { ModelPermit } from '../store/model-turns.js';
 import type { EventInput } from '../store/output.js';
-import { validateProviderState } from '../providers/provider-state.js';
+import { captureModelAnswer } from './model-answer.js';
 import { addUsage } from './run-state.js';
 import { outputTokenCap } from './invocation.js';
 import { LIMITS } from '../core/limits.js';
@@ -116,7 +121,8 @@ export async function runModelTurn(
   let mark: ModelMark | undefined;
   let permit: ModelPermit;
   let routeEvent: EventInput | undefined;
-  let requestInstructions: string | undefined;
+  let requestInstructions: string;
+  let pinnedAtHandoff: boolean;
   let work: Awaited<ReturnType<NodeHub['execute']>>;
   for (let routeAttempt = 0; ; routeAttempt++) {
     const availability = rt.hub.availability(
@@ -188,6 +194,7 @@ export async function runModelTurn(
     mark = run.checkpoint.marks!.at(-1)!;
     // Waiting for the writer can replace the live checkpoint. The handoff must verify this view.
     requestInstructions = currentInstructions();
+    pinnedAtHandoff = run.checkpoint.modelInstructions !== undefined;
     const messages = [
       {
         role: 'system' as const,
@@ -352,13 +359,14 @@ export async function runModelTurn(
       };
     }
   }
-  const answer = work.result as ModelResult;
   checkAbort(signal);
-  if (!answer || typeof answer.text !== 'string' || !Array.isArray(answer.calls))
-    throw new Fault('invalid_model_result', 'Worker returned an invalid model result.', 502);
-  const providerState = answer.providerState
-    ? validateProviderState(answer.providerState, { text: answer.text, calls: answer.calls })
-    : undefined;
+  const answer = captureModelAnswer(
+    work.result as ModelResult,
+    permit.admittedContext,
+    requestInstructions,
+    () =>
+      pinnedAtHandoff ? requestInstructions : baseModelInstructions(bundle.agent.instructions),
+  );
   // 流式路径攒下的增量按流式的错误语义落盘；整段补发的文本保持原有的直接报错语义。
   if (!session.writer.open && answer.text) {
     session.writer.emit(answer.text);
@@ -371,48 +379,38 @@ export async function runModelTurn(
     else view.metadata['oaa.usage_complete'] = 'false';
     view.checkpoint.turn++;
   };
-  if (
-    answer.finish === 'length' ||
-    new Set(answer.calls.map((c) => c.id)).size !== answer.calls.length ||
-    answer.calls.some((c) => !c.id || !c.name)
-  ) {
+  const decision = answer.decision;
+  if (decision.kind === 'invalid') {
     // The rejected answer still consumed this turn and its reported tokens.
     account(run);
     session.pending(false);
-    if (answer.finish === 'length')
-      throw new RunErrorFault('max_output_tokens', 'Model output was truncated.');
-    throw new Fault(
-      'invalid_tool_calls',
-      'Model returned duplicate or invalid tool call IDs.',
-      502,
-    );
+    throw decision.fault;
   }
-  await rt.store.modelTurns.finish(
-    run,
-    permit,
-    await session.writer.finish('completed'),
-    (next) => {
-      account(next);
-      next.checkpoint.messages.push({
-        role: 'assistant',
-        content: answer.text,
-        tool_calls: answer.calls,
-        providerItems: providerState ? undefined : answer.providerItems,
-        ...(providerState ? { providerState } : {}),
-      });
-      if (providerState) next.checkpoint.modelInstructions ??= requestInstructions;
-      next.checkpoint.pending = answer.calls;
-      next.checkpoint.phase = answer.calls.length ? 'tools' : 'done';
-      const completed = next.checkpoint.marks!.at(-1)!;
-      Object.assign(completed, {
-        dispatched: mark?.dispatched,
-        end: mark?.end,
-        status: 'completed',
-        calls: answer.calls.length,
-      });
-    },
-  );
+  const outputEvents = await session.writer.finish('completed');
+  const rejected = await rt.store.modelTurns.finish(run, permit, outputEvents, (next) => {
+    account(next);
+    const completed = next.checkpoint.marks!.at(-1)!;
+    Object.assign(completed, {
+      dispatched: mark?.dispatched,
+      end: mark?.end,
+      status: 'completed',
+      calls: answer.calls,
+    });
+    if (decision.kind === 'refused') {
+      next.checkpoint.pending = [];
+      return decision.fault.code === 'context_limit'
+        ? (modelTurnLimit(next, agent.limits) ?? decision.fault)
+        : decision.fault;
+    }
+    const message = decision.message;
+    next.checkpoint.messages.push(message);
+    if (message.providerState) next.checkpoint.modelInstructions ??= requestInstructions;
+    next.checkpoint.pending = message.tool_calls;
+    next.checkpoint.phase = message.tool_calls.length ? 'tools' : 'done';
+    return undefined;
+  });
   session.pending(false);
+  if (rejected) throw new RejectedToolPlan(rejected, outputEvents);
   session.writer.close();
   checkAbort(signal);
   slice.progressed = true;
