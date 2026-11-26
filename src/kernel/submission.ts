@@ -18,8 +18,8 @@ import { responseObject } from './response-object.js';
 import { asRoutingStrategy, resolveSemanticProfile } from './routing.js';
 import { Fault, canonical, faultOf, id, scopeDenied, sha } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
-import type { SubmissionOptions } from './types.js';
-import { replayId } from '../store/run-creation.js';
+import type { SubmissionOptions, UsagePublication } from './types.js';
+import { replayId, UnconfirmedRunCommit } from '../store/run-creation.js';
 import { agentFallbackChain, routeInspector, toTopologyHint } from './fallback.js';
 import { portableSessions, prepareRunHandoff } from './handoff.js';
 import type { KernelRuntime } from './runtime.js';
@@ -549,27 +549,34 @@ export function submit(
       if (last?.role === 'user') last.content += delegate.project.context;
     }
   }
-  const created = rt.store.createRun(
-    run,
-    idem,
-    fingerprint,
-    {
-      type: 'response.created',
-      data: { response: responseObject(run) },
-    },
-    () => {
-      const account = rt.auth()?.stageKeyRun(principal.keyId, principal.owner, run.id, run.agentId);
-      linkStage?.(run);
-      return () => {
-        account?.();
-        if (providerKey !== undefined) rt.byokKeys.set(run.id, providerKey);
-        rt.admission.enqueue(run.id);
-        setImmediate(() => rt.admission.pump());
-      };
-    },
-    writeMode,
-    delegate,
-  );
+  let account: UsagePublication | undefined;
+  let created;
+  try {
+    created = rt.store.createRun(
+      run,
+      idem,
+      fingerprint,
+      {
+        type: 'response.created',
+        data: { response: responseObject(run) },
+      },
+      () => {
+        account = rt.auth()?.stageKeyRun(principal.keyId, principal.owner, run.id, run.agentId);
+        linkStage?.(run);
+        return () => {
+          account?.();
+          if (providerKey !== undefined) rt.byokKeys.set(run.id, providerKey);
+          rt.admission.enqueue(run.id);
+          setImmediate(() => rt.admission.pump());
+        };
+      },
+      writeMode,
+      delegate,
+    );
+  } catch (error) {
+    if (!(error instanceof UnconfirmedRunCommit) && !rt.store.db.isTransaction) account?.discard();
+    throw error;
+  }
   if (!created.created) linkStage?.(created.run);
   return created.run;
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { terminal, type RunStatus } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
+import type { UsagePublication } from '../kernel/types.js';
 import { isWriteUnavailable } from '../store/checkpoint.js';
 import { UnconfirmedRunCommit } from '../store/run-creation.js';
 import { withSavepoint } from '../store/savepoint.js';
@@ -59,7 +60,16 @@ export class KeyAccounting {
     return this.usage.stageBegin(keyId, owner, run);
   }
   begin(...args: Parameters<KeyAccounting['stage']>): void {
-    withSavepoint(this.store.db, () => this.stage(...args))?.();
+    let staged: UsagePublication | undefined;
+    try {
+      withSavepoint(this.store.db, () => {
+        staged = this.stage(...args);
+      });
+    } catch (error) {
+      if (!this.store.db.isTransaction && !isWriteUnavailable(error)) staged?.discard();
+      throw error;
+    }
+    staged?.();
   }
   rejoin(keyId: string | undefined, run: string): void {
     if (!keyId) return;
@@ -68,6 +78,7 @@ export class KeyAccounting {
   stageRejoin(keyId: string | undefined, run: string) {
     if (!keyId) return;
     this.requireSettled(keyId);
+    this.usage.assertConfirmed(keyId);
     this.usage.markPending(keyId, run);
     if (this.accounts.has(keyId)) this.platform()?.reopenRun(run);
     return () => this.usage.rejoin(keyId, run);
@@ -156,9 +167,9 @@ export class KeyAccounting {
     }
     const outermost = !this.store.db.isTransaction;
     let ticket: Settlement | undefined;
-    let publish: () => void;
+    let publish: UsagePublication | undefined;
     try {
-      publish = withSavepoint(this.store.db, () => {
+      withSavepoint(this.store.db, () => {
         const usage = Math.max(0, Math.floor(total));
         const receipt = done && outermost ? randomUUID() : undefined;
         const old = receipt ? this.witness(run, keyId) : undefined;
@@ -171,7 +182,7 @@ export class KeyAccounting {
             ? { keyId: old.tokenKey, tokens: old.countedTokens!, receipt: old.tokenReceipt }
             : null;
         if (done && this.accounts.has(keyId)) this.platform()?.settleRun(run, status, usage);
-        const update = this.usage.stageFinish(
+        publish = this.usage.stageFinish(
           keyId,
           owner,
           run,
@@ -198,20 +209,26 @@ export class KeyAccounting {
             };
           }
         }
-        return update;
       });
     } catch (error) {
-      if (!ticket || this.store.db.isTransaction || !isWriteUnavailable(error)) throw error;
+      if (this.store.db.isTransaction) throw error;
+      if (!ticket || !isWriteUnavailable(error)) {
+        publish?.discard();
+        throw error;
+      }
       const seen = this.inspect(ticket);
       if (seen === 'committed') return;
-      if (seen === 'absent' && ticket.prior.pendingKey !== null) throw error;
+      if (seen === 'absent' && ticket.prior.pendingKey !== null) {
+        publish?.discard();
+        throw error;
+      }
       const issue = new UnconfirmedRunCommit(run);
       this.held.set(keyId, { ...ticket, issue });
       this.store.accountingReadbacks.add(run);
       this.schedule(5000);
       throw issue;
     }
-    publish();
+    publish!();
   }
   recover(): void {
     try {
@@ -219,6 +236,7 @@ export class KeyAccounting {
         const [key, ticket] = this.held.entries().next().value!;
         const seen = this.inspect(ticket);
         this.held.delete(key);
+        if (seen === 'absent') this.usage.discardStage(key, ticket.run);
         if (seen === 'unknown') this.held.set(key, ticket);
         else if (seen === 'absent' && ticket.prior.pendingKey === null) {
           try {
@@ -262,6 +280,7 @@ export class KeyAccounting {
   }
   beforeReset(owner: string, keyId: string): void {
     this.requireSettled(keyId, owner);
+    this.usage.assertConfirmed(keyId, owner);
     // A delayed pre-reset charge must not appear in the freshly reset totals.
     for (;;) {
       const rows = this.store

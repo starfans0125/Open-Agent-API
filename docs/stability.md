@@ -506,7 +506,10 @@ and records all previously counted interrupted-run usage in one transaction. An 
 accounting record aborts the migration instead of publishing a partial table. Existing usage
 receipts are not reconstructed or overwritten from old run snapshots.
 An API key's in-memory active group is removed after its last run has a confirmed release.
-Unconfirmed settlement still occupies its reservation; historical counters are retained.
+Historical totals are read by key on demand, with at most 1,024 idle keys cached. Active or
+unconfirmed accounting is kept separately from this cache. An unconfirmed settlement still
+occupies its reservation. If admission cannot confirm its commit, the key keeps its last
+confirmed totals and rejects new accounting writes until a restart reloads durable state.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database

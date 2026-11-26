@@ -33,6 +33,9 @@ export type QueueInsight = {
   estimated_start_ms: number | null;
 };
 
+/** Publish after commit; discard after rollback, but not while the outcome is unknown. */
+export type UsagePublication = (() => void) & { discard(): void };
+
 /**
  * 密钥配额与用量记账（由网关通过 Kernel.setAuth 注入）。
  * `agent` 与 `status` 供开发者平台计费：只有带 keyId 的运行（调用方直接提交的根运行）会走到这里，
@@ -46,7 +49,7 @@ export type KernelAuth = {
     owner: string,
     runId: string,
     agent?: string,
-  ): (() => void) | undefined;
+  ): UsagePublication | undefined;
   /** Throws when the run's own key may not continue it (see Auth.checkResume). */
   checkResume(
     p: Principal,

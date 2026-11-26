@@ -1295,6 +1295,17 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
     const [run] = s.store.allRuns();
     assert.equal(run?.status, 'queued');
     assert.equal(response.json().error.run_id, run!.id);
+    const keyId = run!.checkpoint.keyId!;
+    assert.ok(keyId);
+    for (let i = 0; i < 1100; i++) s.auth.keyUsage('cold:' + i);
+    assert.equal(
+      db.prepare('SELECT used_runs FROM api_key_usage WHERE key_id=?').get(keyId)?.used_runs,
+      1,
+    );
+    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 0, usedTokens: 0, activeRuns: 0 });
+    assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
+      code: 'effect_outcome_unknown',
+    });
     assert.equal(storedBytes(s), PNG.length);
     assert.equal((await s.request('GET', `/v1/files/${run!.fileIds[0]}/content`)).statusCode, 200);
   } finally {

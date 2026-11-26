@@ -269,12 +269,17 @@ export class Auth {
   list(p: Principal): Record<string, unknown>[] {
     this.require(p, 'admin');
     const keys = this.store.db
-      .prepare('SELECT payload FROM api_keys WHERE owner=?')
+      .prepare(
+        `SELECT k.payload,u.used_tokens,u.used_runs FROM api_keys k
+        LEFT JOIN api_key_usage u ON u.key_id=k.id WHERE k.owner=?`,
+      )
       .all(p.owner)
-      .map((r) => JSON.parse(r.payload as string) as StoredKey)
-      // Account keys are listed by the developer platform; deleted (revoked) keys are not listed.
-      .filter((key) => !key.accountId && !key.revoked)
-      .map(({ hash, ...key }) => ({ ...key, managed: true, usage: this.keyUsage(key.id) }));
+      .flatMap((row) => {
+        const { hash, ...key } = JSON.parse(row.payload as string) as StoredKey;
+        // Account keys are managed separately; revoked keys are not listed.
+        if (key.accountId || key.revoked) return [];
+        return [{ ...key, managed: true, usage: this.usage.listedUsage(key.id, row) }];
+      });
     return [
       ...this.configured
         .filter((k) => k.principal.owner === p.owner)

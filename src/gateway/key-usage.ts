@@ -6,12 +6,21 @@
  */
 import { LEGACY_SUBJECT, type Principal } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
+import type { UsagePublication } from '../kernel/types.js';
 import { startupRunIds } from '../store/recovery-candidates.js';
 import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
 
 export type KeyUsageView = { usedTokens: number; usedRuns: number; activeRuns: number };
+type Totals = Omit<KeyUsageView, 'activeRuns'>;
 type CountedRun = { keyId: string; tokens: number; receipt: string | null };
+type ActiveKey = { runs: Set<string>; totals?: Totals };
+const IDLE_USAGE_LIMIT = 1024;
+const ZERO: Totals = { usedTokens: 0, usedRuns: 0 };
+
+function readTotals(row?: Record<string, unknown>): Totals {
+  return row ? { usedTokens: Number(row.used_tokens), usedRuns: Number(row.used_runs) } : ZERO;
+}
 
 function seedLegacyUsage(store: Store): void {
   const incomplete = () =>
@@ -80,24 +89,89 @@ function installUsageCatalog(store: Store): void {
 }
 
 export class KeyUsage {
-  private usageCache = new Map<string, { usedTokens: number; usedRuns: number }>();
-  private activeByKey = new Map<string, Set<string>>();
+  private readonly idle = new Map<string, Totals>();
+  private readonly activeByKey = new Map<string, ActiveKey>();
+  private readonly staged = new Map<string, { owner: string; runId: string; prior: Totals }>();
   constructor(private readonly store: Store) {
     installUsageCatalog(store);
-    for (const row of this.store
-      .prepare('SELECT key_id,used_tokens,used_runs FROM api_key_usage')
-      .all()) {
-      this.usageCache.set(String(row.key_id), {
-        usedTokens: Number(row.used_tokens ?? 0),
-        usedRuns: Number(row.used_runs ?? 0),
-      });
+  }
+  private cache(keyId: string, totals: Totals): void {
+    const active = this.activeByKey.get(keyId);
+    if (active) {
+      active.totals = totals;
+      return;
+    }
+    this.idle.delete(keyId);
+    this.idle.set(keyId, totals);
+    if (this.idle.size > IDLE_USAGE_LIMIT) this.idle.delete(this.idle.keys().next().value!);
+  }
+  private pinned(keyId: string): Totals | undefined {
+    return this.staged.get(keyId)?.prior ?? this.activeByKey.get(keyId)?.totals;
+  }
+  private totals(keyId: string): Totals {
+    const pinned = this.pinned(keyId);
+    if (pinned) return pinned;
+    const totals =
+      this.idle.get(keyId) ??
+      readTotals(
+        this.store
+          .prepare('SELECT used_tokens,used_runs FROM api_key_usage WHERE key_id=?')
+          .get(keyId),
+      );
+    this.cache(keyId, totals);
+    return totals;
+  }
+  assertConfirmed(keyId: string, owner?: string): void {
+    const pending = this.staged.get(keyId);
+    if (pending && (owner === undefined || owner === pending.owner))
+      throw new Fault(
+        'effect_outcome_unknown',
+        'The previous key usage write is not confirmed.',
+        409,
+        true,
+      );
+  }
+  private stage(
+    keyId: string,
+    owner: string,
+    runId: string,
+    write: () => () => void,
+  ): UsagePublication {
+    this.assertConfirmed(keyId);
+    // A cold read on the writer would otherwise see uncommitted or unacknowledged totals.
+    const pending = { owner, runId, prior: this.totals(keyId) };
+    this.staged.set(keyId, pending);
+    const discard = () => {
+      if (this.staged.get(keyId) === pending) this.staged.delete(keyId);
+    };
+    try {
+      const publish = write();
+      return Object.assign(
+        () => {
+          if (this.staged.get(keyId) !== pending) return;
+          discard();
+          publish();
+        },
+        { discard },
+      );
+    } catch (error) {
+      discard();
+      throw error;
     }
   }
+  discardStage(keyId: string, runId: string): void {
+    if (this.staged.get(keyId)?.runId === runId) this.staged.delete(keyId);
+  }
   keyUsage(keyId: string | undefined): KeyUsageView {
-    if (!keyId) return { usedTokens: 0, usedRuns: 0, activeRuns: 0 };
-    const cached = this.usageCache.get(keyId) ?? { usedTokens: 0, usedRuns: 0 };
-    const activeRuns = this.activeByKey.get(keyId)?.size ?? 0;
-    return { ...cached, activeRuns };
+    if (!keyId) return { ...ZERO, activeRuns: 0 };
+    return { ...this.totals(keyId), activeRuns: this.activeByKey.get(keyId)?.runs.size ?? 0 };
+  }
+  /** A bulk listing has already fetched the row; it must not displace hot quota entries. */
+  listedUsage(keyId: string, row: Record<string, unknown>): KeyUsageView {
+    return {
+      ...(this.pinned(keyId) ?? this.idle.get(keyId) ?? readTotals(row)),
+      activeRuns: this.activeByKey.get(keyId)?.runs.size ?? 0,
+    };
   }
   /**
    * The key's own quota (concurrency, token budget, run count). `resuming` is a run of this key
@@ -107,7 +181,7 @@ export class KeyUsage {
   checkQuota(p: Principal, resuming?: string): void {
     if (!p.quota || !p.keyId) return;
     const usage = this.keyUsage(p.keyId);
-    const active = this.activeByKey.get(p.keyId);
+    const active = this.activeByKey.get(p.keyId)?.runs;
     const activeRuns =
       resuming !== undefined && active?.has(resuming) ? usage.activeRuns - 1 : usage.activeRuns;
     const usedRuns = resuming !== undefined ? usage.usedRuns - 1 : usage.usedRuns;
@@ -133,21 +207,20 @@ export class KeyUsage {
       );
     }
   }
-  stageBegin(keyId: string, owner: string, runId: string): (() => void) | undefined {
-    if (this.activeByKey.get(keyId)?.has(runId)) return;
-    this.markPending(keyId, runId);
-    const row = this.store
-      .prepare(
-        'INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at) VALUES(?,?,0,1,?) ON CONFLICT(key_id) DO UPDATE SET used_runs=api_key_usage.used_runs+1,updated_at=excluded.updated_at RETURNING used_tokens,used_runs',
-      )
-      .get(keyId, owner, Date.now())!;
-    return () => {
-      this.usageCache.set(keyId, {
-        usedRuns: Number(row.used_runs),
-        usedTokens: Number(row.used_tokens),
-      });
-      this.rejoin(keyId, runId);
-    };
+  stageBegin(keyId: string, owner: string, runId: string): UsagePublication | undefined {
+    if (this.activeByKey.get(keyId)?.runs.has(runId)) return;
+    return this.stage(keyId, owner, runId, () => {
+      this.markPending(keyId, runId);
+      const row = this.store
+        .prepare(
+          'INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at) VALUES(?,?,0,1,?) ON CONFLICT(key_id) DO UPDATE SET used_runs=api_key_usage.used_runs+1,updated_at=excluded.updated_at RETURNING used_tokens,used_runs',
+        )
+        .get(keyId, owner, Date.now())!;
+      return () => {
+        this.rejoin(keyId, runId);
+        this.cache(keyId, readTotals(row));
+      };
+    });
   }
   markPending(keyId: string, runId: string) {
     this.store
@@ -158,19 +231,34 @@ export class KeyUsage {
   rejoin(keyId: string, runId: string): void {
     let active = this.activeByKey.get(keyId);
     if (!active) {
-      active = new Set();
+      active = { runs: new Set(), totals: this.idle.get(keyId) };
+      this.idle.delete(keyId);
       this.activeByKey.set(keyId, active);
     }
-    active.add(runId);
+    active.runs.add(runId);
   }
   private releaseRun(keyId: string, runId: string): void {
     const active = this.activeByKey.get(keyId);
     if (!active) return;
-    active.delete(runId);
-    if (!active.size) this.activeByKey.delete(keyId);
+    active.runs.delete(runId);
+    if (!active.runs.size) {
+      this.activeByKey.delete(keyId);
+      if (active.totals) this.cache(keyId, active.totals);
+    }
   }
   /** `totalTokens` is the run's cumulative usage; only what was not counted before is added. */
   stageFinish(
+    keyId: string,
+    owner: string,
+    runId: string,
+    totalTokens: number,
+    settlement?: { id: string; previous: CountedRun | null },
+  ): UsagePublication {
+    return this.stage(keyId, owner, runId, () =>
+      this.writeFinish(keyId, owner, runId, totalTokens, settlement),
+    );
+  }
+  private writeFinish(
     keyId: string,
     owner: string,
     runId: string,
@@ -218,23 +306,22 @@ export class KeyUsage {
       )
       .get(keyId, owner, delta, Date.now())!;
     return () => {
-      this.usageCache.set(keyId, {
-        usedRuns: Number(totals.used_runs),
-        usedTokens: Number(totals.used_tokens),
-      });
+      this.cache(keyId, readTotals(totals));
       release();
     };
   }
   confirmSettlement(keyId: string, runId: string, usedRuns: number, usedTokens: number) {
-    this.usageCache.set(keyId, { usedRuns, usedTokens });
+    this.discardStage(keyId, runId);
+    this.cache(keyId, { usedRuns, usedTokens });
     this.releaseRun(keyId, runId);
   }
   reset(keyId: string, owner: string): void {
+    this.assertConfirmed(keyId, owner);
     this.store
       .prepare(
         'INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at) VALUES(?,?,0,0,?) ON CONFLICT(key_id) DO UPDATE SET used_tokens=0,used_runs=0,updated_at=excluded.updated_at',
       )
       .run(keyId, owner, Date.now());
-    this.usageCache.set(keyId, { usedTokens: 0, usedRuns: 0 });
+    this.cache(keyId, ZERO);
   }
 }
