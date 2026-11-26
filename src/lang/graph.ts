@@ -26,6 +26,7 @@ import {
   ExpressionBudget,
   FOREACH_ARGUMENT_TEXT_BYTES,
   FOREACH_COLLECTION_LIMIT,
+  GRAPH_COLLECTION_LIMIT,
   GRAPH_EXPANSION_TEXT_BYTES,
   PreparedArgumentsBudget,
   TextBudget,
@@ -967,22 +968,28 @@ export function validateWorkflows(
   return { effects, workflowPlans };
 }
 
-function copyResolvedValue(value: unknown, shared?: CollectionBudget): unknown {
-  shared?.visitShape(value, true);
+function copyResolvedValue(value: unknown, shared: CollectionBudget): unknown {
+  const type = typeof value;
+  if (value === null || (type !== 'object' && type !== 'function' && type !== 'symbol'))
+    return value;
+  shared.visitShape(value, true);
   return structuredClone(value);
 }
 
 export function resolveReferences(
   value: unknown,
   results: Map<string, unknown>,
-  shared?: CollectionBudget,
+  shared = new CollectionBudget(
+    GRAPH_COLLECTION_LIMIT,
+    'Graph collection work exceeded its item budget.',
+  ),
   expansion = new TextBudget(
     GRAPH_EXPANSION_TEXT_BYTES,
     'Graph text expansion exceeded its byte budget.',
   ),
 ): unknown {
   if (Array.isArray(value)) {
-    shared?.scan(value.length);
+    shared.scan(value.length);
     return value.map((v) => resolveReferences(v, results, shared, expansion));
   }
   if (!value || typeof value !== 'object') return value;
@@ -996,7 +1003,7 @@ export function resolveReferences(
     try {
       return copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
     } catch (e) {
-      if (shared && e instanceof Fault && e.code === 'expression_budget_exceeded') throw e;
+      if (e instanceof Fault && e.code === 'expression_budget_exceeded') throw e;
       if ('$default' in o) return copyResolvedValue(o.$default, shared);
       throw e;
     }
@@ -1007,7 +1014,7 @@ export function resolveReferences(
       if (!results.has(name!))
         throw new Fault('invalid_reference', 'Referenced step has not completed.');
       const val = copyResolvedValue(pointerTarget(results.get(name!), pointer), shared);
-      shared?.visitShape(val);
+      shared.visitShape(val);
       return val;
     };
     return renderBoundedTemplate(o.$template, lookup, expansion);
@@ -1015,10 +1022,10 @@ export function resolveReferences(
   if ('$expr' in o && typeof o.$expr === 'string') {
     return evaluateSafeExpr(o.$expr, results, shared, expansion);
   }
-  const entries = Object.entries(o);
-  shared?.scan(entries.length);
+  const keys = Object.keys(o);
+  shared.scan(keys.length);
   return Object.fromEntries(
-    entries.map(([k, v]) => [k, resolveReferences(v, results, shared, expansion)]),
+    keys.map((k) => [k, resolveReferences(o[k], results, shared, expansion)]),
   );
 }
 
