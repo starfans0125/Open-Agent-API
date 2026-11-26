@@ -9,11 +9,9 @@ import { withSavepoint } from '../store/savepoint.js';
 import { runSqliteWrite } from '../store/sqlite-write.js';
 import type { Store } from '../store/store.js';
 import { KeyQuotaResets, type StageQuota } from './key-quota-resets.js';
+import { KeySettlementRecovery } from './key-settlement-recovery.js';
 import type { AccountKeyPolicy } from './key-types.js';
 import type { KeyUsage } from './key-usage.js';
-import { keySettlements } from './key-settlement-candidates.js';
-
-const RECOVERY_PAGE = 64;
 
 type AccountingWitness = {
   pendingOwner: string | null;
@@ -45,13 +43,10 @@ type HeldAdmission = {
 };
 
 export class KeyAccounting {
-  private timer?: NodeJS.Timeout;
-  private warned = false;
-  private recoveryAfter = '0';
-  private retrySweep = false;
   private readonly held = new Map<string, HeldSettlement>();
   private readonly admissions = new Map<string, HeldAdmission>();
   private readonly resets: KeyQuotaResets;
+  private readonly recovery: KeySettlementRecovery;
   constructor(
     private store: Store,
     private usage: KeyUsage,
@@ -63,7 +58,23 @@ export class KeyAccounting {
       usage,
       (owner, key) => this.assertResettable(owner, key),
       (owner, key, run, total, status) => this.settle(key, owner, run, total, status),
-      () => this.schedule(5000),
+      () => this.recovery.request(),
+    );
+    this.recovery = new KeySettlementRecovery(
+      store,
+      [
+        { size: () => this.resets.waitingReadbacks, next: () => this.resets.recoverOne() },
+        { size: () => this.admissions.size, next: () => this.recoverAdmission() },
+        { size: () => this.held.size, next: () => this.recoverHeld() },
+      ],
+      (r) =>
+        this.settle(
+          String(r.key_id),
+          String(r.owner),
+          String(r.run_id),
+          Number(r.total_tokens),
+          r.status as RunStatus,
+        ),
     );
   }
 
@@ -114,7 +125,7 @@ export class KeyAccounting {
   ): void {
     this.admissions.set(keyId, { owner, issue, publication });
     this.store.accountingReadbacks.add(issue.runId);
-    this.schedule(5000);
+    this.recovery.request();
   }
   private inspectAdmission(keyId: string, { owner, issue }: HeldAdmission) {
     const seen = issue.inspect();
@@ -129,18 +140,16 @@ export class KeyAccounting {
     }
     return 'unknown';
   }
-  private recoverAdmissions(): void {
-    for (let n = Math.min(this.admissions.size, RECOVERY_PAGE); n > 0; n--) {
-      const [key, ticket] = this.admissions.entries().next().value!;
-      const seen = this.inspectAdmission(key, ticket);
-      this.admissions.delete(key);
-      if (seen === 'unknown') this.admissions.set(key, ticket);
-      else {
-        this.store.accountingReadbacks.delete(ticket.issue.runId);
-        // Publish only accounting, never rerun submission or enqueue from a readback timer.
-        if (seen === 'committed') ticket.publication();
-        else ticket.publication.discard();
-      }
+  private recoverAdmission(): void {
+    const [key, ticket] = this.admissions.entries().next().value!;
+    const seen = this.inspectAdmission(key, ticket);
+    this.admissions.delete(key);
+    if (seen === 'unknown') this.admissions.set(key, ticket);
+    else {
+      this.store.accountingReadbacks.delete(ticket.issue.runId);
+      // Publish only accounting, never rerun submission or enqueue from a readback timer.
+      if (seen === 'committed') ticket.publication();
+      else ticket.publication.discard();
     }
   }
   begin(...args: Parameters<KeyAccounting['stage']>): void {
@@ -188,11 +197,11 @@ export class KeyAccounting {
           .get(run, owner, keyId);
       } catch {
         // The durable admission journal can be retried once storage is readable.
-        this.requestSweep();
+        this.recovery.request();
         return;
       }
       if (!pending) throw error;
-      this.requestSweep();
+      this.recovery.request();
     }
   }
   private requireSettled(keyId: string, owner?: string) {
@@ -321,60 +330,28 @@ export class KeyAccounting {
       const issue = new UnconfirmedRunCommit(run);
       this.held.set(keyId, { ...ticket, issue });
       this.store.accountingReadbacks.add(run);
-      this.schedule(5000);
+      this.recovery.request();
       throw issue;
     }
     publish!();
   }
   recover(): void {
-    let pendingResets = false;
-    try {
-      pendingResets = this.resets.recover();
-      this.recoverAdmissions();
-      for (let n = Math.min(this.held.size, RECOVERY_PAGE); n > 0; n--) {
-        const [key, ticket] = this.held.entries().next().value!;
-        const seen = this.inspect(ticket);
-        this.held.delete(key);
-        if (seen === 'absent') this.usage.discardStage(key, ticket.run);
-        if (seen === 'unknown') this.held.set(key, ticket);
-        else if (seen === 'absent' && ticket.prior.pendingKey === null) {
-          try {
-            this.settle(key, ticket.owner, ticket.run, ticket.total, ticket.status);
-          } catch {
-            if (!this.held.has(key)) this.held.set(key, ticket);
-          }
-        }
-        if (!this.held.has(key)) this.store.accountingReadbacks.delete(ticket.run);
+    this.recovery.recover();
+  }
+  private recoverHeld(): void {
+    const [key, ticket] = this.held.entries().next().value!;
+    const seen = this.inspect(ticket);
+    this.held.delete(key);
+    if (seen === 'absent') this.usage.discardStage(key, ticket.run);
+    if (seen === 'unknown') this.held.set(key, ticket);
+    else if (seen === 'absent' && ticket.prior.pendingKey === null) {
+      try {
+        this.settle(key, ticket.owner, ticket.run, ticket.total, ticket.status);
+      } catch {
+        if (!this.held.has(key)) this.held.set(key, ticket);
       }
-      // Only admissions in the journal are recoverable. Never estimate old, possibly reset usage.
-      const rows = keySettlements(this.store, this.recoveryAfter, RECOVERY_PAGE);
-      for (const r of rows) {
-        try {
-          this.settle(
-            String(r.key_id),
-            String(r.owner),
-            String(r.run_id),
-            Number(r.total_tokens),
-            r.status as RunStatus,
-          );
-        } catch {
-          this.retrySweep = true;
-        }
-      }
-      // Visit later rows before retrying a page that could not settle.
-      if (rows.length === RECOVERY_PAGE) {
-        this.recoveryAfter = String(rows.at(-1)!.recovery_ordinal);
-        this.schedule(0);
-        return;
-      }
-    } catch {
-      this.retrySweep = true;
     }
-    this.recoveryAfter = '0';
-    if (this.retrySweep || this.held.size || this.admissions.size || pendingResets)
-      this.schedule(5000);
-    else this.warned = false;
-    this.retrySweep = false;
+    if (!this.held.has(key)) this.store.accountingReadbacks.delete(ticket.run);
   }
   assertResettable(owner: string, keyId: string): void {
     this.requireSettled(keyId, owner);
@@ -389,29 +366,9 @@ export class KeyAccounting {
   stopResets(): void {
     this.resets.stop();
   }
-  private requestSweep() {
-    // A newly terminal run may be behind a page cursor while another sweep is already queued.
-    if (this.recoveryAfter !== '0') this.retrySweep = true;
-    this.schedule(5000);
-  }
-  private schedule(delay: number) {
-    if (this.timer) return;
-    if (delay && !this.warned) {
-      this.warned = true;
-      process.emitWarning(
-        'Run accounting could not be confirmed; pending writes will be checked again.',
-        'OAASettlement',
-      );
-    }
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      this.recover();
-    }, delay).unref();
-  }
   close() {
     this.stopResets();
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    this.recovery.close();
     for (const ticket of this.held.values()) this.store.accountingReadbacks.delete(ticket.run);
     this.held.clear();
     for (const ticket of this.admissions.values())

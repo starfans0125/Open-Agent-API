@@ -6,6 +6,7 @@ import type { UsagePublication } from '../kernel/types.js';
 import { isWriteContended } from '../store/checkpoint.js';
 import { runSqliteWrite } from '../store/sqlite-write.js';
 import type { Store } from '../store/store.js';
+import { withoutSqliteBusyWait } from '../store/write-lock.js';
 import { keySettlementsForKey } from './key-settlement-candidates.js';
 import type { KeyUsage, KeyUsageView } from './key-usage.js';
 
@@ -84,9 +85,7 @@ export class KeyQuotaResets {
   private slice(reset: Reset, stage: StageQuota): boolean {
     const { db } = this.store;
     if (db.isTransaction) throw busy();
-    const timeout = Number(db.prepare('PRAGMA busy_timeout').get()!.timeout);
-    try {
-      if (timeout) db.exec('PRAGMA busy_timeout=0');
+    return withoutSqliteBusyWait(db, () => {
       this.assertSettled(reset.owner, reset.key);
       const end = performance.now() + 4;
       const rows = keySettlementsForKey(this.store, reset.owner, reset.key, PAGE);
@@ -102,9 +101,7 @@ export class KeyQuotaResets {
         if (performance.now() >= end) break;
       }
       return false;
-    } finally {
-      if (timeout) db.exec(`PRAGMA busy_timeout=${timeout}`);
-    }
+    });
   }
 
   private readReceipt({ owner, key }: Reset): string | null {
@@ -193,22 +190,29 @@ export class KeyQuotaResets {
     return true;
   }
 
-  recover(): boolean {
-    let pending = false;
+  get waitingReadbacks(): number {
+    let count = 0;
+    for (const reset of this.active.values()) if (reset.ticket) count++;
+    return count;
+  }
+
+  recoverOne(): void {
     for (const reset of this.active.values()) {
       const { ticket } = reset;
       if (!ticket) continue;
       const result = this.inspect(reset, ticket);
-      if (result === 'unknown') pending = true;
-      else {
+      if (result === 'unknown') {
+        this.active.delete(reset.key);
+        this.active.set(reset.key, reset);
+      } else {
         if (result === 'committed') {
           ticket.usage();
           ticket.publish();
         } else ticket.usage.discard();
         this.active.delete(reset.key);
       }
+      return;
     }
-    return pending;
   }
 
   stop(): void {

@@ -84,14 +84,16 @@ export class PlatformRuns {
   /**
    * Settles run rows still marked `in_progress`: a terminal run settles at its status and tokens,
    * a run that no longer exists ends `interrupted` with 0 tokens. Live or unconfirmed runs are
-   * left pending. Repeating the pass charges only the difference from the existing ledger entry.
+   * left pending. The key journal owns current admissions; this fallback handles legacy holds.
    */
   reconcile(): ReconcileResult {
     const result: ReconcileResult = { settled: 0, interrupted: 0, pending: 0 };
+    const journal = this.store.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?');
     for (const runId of this.billing.unsettledRuns()) {
       if (
         this.store.terminalPublications.issue(runId) ||
-        this.store.accountingReadbacks.has(runId)
+        this.store.accountingReadbacks.has(runId) ||
+        journal.get(runId)
       ) {
         result.pending++;
         continue;

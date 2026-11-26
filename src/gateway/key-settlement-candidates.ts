@@ -61,15 +61,35 @@ type Catalog = { prepare(sql: string): StatementSync };
 
 // Sorting a sparse set is cheap. On a large backlog, keep seeking in journal order
 // instead of making every page scan and sort the whole terminal set again.
-export function keySettlements(store: Catalog, after: string, size: number) {
+export function keySettlementCeiling(store: Catalog): string | null {
+  const row = store
+    .prepare('SELECT CAST(max(rowid) AS TEXT) AS bound FROM api_key_pending_runs')
+    .get();
+  return row?.bound == null ? null : String(row.bound);
+}
+
+export function hasKeySettlements(store: Catalog): boolean {
+  return !!store.prepare(`SELECT 1 FROM ${ready} LIMIT 1`).get();
+}
+
+export function keySettlements(
+  store: Catalog,
+  after: string | null,
+  size: number,
+  through?: string,
+) {
   const dense = store.prepare(`SELECT 1 FROM ${ready} LIMIT 1 OFFSET ?`).get(size * 4);
-  return store
-    .prepare(
-      dense
-        ? journal + ' AND p.rowid>CAST(? AS INTEGER) ORDER BY p.rowid LIMIT ?'
-        : pendingKeySettlementPage,
-    )
-    .all(after, size);
+  let sql = dense ? journal : candidates;
+  const args: string[] = [];
+  if (after !== null) {
+    sql += ' AND p.rowid>CAST(? AS INTEGER)';
+    args.push(after);
+  }
+  if (through !== undefined) {
+    sql += ' AND p.rowid<=CAST(? AS INTEGER)';
+    args.push(through);
+  }
+  return store.prepare(sql + ' ORDER BY p.rowid LIMIT ?').all(...args, size);
 }
 
 export function keySettlementsForKey(store: Catalog, owner: string, keyId: string, size: number) {

@@ -516,6 +516,10 @@ In the usual sparse case, settlement recovery looks up terminal candidates witho
 queued or active admissions. A dense backlog uses the original ordered journal pagination.
 The candidate catalog changes in the same transaction as its source rows; the accounting
 journal remains the source of truth and retains its original layout and order.
+Background accounting checks its time budget between settlement or readback attempts and does
+not wait synchronously for a SQLite writer. On contention it retries without advancing past the
+blocked charge. Each journal pass has a fixed upper bound, then checks for newly ready work,
+including runs that reached a terminal state behind its cursor.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database

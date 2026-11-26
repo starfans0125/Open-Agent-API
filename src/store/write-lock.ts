@@ -45,3 +45,16 @@ export function tryBeginWrite(db: DatabaseSync, busyTimeout: number) {
     throw error;
   }
 }
+
+/** Run a synchronous slice without sleeping inside SQLite, then restore the live connection policy. */
+export function withoutSqliteBusyWait<T>(db: DatabaseSync, action: () => T): T {
+  // A prepared PRAGMA result retains the value from preparation; do not cache this statement.
+  const timeout = Number(db.prepare('PRAGMA busy_timeout').get()!.timeout);
+  if (!timeout) return action();
+  try {
+    db.exec('PRAGMA busy_timeout=0');
+    return action();
+  } finally {
+    db.exec(`PRAGMA busy_timeout=${timeout}`);
+  }
+}

@@ -90,6 +90,58 @@ test('reconcile: does nothing without unsettled rows', async () => {
   });
 });
 
+test('platform reconciliation cannot settle a run ahead of its key journal', async () => {
+  await withPlatform({}, async (s) => {
+    await call(
+      s,
+      'PUT',
+      '/v1/platform/listings',
+      { agent_id: 'agent/paid', price: { per_run: 1, per_1k_tokens: 1 } },
+      ADMIN,
+    );
+    const dev = await signup(s);
+    await call(
+      s,
+      'POST',
+      `/v1/platform/accounts/${dev.account.id}/credit`,
+      { amount: 10, note: 'fixture' },
+      ADMIN,
+    );
+    const key = (await newKey(s, dev.session)).token as string;
+    const keyId = s.auth.revalidate('Bearer ' + key).keyId!;
+    const { db } = s.store;
+    db.exec(`CREATE TEMP TRIGGER fail_key_settlement BEFORE DELETE ON api_key_pending_runs
+      BEGIN SELECT RAISE(ABORT,'fixture cannot clear journal'); END`);
+    const done = await s.request(
+      'POST',
+      '/v1/responses',
+      { model: 'agent/paid', input: 'fixture' },
+      key,
+    );
+    assert.equal(done.statusCode, 200, done.body);
+    const runId = done.json().id as string;
+    const pending = db.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?');
+    const ledger = db.prepare('SELECT status,tokens,amount FROM platform_ledger WHERE run_id=?');
+    assert.ok(pending.get(runId), 'the terminal key reservation is still held');
+    const before = { status: 'in_progress', tokens: 0, amount: -1_000_000 };
+    assert.deepEqual({ ...ledger.get(runId) }, before);
+    assert.deepEqual(s.platform!.reconcile(), { settled: 0, interrupted: 0, pending: 1 });
+    assert.deepEqual({ ...ledger.get(runId) }, before);
+    assert.equal(s.auth.keyUsage(keyId).usedTokens, 0);
+
+    db.exec('DROP TRIGGER fail_key_settlement');
+    s.auth.accounting.recover();
+    assert.equal(pending.get(runId), undefined);
+    assert.deepEqual(
+      { ...ledger.get(runId) },
+      { status: 'completed', tokens: 15, amount: -1_015_000 },
+    );
+    assert.equal(s.auth.keyUsage(keyId).usedTokens, 15);
+    assert.equal(s.platform!.account(dev.account.id as string).balance, 8.985);
+    assert.equal(s.driver.calls, 1);
+  });
+});
+
 for (const mode of ['commit', 'rollback', 'restart'] as const)
   test(`portal detail and billing wait for terminal readback: ${mode}`, async (t) => {
     await withPlatform({}, async (s) => {
