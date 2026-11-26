@@ -9,7 +9,7 @@ import { Fault } from '../core/util.js';
 import type { Store } from '../store/store.js';
 import type { PlatformBilling, RunRecord } from './platform-billing.js';
 import { toPoints } from './platform-db.js';
-import type { Page, Price, ReconcileResult, RunDetailView, RunItemView } from './platform-types.js';
+import type { Page, Price, RunDetailView, RunItemView } from './platform-types.js';
 import { buildTimeline } from './timeline.js';
 
 /** Longest `output_text` returned; longer output is cut and ends with an ellipsis. */
@@ -80,38 +80,5 @@ export class PlatformRuns {
       if (error instanceof Fault && error.code === 'run_not_found') return undefined;
       throw error;
     }
-  }
-  /**
-   * Settles run rows still marked `in_progress`: a terminal run settles at its status and tokens,
-   * a run that no longer exists ends `interrupted` with 0 tokens. Live or unconfirmed runs are
-   * left pending. The key journal owns current admissions; this fallback handles legacy holds.
-   */
-  reconcile(): ReconcileResult {
-    const result: ReconcileResult = { settled: 0, interrupted: 0, pending: 0 };
-    const journal = this.store.prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=?');
-    for (const runId of this.billing.unsettledRuns()) {
-      if (
-        this.store.terminalPublications.issue(runId) ||
-        this.store.accountingReadbacks.has(runId) ||
-        journal.get(runId)
-      ) {
-        result.pending++;
-        continue;
-      }
-      let run: Run | undefined;
-      try {
-        run = this.store.run(runId, this.owner);
-      } catch (error) {
-        if (!(error instanceof Fault && error.code === 'run_not_found')) throw error;
-      }
-      if (!run) {
-        this.billing.settleRun(runId, 'interrupted', 0);
-        result.interrupted++;
-      } else if (terminal(run.status)) {
-        this.billing.settleRun(runId, run.status, run.usage?.total_tokens ?? 0);
-        result.settled++;
-      } else result.pending++;
-    }
-    return result;
   }
 }

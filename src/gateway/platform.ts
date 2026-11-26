@@ -35,6 +35,7 @@ import { PlatformListings } from './platform-listings.js';
 import { assertUsagePricing } from './platform-access.js';
 import { ListingCatalog } from './platform-catalog.js';
 import { PlatformResets } from './platform-resets.js';
+import { PlatformReconciliation } from './platform-reconciliation.js';
 import { PlatformRuns } from './platform-runs.js';
 import { PlatformVerification } from './platform-verification.js';
 import {
@@ -74,7 +75,7 @@ export class Platform {
   private readonly resets: PlatformResets;
   private readonly runs: PlatformRuns;
   readonly verification?: PlatformVerification;
-  private reconcileTimer?: NodeJS.Immediate;
+  private readonly reconciliation: PlatformReconciliation;
   constructor(
     private readonly store: Store,
     private readonly auth: Auth,
@@ -108,26 +109,15 @@ export class Platform {
     this.billing = new PlatformBilling(store.db, this.owner);
     this.resets = new PlatformResets(store.db, this.owner);
     this.runs = new PlatformRuns(store, this.billing, this.owner);
+    this.reconciliation = new PlatformReconciliation(store, this.billing, this.owner);
     auth.attachPlatform(this.keyPolicy());
-    // The kernel has already recovered interrupted runs (its constructor runs first); settle what
-    // is left on the next turn of the event loop so startup is not held up. See reconcile().
-    this.reconcileTimer = setImmediate(() => {
-      this.reconcileTimer = undefined;
-      try {
-        this.reconcile();
-      } catch {
-        // Closed before it ran, or a corrupt row: the next startup tries again.
-      }
-    });
+    this.reconciliation.start();
   }
-  /** Cancels a pending startup reconciliation (the gateway is closing). */
   close(): void {
-    if (this.reconcileTimer) clearImmediate(this.reconcileTimer);
-    this.reconcileTimer = undefined;
+    this.reconciliation.close();
   }
-  /** Settles run rows left `in_progress` (startup reconciliation; see PlatformRuns.reconcile). */
   reconcile(): ReconcileResult {
-    return this.runs.reconcile();
+    return this.reconciliation.reconcile();
   }
   private keyPolicy(): AccountKeyPolicy {
     return {

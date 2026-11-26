@@ -11,7 +11,6 @@ import { ADMIN, call, newKey, signup, withPlatform, type Setup } from './platfor
 type Row = Record<string, unknown>;
 const ledgerRows = (db: Setup['store']['db']) =>
   db.prepare('SELECT * FROM platform_ledger ORDER BY id').all() as Row[];
-const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 test('reconcile: terminal runs settle, missing runs end interrupted, live runs stay; idempotent', async () => {
   await withPlatform({}, async (s) => {
@@ -61,10 +60,12 @@ test('reconcile: terminal runs settle, missing runs end interrupted, live runs s
     const next = await createGateway(s.config, s.runtime);
     try {
       await next.app.ready();
-      await tick();
       const platform = next.platform!;
       const byRun = (runId: string) =>
         next.store.db.prepare('SELECT * FROM platform_ledger WHERE run_id=?').get(runId)!;
+      await waitFor(
+        () => byRun(done).status === 'completed' && byRun('resp_gone').status === 'interrupted',
+      );
       // 1 + 0.2 * 15 / 1000 = 1.003
       assert.equal(byRun(done).status, 'completed');
       assert.equal(Number(byRun(done).amount), -1_003_000);

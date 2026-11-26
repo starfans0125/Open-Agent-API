@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS platform_code_uses(code_id TEXT NOT NULL,account_id T
 CREATE TABLE IF NOT EXISTS platform_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,account_id TEXT NOT NULL,kind TEXT NOT NULL,amount INTEGER NOT NULL,balance_after INTEGER NOT NULL,run_id TEXT UNIQUE,agent TEXT,tokens INTEGER NOT NULL DEFAULT 0,status TEXT,note TEXT,payload TEXT NOT NULL,created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS platform_ledger_account ON platform_ledger(account_id,id);
 CREATE INDEX IF NOT EXISTS platform_ledger_time ON platform_ledger(owner,created_at);
+CREATE INDEX IF NOT EXISTS platform_unsettled_runs ON platform_ledger(owner,id) WHERE kind='run' AND status='in_progress';
 CREATE TABLE IF NOT EXISTS platform_references(owner TEXT NOT NULL,reference TEXT NOT NULL,entry_id INTEGER NOT NULL UNIQUE,created_at INTEGER NOT NULL,PRIMARY KEY(owner,reference));
 CREATE TABLE IF NOT EXISTS platform_reset_codes(account_id TEXT PRIMARY KEY,owner TEXT NOT NULL,hash TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS platform_rate_limits(bucket TEXT NOT NULL,key TEXT NOT NULL,window_start INTEGER NOT NULL,count INTEGER NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(bucket,key));
@@ -81,10 +82,12 @@ CREATE TABLE IF NOT EXISTS platform_verification_secrets(owner TEXT PRIMARY KEY,
 /** Runs `fn` in one IMMEDIATE transaction (or inside the caller's, if one is open). */
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   if (db.isTransaction) return fn();
-  db.exec('BEGIN IMMEDIATE');
   try {
+    db.exec('BEGIN IMMEDIATE');
     const result = fn();
     db.exec('COMMIT');
+    if (db.isTransaction)
+      throw new Fault('persistence_failed', 'The platform transaction is still open.', 500);
     return result;
   } catch (error) {
     if (db.isTransaction) db.exec('ROLLBACK');

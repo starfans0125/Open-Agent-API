@@ -7,6 +7,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { RunStatus } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
+import { runSqliteWrite } from '../store/sqlite-write.js';
 import { prepared, transaction } from './platform-db.js';
 
 export type LedgerKind = 'run' | 'redeem' | 'grant' | 'adjust';
@@ -29,6 +30,12 @@ export type LedgerRecord = {
 export type RunRecord = LedgerRecord & { accountId: string; price: PriceMicro };
 /** Micro-point prices recorded on a run row when the run starts. */
 export type PriceMicro = { perRun: number; per1kTokens: number };
+export type UnsettledHold = {
+  id: string;
+  runId: string | null;
+  accountId: string;
+  agent: string | null;
+};
 export type UsageBucket = { runs: number; tokens: number; spent: number };
 export type UsageRecord = {
   totals: UsageBucket;
@@ -53,6 +60,14 @@ const bucketOf = (row: Record<string, unknown>): UsageBucket => ({
 
 const DAY = 86_400_000;
 const utcDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const unsettled = "owner=? AND kind='run' AND status='in_progress'";
+const holdColumns = 'CAST(id AS TEXT) AS id,run_id,account_id,agent';
+const hold = (row: Record<string, unknown>): UnsettledHold => ({
+  id: String(row.id),
+  runId: row.run_id === null ? null : String(row.run_id),
+  accountId: String(row.account_id),
+  agent: row.agent === null ? null : String(row.agent),
+});
 
 /** Amount owed for a run in micro-points, rounded up to a whole micro-point. */
 export function runCharge(price: PriceMicro, status: RunStatus, tokens: number): number {
@@ -94,11 +109,14 @@ export class PlatformBilling {
     };
   }
   private addBalance(accountId: string, delta: number): number {
-    prepared(this.db, 'UPDATE platform_accounts SET balance=balance+? WHERE id=? AND owner=?').run(
+    const changed = runSqliteWrite(
+      prepared(this.db, 'UPDATE platform_accounts SET balance=balance+? WHERE id=? AND owner=?'),
       delta,
       accountId,
       this.owner,
     );
+    if (Number(changed.changes) !== 1)
+      throw new Fault('persistence_failed', 'The platform account balance was not updated.', 500);
     return this.balance(accountId);
   }
   /** Posts a non-run entry and moves the balance by `amount` (one transaction). */
@@ -178,23 +196,42 @@ export class PlatformBilling {
    */
   settleRun(runId: string, status: RunStatus, tokens: number): void {
     transaction(this.db, () => {
-      const row = prepared(this.db, 'SELECT * FROM platform_ledger WHERE run_id=? AND owner=?').get(
-        runId,
-        this.owner,
-      );
+      const row = prepared(
+        this.db,
+        `SELECT CAST(id AS TEXT) AS id,account_id,amount,balance_after,payload
+        FROM platform_ledger WHERE run_id=? AND owner=? AND kind='run'`,
+      ).get(runId, this.owner);
       if (!row) return;
-      const prior = this.parse(row);
-      const price = JSON.parse(String(row.payload)) as PriceMicro;
+      const price = JSON.parse(String(row.payload)) as PriceMicro | null;
+      if (
+        !price ||
+        !Number.isSafeInteger(price.perRun) ||
+        price.perRun < 0 ||
+        !Number.isSafeInteger(price.per1kTokens) ||
+        price.per1kTokens < 0
+      )
+        throw new Fault('persistence_failed', 'The reserved platform price is invalid.', 500);
       const accountId = String(row.account_id);
-      const charged = -prior.amount;
+      const priorAmount = Number(row.amount);
+      const charged = -priorAmount;
       const ceiling = Math.max(charged, charged + this.balance(accountId));
       const amount = -Math.min(runCharge(price, status, tokens), ceiling);
-      const delta = amount - prior.amount;
-      const after = delta ? this.addBalance(accountId, delta) : prior.balanceAfter;
-      prepared(
-        this.db,
-        'UPDATE platform_ledger SET amount=?,balance_after=?,tokens=?,status=? WHERE id=?',
-      ).run(amount, after, Math.max(0, Math.floor(tokens)), status, prior.id);
+      const delta = amount - priorAmount;
+      const after = delta ? this.addBalance(accountId, delta) : Number(row.balance_after);
+      const changed = runSqliteWrite(
+        prepared(
+          this.db,
+          `UPDATE platform_ledger
+        SET amount=?,balance_after=?,tokens=?,status=? WHERE id=CAST(? AS INTEGER)`,
+        ),
+        amount,
+        after,
+        Math.max(0, Math.floor(tokens)),
+        status,
+        String(row.id),
+      );
+      if (Number(changed.changes) !== 1)
+        throw new Fault('persistence_failed', 'The platform run charge was not recorded.', 500);
     });
   }
   /**
@@ -380,13 +417,28 @@ export class PlatformBilling {
     ).get(this.owner, accountId, runId);
     return row ? this.runRecord(row) : undefined;
   }
-  /** Run IDs whose row has not been settled yet (startup reconciliation). */
-  unsettledRuns(): string[] {
+  unsettledCeiling(): string | null {
+    const bound = prepared(
+      this.db,
+      `SELECT CAST(max(id) AS TEXT) AS bound FROM platform_ledger WHERE ${unsettled}`,
+    ).get(this.owner)?.bound;
+    return bound == null ? null : String(bound);
+  }
+  unsettledPage(after: string | null, through: string, size: number): UnsettledHold[] {
+    const start = after === null ? '' : ' AND id>CAST(? AS INTEGER)';
     return prepared(
       this.db,
-      "SELECT run_id FROM platform_ledger WHERE owner=? AND kind='run' AND status='in_progress' ORDER BY id",
+      `SELECT ${holdColumns} FROM platform_ledger WHERE ${unsettled}${start}
+      AND id<=CAST(? AS INTEGER) ORDER BY id LIMIT ?`,
     )
-      .all(this.owner)
-      .map((row) => String(row.run_id));
+      .all(this.owner, ...(after === null ? [] : [after]), through, size)
+      .map(hold);
+  }
+  unsettledHold(id: string): UnsettledHold | undefined {
+    const row = prepared(
+      this.db,
+      `SELECT ${holdColumns} FROM platform_ledger WHERE ${unsettled} AND id=CAST(? AS INTEGER)`,
+    ).get(this.owner, id);
+    return row && hold(row);
   }
 }

@@ -520,6 +520,12 @@ Background accounting checks its time budget between settlement or readback atte
 not wait synchronously for a SQLite writer. On contention it retries without advancing past the
 blocked charge. Each journal pass has a fixed upper bound, then checks for newly ready work,
 including runs that reached a terminal state behind its cursor.
+At startup, the developer platform checks legacy billing holds in bounded pages too. It does
+not settle a hold owned by the key journal or by an outstanding receipt check. A storage error
+leaves the same hold eligible for retry; a committed settlement is no longer an eligible hold.
+Unreadable billing evidence is not treated as a missing run or as permission to refund it.
+An invalid legacy row defers later holds on the same account so they cannot spend its balance
+first; holds on independent accounts can still settle.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database
