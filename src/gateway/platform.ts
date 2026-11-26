@@ -145,6 +145,12 @@ export class Platform {
         this.catalog.assertHostAllowed(agent);
         this.billing.checkRun(accountId, this.priceMicro(agent));
       },
+      checkReservedRun: (accountId, runId, agent) => {
+        this.catalog.assertHostAllowed(agent);
+        const reserved = this.billing.run(accountId, runId);
+        if (reserved?.agent !== agent || reserved.status !== 'in_progress' || reserved.tokens !== 0)
+          throw new Fault('not_resumable', 'This response has no active platform hold.', 409);
+      },
       beginRun: (accountId, runId, agent) => {
         this.billing.beginRun(accountId, runId, agent, this.priceMicro(agent));
         this.accounts.touch(accountId);

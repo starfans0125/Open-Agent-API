@@ -135,7 +135,7 @@ A caller can send its own model-provider key in the `X-OAA-Provider-Key` request
 - A kernel subagent reuses the parent run's caller key; a native subagent does not receive it.
 - After a gateway restart, all in-memory keys are lost:
   - runs in progress become `interrupted` and must be resumed with this header, otherwise 409 `byok_key_required`;
-  - runs that were already queued before the restart fail with `byok_key_required` at their next model call.
+  - queued root runs with no recorded execution stay queued until the original API key calls `/v1/runs/{id}/resume` with this header. Other queued runs that need the lost credential can still fail with `byok_key_required`.
 - Billing and usage statistics are still recorded against this API key (the caller). Upstream costs are borne by the caller's own provider account.
 
 **Node protocol**: the gateway declares `byok-v1` in `welcome.features`. A new worker reports `execution.byokProviders` through an `advertisement` message only after it receives that; the hello does not carry the field. So a new worker works with an old gateway and an old worker works with a new gateway; an old worker is never assigned BYOK tasks.
@@ -312,6 +312,8 @@ Required tools (`required: true` on a ToolBinding) are checked before any provid
 - `POST /v1/runs/{id}/actions/{action}`: `{decision:"approve"|"deny",response?:{...}}`; requires `approve`. Native question answers can be placed in `response.answers`.
 - `POST /v1/runs/{id}/resume`: explicitly resume an interrupted kernel run from its checkpoint. Completed steps are reused. Interrupted native processes are never blindly replayed. Resuming re-checks the run's own API key under the submission rules, whoever resumes it (the key itself, or the owner's admin key on another key's run): the key must still be valid (`run_key_inactive` when the admin resumes a run whose key expired or was revoked; the key itself is refused at authentication), its developer-platform account active (`account_disabled`), the agent still granted or listed (`scope_denied`), the balance sufficient for a paid agent (`insufficient_balance`), and its quota not exhausted (`key_concurrency_limit`, `token_quota_exceeded`, `run_quota_exceeded`; the resumed run is the same run, so it does not count again toward `maxRuns`). A refused resume leaves the run `interrupted` with no side effect. A resumed run counts against its key's concurrency again, and its tokens are added to the key's usage only once (the difference from what was already counted when it was interrupted).
 - `POST /v1/runs/{id}/reconcile`: `{step_id,outcome:"completed"|"not_executed",value?}`; requires `approve`. This records an **operator assertion**, not newly measured tool success. Resolve an uncertain side effect before resuming.
+
+The same resume endpoint can start a confirmed root admission that is still `queued` but never entered the scheduler. Use the original API key and supply `X-OAA-Provider-Key` again if required. The gateway checks current grants and the original reservation; it does not create or charge another run. A still-unconfirmed commit returns `effect_outcome_unknown`. Already scheduled runs, workflow children, and delegated runs cannot be started this way.
 
 Unknown usage remains null; partial usage is marked with `oaa.usage_complete=false`. No model pricing or exact billing is inferred from fixture token counts. Model routes do not change within a continuing session. A new publication updates the alias only for new sessions.
 
@@ -816,7 +818,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `session_busy` | 409 | This session already has a task in progress |
 | `invalid_continuation` | 409 | A continuation needs a completed response from the same agent |
 | `invalid_run_transition` | 500 | Invalid run status transition; the write was rejected (internal error; for valid transitions see [architecture.md](architecture.md#32-run-state-machine), section 3.2 "Run state machine") |
-| `not_resumable` | 409 | Only runs in the interrupted state can be resumed |
+| `not_resumable` | 409 | The run is neither an eligible interrupted execution nor a confirmed, unattached root admission |
 | `reconciliation_required` | 409 | Uncertain side effects must be reconciled before resuming |
 | `run_not_attached` | 409 | The run shows as in progress but is not executing in this gateway process (inconsistent data, or held by another process); the cancel request was not accepted |
 | `run_key_inactive` | 409 | The key that owns the run has expired, been revoked or deleted (or its account no longer exists), so the run cannot be resumed. This appears when the owner's admin key resumes another key's run; when the original key resumes by itself, expiry and revocation are already rejected at authentication with `key_expired` / `unauthorized` |

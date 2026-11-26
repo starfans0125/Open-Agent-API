@@ -32,6 +32,7 @@ export interface AccountKeyPolicy {
   readonly quota: KeyQuota;
   assertActive(accountId: string): void;
   checkRun(accountId: string, agent: string): void;
+  checkReservedRun(accountId: string, runId: string, agent: string): void;
   beginRun(accountId: string, runId: string, agent: string): void;
   settleRun(runId: string, status: RunStatus, tokens: number): void;
   reopenRun(runId: string): void;

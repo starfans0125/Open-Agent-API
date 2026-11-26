@@ -137,7 +137,7 @@ srt 后端的边界与局限：
 - kernel 子智能体沿用父运行的调用方密钥；原生子智能体不会收到它。
 - 网关重启后，内存里的密钥都会丢失：
   - 进行中的运行会变成 `interrupted`，需要带上这个头续跑，否则返回 409 `byok_key_required`；
-  - 重启前已经排在队列里的运行，在下一次模型调用时会以 `byok_key_required` 失败。
+  - 尚无执行记录的根运行会保持 `queued`，直到原 API 密钥带上这个头调用 `/v1/runs/{id}/resume`。其他依赖已丢失凭据的排队运行仍可能以 `byok_key_required` 失败。
 - 计费和用量统计仍然记在这把 API 密钥（调用方）名下。上游的费用由调用方自己的提供方账户承担。
 
 **节点协议**：网关在 `welcome.features` 里声明 `byok-v1`。新版 worker 收到后，才通过 `advertisement` 消息上报 `execution.byokProviders`，hello 里不会带这个字段。所以新 worker 连旧网关、旧 worker 连新网关都能正常工作；旧 worker 不会被分配 BYOK 任务。
@@ -324,6 +324,8 @@ MCP 的 `oaa_list_agents` 使用有界摘要端点；`oaa_inspect_agent` 暴露�
 - `POST /v1/runs/{id}/actions/{action}`：`{decision:"approve"|"deny",response?:{...}}`；需要 `approve`。原生的问题回答可以放在 `response.answers` 里。
 - `POST /v1/runs/{id}/resume`：显式地从检查点恢复一个被中断的内核运行。已完成的步骤会被复用。被中断的原生进程从不被盲目重放。恢复时无论由谁恢复（密钥自己，或 owner 的管理员密钥代为恢复别的密钥的运行），都会按提交规则重新检查该运行自己的 API 密钥：密钥必须仍然有效（管理员恢复的运行所属密钥已过期或被吊销时返回 `run_key_inactive`；密钥自己则在鉴权时就被拒绝），它的开发者平台账号处于启用状态（`account_disabled`），智能体仍被授权或上架（`scope_denied`），付费智能体的余额足够（`insufficient_balance`），配额没有用尽（`key_concurrency_limit`、`token_quota_exceeded`、`run_quota_exceeded`；恢复的运行就是同一个运行，所以不会再次计入 `maxRuns`）。被拒绝的恢复让运行保持 `interrupted`，没有任何副作用。恢复的运行会重新计入它的密钥的并发，它的 token 只会加进密钥用量一次（即与它被中断时已计入的部分之差）。
 - `POST /v1/runs/{id}/reconcile`：`{step_id,outcome:"completed"|"not_executed",value?}`；需要 `approve`。它记录的是一条**运营者的断言**，不是新测得的工具成功。恢复之前请先处理不确定的副作用。
+
+同一个恢复接口也能启动已确认写入、仍为 `queued` 且未进入调度队列的根运行。请使用原 API 密钥；需要自带提供方凭据时重新传入 `X-OAA-Provider-Key`。网关会核对当前权限和原预留记录，不会再创建或计费一次。提交仍未确认时返回 `effect_outcome_unknown`。已调度运行、工作流子运行和委托运行不能通过此路径启动。
 
 未知的用量保持 null；不完整的用量用 `oaa.usage_complete=false` 标记。不会根据测试夹具的 token 数推断模型定价或精确计费。续接的会话内模型线路不会改变。新的发布只对新会话更新别名。
 
@@ -840,7 +842,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `session_busy` | 409 | 该会话已有进行中的任务 |
 | `invalid_continuation` | 409 | 续接需要同一智能体的已完成响应 |
 | `invalid_run_transition` | 500 | 运行状态转移不合法，写入被拒绝（内部错误；合法转移见 [architecture.md](architecture.md#32-运行状态机) 的 3.2 节「运行状态机」） |
-| `not_resumable` | 409 | 只有 interrupted 状态的运行可以恢复 |
+| `not_resumable` | 409 | 不是可恢复的中断运行，也不是已确认写入且未挂到调度器的根运行 |
 | `reconciliation_required` | 409 | 恢复前需先核对不确定的副作用 |
 | `run_not_attached` | 409 | 运行显示为进行中，但不在本网关进程中执行（数据不一致或由别的进程持有），取消请求没有被受理 |
 | `run_key_inactive` | 409 | 运行所属的密钥已过期、被吊销或已删除（或其账号已不存在），不能恢复。由 owner 的管理员密钥代为恢复别人的运行时出现；原密钥自己发起恢复时，过期与吊销在鉴权阶段就以 `key_expired` / `unauthorized` 拒绝 |

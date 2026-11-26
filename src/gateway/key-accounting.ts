@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { terminal, type RunStatus } from '../core/contracts.js';
+import { terminal, type Principal, type Run, type RunStatus } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
+import { permits } from '../fabric/network.js';
 import type { UsagePublication } from '../kernel/types.js';
 import { isWriteUnavailable } from '../store/checkpoint.js';
 import { UnconfirmedRunCommit, type UnconfirmedAdmissionCommit } from '../store/run-creation.js';
@@ -57,6 +58,35 @@ export class KeyAccounting {
     private accounts: ReadonlyMap<string, string>,
     private platform: () => AccountKeyPolicy | undefined,
   ) {}
+
+  checkInterruptedResume(own: Principal, run: Pick<Run, 'id' | 'agentId'>, self: boolean): void {
+    if (own.quota?.expiresAt && Date.now() >= own.quota.expiresAt)
+      throw self
+        ? new Fault('key_expired', 'API key has expired.', 401)
+        : new Fault('run_key_inactive', "The response's API key has expired.", 409);
+    if (
+      !permits(own.agents, run.agentId) ||
+      !(own.scopes.includes('invoke') || own.scopes.includes('admin'))
+    )
+      throw new Fault('scope_denied', "The response's API key no longer grants this agent.", 403);
+    if (own.accountId) this.platform()?.checkRun(own.accountId, run.agentId);
+    this.usage.checkQuota(own, run.id);
+  }
+
+  prepareQueuedRecovery(principal: Principal, run: Run, keyId: string): () => void {
+    this.usage.assertConfirmed(keyId);
+    if (
+      !this.store
+        .prepare('SELECT 1 FROM api_key_pending_runs WHERE run_id=? AND owner=? AND key_id=?')
+        .get(run.id, run.owner, keyId)
+    )
+      throw new Fault('not_resumable', 'This response has no confirmed key reservation.', 409);
+    if (principal.accountId)
+      this.platform()?.checkReservedRun(principal.accountId, run.id, run.agentId);
+    // Its original run count and any platform hold have already been charged.
+    this.usage.checkQuota(principal, run.id);
+    return () => this.usage.rejoin(keyId, run.id);
+  }
 
   stage(keyId: string | undefined, owner: string, run: string, agent?: string) {
     if (!keyId) return;

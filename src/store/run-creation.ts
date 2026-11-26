@@ -161,6 +161,27 @@ export function commitNewRun(
   }
 }
 const active = new Set(['queued', 'in_progress', 'requires_action']);
+
+/** Only a root admission with no durable start or other progress is recoverable as a first start. */
+export function unstartedRootAdmission(store: Statements, run: Run): boolean {
+  if (
+    run.status !== 'queued' ||
+    run.checkpoint.phase !== 'model' ||
+    !run.checkpoint.keyId ||
+    run.checkpoint.suspension ||
+    run.checkpoint.parentStepId ||
+    run.metadata['oaa.parent_run_id'] ||
+    run.metadata['oaa.workflow_execution'] ||
+    run.output.length ||
+    run.usage !== null
+  )
+    return false;
+  const events = store
+    .prepare('SELECT type FROM events WHERE run_id=? ORDER BY id LIMIT 2')
+    .all(run.id);
+  return events.length === 1 && events[0]?.type === 'response.created';
+}
+
 function scopedParent(store: Statements, child: Run, id: string) {
   const parent = store.prepare('SELECT owner,subject,status FROM runs WHERE id=?').get(id);
   return parent?.owner === child.owner &&

@@ -1,6 +1,12 @@
 /** 运行的生命周期：启动恢复、结束释放（含 BYOK 密钥）、取消、恢复、核对、等待。 */
 import type { Principal, Run } from '../core/contracts.js';
-import { terminal, visibleSubject } from '../core/contracts.js';
+import {
+  allowedExecution,
+  executionPermits,
+  principalSubject,
+  terminal,
+  visibleSubject,
+} from '../core/contracts.js';
 import { responseObject } from './response-object.js';
 import { Fault } from '../core/util.js';
 import { terminalNotice } from '../store/terminal-publication.js';
@@ -11,7 +17,12 @@ import { rememberProjectResult } from './project-memory.js';
 import { recoverDurable } from './durability.js';
 import { supportsReasoning } from '../fabric/model-pool.js';
 import { workflowAllowsChildRecovery } from '../store/task-workflows.js';
-import { delegateRecoveryBlock } from '../store/run-creation.js';
+import {
+  delegateRecoveryBlock,
+  UnconfirmedRunCommit,
+  unstartedRootAdmission,
+} from '../store/run-creation.js';
+import { checkAccessPolicy } from './access-policy.js';
 import { registrationIsIntact } from '../store/parked-decisions.js';
 import { recoveryNeedsReconciliation } from '../store/step-recovery.js';
 
@@ -40,6 +51,10 @@ export function start(rt: KernelRuntime): void {
     const blocked = delegateRecoveryBlock(rt.store, run);
     if (blocked || !workflowAllowsChildRecovery(rt.store, run)) {
       finishOrphan(rt, run, blocked === 'unlinked');
+      continue;
+    }
+    if (run.checkpoint.byok && !rt.byokKeys.has(run.id) && unstartedRootAdmission(rt.store, run)) {
+      rt.auth()?.rejoinKeyRun(run.checkpoint.keyId, run.id);
       continue;
     }
     rt.admission.enqueue(run.id);
@@ -177,18 +192,7 @@ export async function cancel(rt: KernelRuntime, principal: Principal, runId: str
   rt.store.terminalPublications.requireConfirmed(runId);
   return rt.store.run(runId, principal.owner, visibleSubject(principal));
 }
-export function resume(
-  rt: KernelRuntime,
-  principal: Principal,
-  runId: string,
-  providerKey?: string,
-  mode: 'operator' | 'automatic' = 'operator',
-): Run {
-  const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
-  authorize(principal, run.agentId, 'invoke');
-  rt.store.terminalPublications.requireConfirmed(runId);
-  if (run.status !== 'interrupted')
-    throw new Fault('not_resumable', 'Only interrupted responses can be resumed.', 409);
+function checkResumeProviderKey(rt: KernelRuntime, run: Run, providerKey?: string) {
   if (providerKey !== undefined) {
     checkProviderKey(providerKey);
     if (!run.checkpoint.byok)
@@ -197,12 +201,89 @@ export function resume(
         'This run does not use a caller-supplied provider key.',
         400,
       );
-  } else if (run.checkpoint.byok && !rt.byokKeys.has(runId))
+  } else if (run.checkpoint.byok && !rt.byokKeys.has(run.id)) {
     throw new Fault(
       'byok_key_required',
       'This run uses a caller-supplied provider key; resume it with the X-OAA-Provider-Key header.',
       409,
     );
+  }
+}
+
+function enqueueRecovered(rt: KernelRuntime, runId: string, providerKey?: string) {
+  if (providerKey !== undefined) {
+    clearTimeout(rt.byokExpiry.get(runId));
+    rt.byokExpiry.delete(runId);
+    rt.byokKeys.set(runId, providerKey);
+  }
+  rt.admission.enqueue(runId);
+  setImmediate(() => rt.admission.pump());
+}
+
+function resumeUnstarted(rt: KernelRuntime, principal: Principal, run: Run, providerKey?: string) {
+  const { id, checkpoint } = run;
+  const { admission } = rt;
+  if (rt.store.db.isTransaction || rt.store.accountingReadbacks.has(id))
+    throw new UnconfirmedRunCommit(id);
+  const auth = rt.auth();
+  if (
+    !auth ||
+    rt.controllers.has(id) ||
+    admission.queue.has(id) ||
+    admission.tasks.has(id) ||
+    admission.starting.has(id) ||
+    admission.parked.has(id) ||
+    !unstartedRootAdmission(rt.store, run)
+  )
+    throw new Fault('not_resumable', 'This queued response cannot be started through resume.', 409);
+  const { principal: current, attach } = auth.prepareQueuedRecovery(principal, run);
+  authorize(current, run.agentId, 'invoke');
+  const covers = <T>(saved: readonly T[], allowed: readonly T[]) =>
+    saved.every((value) => allowed.includes(value));
+  const currentExecution = allowedExecution(current);
+  const modes = current.connection?.allowedModes;
+  // Keep the immutable run snapshot, but never revive grants that the key no longer carries.
+  if (
+    principalSubject(current) !== run.subject ||
+    !checkpoint.execution ||
+    !executionPermits(currentExecution, checkpoint.execution) ||
+    !checkpoint.grantedAgents ||
+    (!current.agents.includes('*') && !covers(checkpoint.grantedAgents, current.agents)) ||
+    (currentExecution !== 'host' &&
+      !covers(checkpoint.hostAgents ?? [], current.hostAgents ?? [])) ||
+    (modes && (!checkpoint.toolGrants || !covers(checkpoint.toolGrants, modes))) ||
+    ((current.accountId || current.externalCaller || current.connection?.audience === 'external') &&
+      !checkpoint.externalCaller)
+  )
+    throw new Fault(
+      'scope_denied',
+      "The API key no longer grants this queued response's execution policy.",
+      403,
+    );
+  const bundle = rt.store.bundle(run.owner, run.agentId, run.digest);
+  checkAccessPolicy(bundle.agent, current, run.metadata);
+  checkResumeProviderKey(rt, run, providerKey);
+  attach();
+  enqueueRecovered(rt, id, providerKey);
+  return run;
+}
+
+export function resume(
+  rt: KernelRuntime,
+  principal: Principal,
+  runId: string,
+  providerKey?: string,
+  mode: 'operator' | 'automatic' = 'operator',
+): Run {
+  if (rt.closing()) throw new Fault('shutting_down', 'Gateway is shutting down.', 503);
+  const run = rt.store.run(runId, principal.owner, visibleSubject(principal));
+  authorize(principal, run.agentId, 'invoke');
+  rt.store.terminalPublications.requireConfirmed(runId);
+  if (run.status === 'queued' && mode === 'operator')
+    return resumeUnstarted(rt, principal, run, providerKey);
+  if (run.status !== 'interrupted')
+    throw new Fault('not_resumable', 'This response is not eligible for resume.', 409);
+  checkResumeProviderKey(rt, run, providerKey);
   const steps = rt.store.steps(runId);
   if (steps.some((s) => s.status === 'uncertain'))
     throw new Fault(
@@ -249,13 +330,7 @@ export function resume(
     const account = rt.auth()?.stageRejoinKeyRun(run.checkpoint.keyId, runId);
     return () => {
       account?.();
-      if (providerKey !== undefined) {
-        clearTimeout(rt.byokExpiry.get(runId));
-        rt.byokExpiry.delete(runId);
-        rt.byokKeys.set(runId, providerKey);
-      }
-      rt.admission.enqueue(runId);
-      setImmediate(() => rt.admission.pump());
+      enqueueRecovered(rt, runId, providerKey);
     };
   });
   return run;

@@ -7,6 +7,7 @@ import type {
   NodePolicy,
   NodePolicyState,
   Principal,
+  Run,
 } from '../core/contracts.js';
 import {
   allowedExecution,
@@ -200,17 +201,18 @@ export class Auth {
     const keyId = run.keyId;
     if (!keyId) return;
     const own = principal.keyId === keyId ? principal : this.principalOfKey(keyId, run.owner);
-    if (own.quota?.expiresAt && Date.now() >= own.quota.expiresAt)
-      throw own === principal
-        ? new Fault('key_expired', 'API key has expired.', 401)
-        : new Fault('run_key_inactive', "The response's API key has expired.", 409);
-    if (
-      !permits(own.agents, run.agentId) ||
-      !(own.scopes.includes('invoke') || own.scopes.includes('admin'))
-    )
-      throw new Fault('scope_denied', "The response's API key no longer grants this agent.", 403);
-    if (own.accountId) this.platform?.checkRun(own.accountId, run.agentId);
-    this.usage.checkQuota(own, run.id);
+    this.accounting.checkInterruptedResume(own, run, own === principal);
+  }
+  prepareQueuedRecovery(p: Principal, run: Run): { principal: Principal; attach: () => void } {
+    const keyId = run.checkpoint.keyId;
+    if (!keyId || keyId !== p.keyId)
+      throw new Fault(
+        'scope_denied',
+        'Only the original API key may start this queued response.',
+        403,
+      );
+    const principal = this.refreshPrincipal(p);
+    return { principal, attach: this.accounting.prepareQueuedRecovery(principal, run, keyId) };
   }
   refreshPrincipal(principal: Principal): Principal {
     if (!principal.keyId) throw new Fault('scope_denied', 'A persistent key is required.', 403);

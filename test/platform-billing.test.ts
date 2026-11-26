@@ -30,6 +30,86 @@ const pts = (x: number) => Math.round(x * 1e6) / 1e6;
 const runRow = (s: Setup, runId: string) =>
   s.store.db.prepare("SELECT * FROM platform_ledger WHERE run_id=? AND kind='run'").all(runId);
 
+test('queued recovery reuses the original paid hold and requires the originating key', async (t) => {
+  await withBilling(async (s, p) => {
+    p.putListing({ agentId: 'agent/paid', price: { perRun: 1 } });
+    const { account, key } = await developer(p, 'recover@x.io', 1);
+    const db = s.store.db;
+    const exec = db.exec.bind(db);
+    const prepare = s.store.prepare.bind(s.store);
+    let armed = false;
+    let lost = false;
+    let readable = false;
+    db.function('mark_paid_admission', () => {
+      if (!lost) armed = true;
+      return 1;
+    });
+    db.exec(
+      'CREATE TEMP TRIGGER paid_admission AFTER INSERT ON runs BEGIN SELECT mark_paid_admission(); END',
+    );
+    t.mock.method(db, 'exec', (sql: string) => {
+      if (sql !== 'COMMIT' || !armed) return exec(sql);
+      armed = false;
+      exec(sql);
+      lost = true;
+      throw Object.assign(new Error('fixture paid COMMIT response lost'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (lost && !readable && sql.includes(' AS event_high_water'))
+        throw new Error('fixture cannot read admission');
+      return prepare(sql);
+    });
+    const submitted = await s.request(
+      'POST',
+      '/v1/responses',
+      { model: 'agent/paid', input: 'fixture' },
+      key.token,
+    );
+    assert.equal(submitted.statusCode, 409, submitted.body);
+    const id = submitted.json().error.run_id as string;
+    assert.equal(p.account(account.id).balance, 0);
+    readable = true;
+    s.auth.accounting.recover();
+    assert.equal(s.driver.calls, 0);
+    const url = `/v1/runs/${id}/resume`;
+    assert.equal(
+      (await s.request('POST', url)).statusCode,
+      403,
+      'an admin key is not the originating key',
+    );
+    p.deleteListing('agent/paid');
+    assert.equal((await s.request('POST', url, undefined, key.token)).statusCode, 403);
+    assert.equal(s.driver.calls, 0);
+    assert.equal(s.store.run(id).status, 'queued');
+    p.putListing({ agentId: 'agent/paid', price: { perRun: 2 } });
+    const changeHold = db.prepare('UPDATE platform_ledger SET status=? WHERE run_id=?');
+    changeHold.run('interrupted', id);
+    const withoutHold = await s.request('POST', url, undefined, key.token);
+    assert.equal(withoutHold.statusCode, 409, withoutHold.body);
+    assert.equal(withoutHold.json().error.code, 'not_resumable');
+    changeHold.run('in_progress', id);
+    const replies = await Promise.all([
+      s.request('POST', url, undefined, key.token),
+      s.request('POST', url, undefined, key.token),
+    ]);
+    assert.deepEqual(
+      replies.map((r) => r.statusCode).sort(),
+      [200, 409],
+      replies.map((r) => r.body).join('\n'),
+    );
+    assert.equal(replies.find((r) => r.statusCode === 200)!.json().id, id);
+    assert.equal((await s.kernel.wait(id)).status, 'completed');
+    assert.equal(s.driver.calls, 1);
+    const rows = runRow(s, id);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.amount, -1_000_000, 'original price was already reserved');
+    assert.equal(p.ledgerSum(account.id), 0);
+  });
+});
+
 test('billing: charge arithmetic is integer micro-points, rounded up', () => {
   const price = { perRun: 1_500_000, per1kTokens: 200_000 };
   assert.equal(runCharge(price, 'completed', 15), 1_500_000 + 3_000);

@@ -256,7 +256,11 @@ export const openapi = {
         'post',
         'Record an operator assertion for an uncertain step; does not resume',
       ],
-      ['/v1/runs/{id}/resume', 'post', 'Explicitly resume an interrupted kernel execution'],
+      [
+        '/v1/runs/{id}/resume',
+        'post',
+        'Resume an interrupted kernel run or start a confirmed, unattached root admission',
+      ],
       ['/v1/runs/{id}/output', 'get', 'Cursor-paged committed output text'],
       ['/v1/runs/{id}/output.txt', 'get', 'Download all currently committed output text'],
       ['/v1/runs/{id}/artifacts', 'get', 'Paginated artifact metadata'],

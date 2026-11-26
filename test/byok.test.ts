@@ -16,7 +16,7 @@ import { modelPlacement } from '../src/fabric/placement.js';
 import { createGateway } from '../src/gateway/server.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
 import { faultOf } from '../src/core/util.js';
-import { FixtureModel, agent, setup, waitFor } from './helpers.js';
+import { FixtureModel, agent, setup, token, waitFor } from './helpers.js';
 
 // P1 BYOK: a caller's own provider key reaches the model call through memory only, never falls
 // back to the publisher's key, and never lands in SQLite, files, events or responses. No sockets:
@@ -230,6 +230,67 @@ test('after a gateway restart a BYOK run resumes only when the caller supplies t
   } finally {
     await second?.app.close();
     await rm(s.dir, { recursive: true, force: true });
+  }
+});
+
+test('a pristine queued BYOK root waits across restart and starts with the resupplied key', async () => {
+  const blocked = new KeyedModel(
+    (_agent, _messages, signal) =>
+      new Promise((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+  );
+  const s = await setup(blocked, { maxActiveRuns: 1 });
+  let next: Awaited<ReturnType<typeof createGateway>> | undefined;
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const send = (input: string, headers: Record<string, string> = {}) =>
+      s.request(
+        'POST',
+        '/v1/responses',
+        { model: 'agent/test', input, background: true },
+        token,
+        headers,
+      );
+    assert.equal((await send('occupy the single slot')).statusCode, 200);
+    await waitFor(() => blocked.keys.length === 1);
+    const pending = await send('never started', { 'x-oaa-provider-key': CALLER_KEY });
+    assert.equal(pending.statusCode, 200, pending.body);
+    const id = pending.json().id as string;
+    assert.equal(s.store.run(id).status, 'queued');
+    // A normal queued run already belongs to the current scheduler; resume is not a second start.
+    assert.equal((await s.request('POST', `/v1/runs/${id}/resume`)).statusCode, 409);
+    await s.app.close();
+
+    const fresh = new KeyedModel();
+    next = await createGateway(
+      s.config,
+      new WorkerRuntime(s.runtime.config, new Map(), new Map([['fixture', fresh]])),
+    );
+    await next.app.ready();
+    next.kernel.start();
+    assert.equal(next.store.run(id).status, 'queued');
+    const resume = (headers: Record<string, string> = {}) =>
+      next!.app.inject({
+        method: 'POST',
+        url: `/v1/runs/${id}/resume`,
+        headers: { authorization: `Bearer ${token}`, ...headers },
+      });
+    const refused = await resume();
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.equal(refused.json().error.code, 'byok_key_required');
+    assert.deepEqual(fresh.keys, []);
+    const resumed = await resume({ 'x-oaa-provider-key': CALLER_KEY });
+    assert.equal(resumed.statusCode, 200, resumed.body);
+    assert.equal(resumed.json().id, id);
+    assert.equal((await next.kernel.wait(id)).status, 'completed');
+    assert.deepEqual(fresh.keys, [CALLER_KEY]);
+    assert.equal(next.auth.keyUsage('config:test').usedRuns, 2);
+    assert.deepEqual(await filesContaining(s.dir, CALLER_KEY), []);
+  } finally {
+    await next?.app.close();
+    await s.cleanup();
   }
 });
 

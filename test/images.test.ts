@@ -1293,6 +1293,10 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
     const [run] = s.store.allRuns();
     assert.equal(run?.status, 'queued');
     assert.equal(response.json().error.run_id, run!.id);
+    const resumeUrl = `/v1/runs/${run!.id}/resume`;
+    const premature = await s.request('POST', resumeUrl);
+    assert.equal(premature.statusCode, 409, premature.body);
+    assert.equal(premature.json().error.code, 'effect_outcome_unknown');
     const keyId = run!.checkpoint.keyId!;
     assert.ok(keyId);
     for (let i = 0; i < 1100; i++) s.auth.keyUsage('cold:' + i);
@@ -1326,8 +1330,15 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
     assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
     assert.equal(s.store.run(run!.id).status, 'queued');
     assert.equal(s.seen.length, 0, 'proving the commit must not dispatch the request');
-    assert.equal((await s.request('POST', `/v1/responses/${run!.id}/cancel`)).statusCode, 200);
-    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 0 });
+    assert.equal((await s.request('POST', resumeUrl, undefined, secondToken)).statusCode, 404);
+    const resumed = await s.request('POST', resumeUrl);
+    assert.equal(resumed.statusCode, 200, resumed.body);
+    assert.equal(resumed.json().id, run!.id);
+    assert.equal((await s.request('POST', resumeUrl)).statusCode, 409);
+    assert.equal((await s.kernel.wait(run!.id)).status, 'completed');
+    assert.equal(s.seen.length, 1);
+    assert.equal(s.runs(), 1);
+    assert.equal(s.auth.keyUsage(keyId).usedRuns, 1);
   } finally {
     await s.cleanup();
   }
