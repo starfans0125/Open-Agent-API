@@ -23,7 +23,8 @@ import {
   type WorkResult,
   type WorkContext,
 } from '../core/contracts.js';
-import { installBundle, builtin } from '../lang/bundle.js';
+import { builtin } from '../lang/bundle.js';
+import { WorkerBundles } from './worker-bundles.js';
 import { createModelDriver, providerApiKey, type ModelDriver } from '../providers/models.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import {
@@ -87,8 +88,7 @@ export class WorkerRuntime implements Executor {
   private reasoningRoots = new Map<string, string>();
   /** Protocol timing bounds for ACP agents; tests shorten them. */
   acpTimings: AcpTimings = {};
-  private bundles = new Map<string, AgentBundle>();
-  private installing = new Map<string, Promise<void>>();
+  private readonly bundles: WorkerBundles;
   private drivers = new Map<string, ModelDriver>();
   private providedDrivers: Set<string>;
   private driverVersions = new Map<string, string>();
@@ -106,6 +106,7 @@ export class WorkerRuntime implements Executor {
     drivers = new Map<string, ModelDriver>(),
     options: { sandbox?: SandboxLauncher } = {},
   ) {
+    this.bundles = new WorkerBundles(path.join(config.dataDir, 'bundles'));
     this.modelCatalogs = new AgentModelCatalogs(config);
     this.projects = new ProjectWorkspaces(config.dataDir, config.owner);
     this.drivers = drivers;
@@ -171,7 +172,7 @@ export class WorkerRuntime implements Executor {
             mcpReady.get(t.handler.server),
         )
         .map((t) => t.capability),
-      warm: [...this.bundles.keys()].slice(-500),
+      warm: this.bundles.warm(),
       concurrency: this.config.concurrency,
       execution: {
         agentPolicyVersion: 1,
@@ -307,23 +308,8 @@ export class WorkerRuntime implements Executor {
       400,
     );
   }
-  async install(raw: AgentBundle, signal?: AbortSignal): Promise<void> {
-    if (signal) checkAbort(signal);
-    if (this.bundles.has(raw.digest)) return;
-    let pending = this.installing.get(raw.digest);
-    if (!pending) {
-      pending = (async () => {
-        const bundle = await installBundle(path.join(this.config.dataDir, 'bundles'), raw);
-        this.bundles.set(bundle.digest, bundle);
-      })();
-      this.installing.set(raw.digest, pending);
-    }
-    try {
-      await pending;
-      if (signal) checkAbort(signal);
-    } finally {
-      this.installing.delete(raw.digest);
-    }
+  install(raw: AgentBundle, signal?: AbortSignal): Promise<void> {
+    return this.bundles.install(raw, signal);
   }
   private async workspace(context: WorkContext): Promise<string> {
     if (!/^[A-Za-z0-9_-]+$/.test(context.sessionId) || context.owner !== this.config.owner)
@@ -397,7 +383,9 @@ export class WorkerRuntime implements Executor {
   }
   async execute(work: Work, signal: AbortSignal, emit: Emit): Promise<WorkResult> {
     checkAbort(signal);
-    const bundle = this.bundles.get(work.context.digest);
+    const digest = work.context.digest;
+    const bundle = this.bundles.cached(digest) ?? (await this.bundles.load(digest));
+    checkAbort(signal);
     if (!bundle)
       throw new Fault('bundle_not_loaded', 'Required immutable bundle is not installed.', 409);
     const root = await this.workspace(work.context);
@@ -738,12 +726,16 @@ export class WorkerRuntime implements Executor {
     return result;
   }
   async close(): Promise<void> {
-    await this.modelCatalogs.close();
-    await this.projects.ready;
-    for (const root of this.reasoningRoots.values())
-      await rm(root, { recursive: true, force: true });
-    this.reasoningRoots.clear();
-    await this.mcpConnections.close();
-    await this.sandbox?.close();
+    try {
+      await this.modelCatalogs.close();
+      await this.projects.ready;
+      for (const root of this.reasoningRoots.values())
+        await rm(root, { recursive: true, force: true });
+      this.reasoningRoots.clear();
+      await this.mcpConnections.close();
+      await this.sandbox?.close();
+    } finally {
+      await this.bundles.close();
+    }
   }
 }

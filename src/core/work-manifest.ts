@@ -4,7 +4,7 @@ import { canonical, Fault } from './util.js';
 
 /** A discovered model may extend a route pool, never any other published authority. */
 export function validateModelWork(
-  bundle: AgentBundle,
+  bundle: Pick<AgentBundle, 'agent'>,
   work: Extract<Work, { kind: 'model' | 'native' }>,
   catalogs: Record<string, ModelCatalog>,
 ) {

@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { workerSchema } from '../src/config/config.js';
 import { capabilitySchema, type ToolBinding, type Work } from '../src/core/contracts.js';
 import { WorkerRuntime, type LocalHandler } from '../src/fabric/worker.js';
+import { WORKER_WARM_BUNDLES } from '../src/fabric/worker-bundles.js';
 import { connectWorker } from '../src/fabric/network.js';
 import { rejectNodeUpgrade } from '../src/fabric/node-connections.js';
 import { makeBundle } from '../src/lang/bundle.js';
@@ -82,6 +83,63 @@ async function remoteSetup(handler: LocalHandler, leaseMs = 1200, timeoutMs = 60
     },
   };
 }
+
+for (const phase of ['before dispatch', 'during invocation'] as const)
+  test(`remote writes complete once when the installed bundle leaves the hot cache ${phase}`, async (t) => {
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    const s = await remoteSetup(async () => {
+      calls++;
+      if (phase === 'during invocation') await gate.promise;
+      return { value: 'finished' };
+    }, 15_000);
+    try {
+      const { digest } = s.store.bundle(principal.owner, 'agent/test');
+      const evict = async () => {
+        assert.ok(s.remote.advertisement().warm.includes(digest));
+        for (let i = 0; i < WORKER_WARM_BUNDLES; i++)
+          await s.remote.install(
+            makeBundle(agent({ description: `Different fixture package ${i}` })),
+          );
+        const warm = s.remote.advertisement().warm;
+        assert.equal(warm.includes(digest), false);
+        assert.equal(warm.length, WORKER_WARM_BUNDLES);
+      };
+      if (phase === 'before dispatch') {
+        const execute = s.hub.execute.bind(s.hub);
+        t.mock.method(s.hub, 'execute', (...args: Parameters<typeof execute>) => {
+          if (args[0].kind === 'tool') {
+            const before = args[4]?.onStart;
+            args[4] = {
+              ...args[4],
+              onStart: async (...startArgs) => {
+                await before?.(...startArgs);
+                await evict();
+                assert.equal(calls, 0);
+              },
+            };
+          }
+          return execute(...args);
+        });
+      }
+      const run = s.submit('cache pressure fixture');
+      if (phase === 'during invocation') {
+        await waitFor(() => calls === 1);
+        await evict();
+        gate.resolve();
+      }
+      const result = await s.kernel.wait(run.id, false, AbortSignal.timeout(10_000));
+      assert.equal(result.status, 'completed', JSON.stringify(result.error));
+      assert.equal(calls, 1);
+      assert.equal(
+        s.store.history(run.id).filter((event) => event.type === 'tool.started').length,
+        1,
+      );
+    } finally {
+      gate.resolve();
+      await s.cleanup();
+    }
+  });
 
 test('remote cancellation retains the occupied slot until the tool has actually exited', async () => {
   const gate = Promise.withResolvers<void>();
