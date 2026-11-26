@@ -3,8 +3,7 @@ import { AgentModelCatalogs } from './agent-models.js';
 import { validateModelWork } from '../core/work-manifest.js';
 import { executeNative, collectNativeArtifacts } from './native-executor.js';
 import { ProjectWorkspaces } from './project-workspaces.js';
-import { mkdir, readdir, mkdtemp, rm } from 'node:fs/promises';
-import os from 'node:os';
+import { mkdir, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { JsonSchemas } from '../core/schemas.js';
 import { McpConnections, mcpConfigured, descriptorDigest, findMcpTool } from './mcp-connections.js';
@@ -25,6 +24,7 @@ import {
 } from '../core/contracts.js';
 import { builtin } from '../lang/bundle.js';
 import { WorkerBundles } from './worker-bundles.js';
+import { ReasoningWorkspaces } from './reasoning-workspaces.js';
 import { createModelDriver, providerApiKey, type ModelDriver } from '../providers/models.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import {
@@ -85,7 +85,8 @@ export function adapterReady(
 export class WorkerRuntime implements Executor {
   readonly modelCatalogs: AgentModelCatalogs;
   readonly projects: ProjectWorkspaces;
-  private reasoningRoots = new Map<string, string>();
+  private reasoningWorkspaces = new ReasoningWorkspaces();
+  private closing?: Promise<void>;
   /** Protocol timing bounds for ACP agents; tests shorten them. */
   acpTimings: AcpTimings = {};
   private readonly bundles: WorkerBundles;
@@ -383,6 +384,8 @@ export class WorkerRuntime implements Executor {
   }
   async execute(work: Work, signal: AbortSignal, emit: Emit): Promise<WorkResult> {
     checkAbort(signal);
+    const reasoning =
+      work.kind === 'native' && work.toolsDisabled ? this.reasoningWorkspaces : undefined;
     const digest = work.context.digest;
     const bundle = this.bundles.cached(digest) ?? (await this.bundles.load(digest));
     checkAbort(signal);
@@ -392,50 +395,46 @@ export class WorkerRuntime implements Executor {
     if (work.kind === 'model' || work.kind === 'native') {
       const agent = validateModelWork(bundle, work, this.modelCatalogs.snapshot());
       if (work.kind === 'native') {
-        let executionRoot = root;
-        if (work.toolsDisabled) {
-          executionRoot =
-            this.reasoningRoots.get(work.context.sessionId) ??
-            (await mkdtemp(path.join(os.tmpdir(), 'oaa-reasoning-')));
-          this.reasoningRoots.set(work.context.sessionId, executionRoot);
-        }
-        const outputRoot = path.join(root, 'outputs');
-        await mkdir(outputRoot, { recursive: true, mode: 0o700 });
-        const project = !work.toolsDisabled && agent.access?.workspace === 'project';
-        const lease = await this.projects.acquire(agent.id, executionRoot, project, signal);
-        try {
-          const identity = sha(lease.root);
-          if (
-            work.nativeState?.workspaceIdentity &&
-            work.nativeState.workspaceIdentity !== identity
-          )
-            throw new Fault(
-              'native_resume_unsupported',
-              'The working directory changed. Use an explicit handoff instead of resuming the old native session.',
-              409,
+        const run = async (executionRoot: string) => {
+          const outputRoot = path.join(root, 'outputs');
+          await mkdir(outputRoot, { recursive: true, mode: 0o700 });
+          const project = !work.toolsDisabled && agent.access?.workspace === 'project';
+          const lease = await this.projects.acquire(agent.id, executionRoot, project, signal);
+          try {
+            const identity = sha(lease.root);
+            if (
+              work.nativeState?.workspaceIdentity &&
+              work.nativeState.workspaceIdentity !== identity
+            )
+              throw new Fault(
+                'native_resume_unsupported',
+                'The working directory changed. Use an explicit handoff instead of resuming the old native session.',
+                409,
+              );
+            const result = await executeNative(
+              work,
+              agent,
+              this.config,
+              executionRoot,
+              signal,
+              emit,
+              this.acpTimings,
+              this.nativeSandbox(work),
+              this.modelCatalogs.snapshot()[agent.engine]?.clientTools === 'hybrid',
+              project ? lease.root : undefined,
             );
-          const result = await executeNative(
-            work,
-            agent,
-            this.config,
-            executionRoot,
-            signal,
-            emit,
-            this.acpTimings,
-            this.nativeSandbox(work),
-            this.modelCatalogs.snapshot()[agent.engine]?.clientTools === 'hybrid',
-            project ? lease.root : undefined,
-          );
-          return {
-            ...result,
-            ...(agent.access
-              ? { nativeState: { ...result.nativeState, workspaceIdentity: identity } }
-              : {}),
-            artifacts: await collectNativeArtifacts(outputRoot, this.config.maxArtifactBytes),
-          };
-        } finally {
-          lease.release();
-        }
+            return {
+              ...result,
+              ...(agent.access
+                ? { nativeState: { ...result.nativeState, workspaceIdentity: identity } }
+                : {}),
+              artifacts: await collectNativeArtifacts(outputRoot, this.config.maxArtifactBytes),
+            };
+          } finally {
+            lease.release();
+          }
+        };
+        return reasoning ? reasoning.use(work.context.sessionId, signal, run) : run(root);
       }
       const callerKey = work.credential?.apiKey;
       let driver = callerKey === undefined ? this.drivers.get(agent.provider) : undefined;
@@ -725,15 +724,20 @@ export class WorkerRuntime implements Executor {
     boundedJson(result, 12 * 1024 * 1024);
     return result;
   }
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closing ??= this.closeResources().finally(() => {
+      this.reasoningWorkspaces = new ReasoningWorkspaces();
+      this.closing = undefined;
+    }));
+  }
+  private async closeResources(): Promise<void> {
     try {
-      await this.modelCatalogs.close();
-      await this.projects.ready;
-      for (const root of this.reasoningRoots.values())
-        await rm(root, { recursive: true, force: true });
-      this.reasoningRoots.clear();
-      await this.mcpConnections.close();
-      await this.sandbox?.close();
+      await this.reasoningWorkspaces.close().finally(async () => {
+        await this.modelCatalogs.close();
+        await this.projects.ready;
+        await this.mcpConnections.close();
+        await this.sandbox?.close();
+      });
     } finally {
       await this.bundles.close();
     }

@@ -410,6 +410,8 @@ worker 的重试等待按指数增长，并加随机抖动，最长 5 秒。只�
 
 worker 最多保留 128 份已解析的热清单，按精简后的 JSON 大小计量，预算为 16 MiB。缓存不保留已安装文件的正文。淘汰清单前，worker 用仅当前运行时持有的密钥将它加密存入私有临时目录。同一个 worker 运行期间可按摘要读回已安装清单，不重发或重做任务。worker 关闭时只移除自己的临时索引，不删除已安装文件。
 
+同一会话的无工具原生调用复用同一个由 worker 创建的工作目录。worker 关闭时先等在途调用和目录创建结束，再回收该目录。绑定了旧工作区身份的检查点不会在别的目录里静默恢复。
+
 若 `welcome.features` 含 `artifact-chunks-v1`，节点可通过当前执行租约回传文件。`artifact_chunk` 包含 RPC 的 `id`、`leaseId`、从零开始的产物序号 `index`、字节偏移 `offset`、总大小 `bytes`、`name`、`sha256` 和 Base64 编码的 `data`（解码后最多 128 KiB）。收到相同租约、序号和偏移的 `artifact_ack` 后才发送下一块。最终结果用 `transferIndex` 与空 `content` 引用对应文件，不传节点本机路径。传输中断将丢弃未确认数据，不自动重放任务。
 
 <a id="node-lifecycle-control"></a>
