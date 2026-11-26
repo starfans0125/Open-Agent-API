@@ -214,7 +214,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   byok_key_required: ['The run uses the caller\'s provider key, but the gateway no longer holds it.', 'Resume again with X-OAA-Provider-Key.'],
   invalid_provider_state: ['The provider\'s native turn state is missing, malformed, or failed verification.', 'Start a new session.'],
   provider_state_mismatch: ['The provider protocol, endpoint, model, tools, or conversation prefix changed on continuation.', 'Restore the original configuration, or start a new session.'],
-  provider_state_too_large: ['The provider\'s native state for one turn exceeds the 2 MiB limit.'],
+  provider_state_too_large: ['The provider\'s native state for one turn exceeds 2,000,000 UTF-8 JSON bytes.'],
   provider_state_unsupported: ['The node, driver, or gateway cannot keep this provider\'s native turn state.'],
   // engine
   native_disabled: ['This native engine is not enabled on the worker.'],

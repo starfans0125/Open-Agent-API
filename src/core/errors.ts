@@ -272,7 +272,7 @@ const ROWS: Row[] = [
   ['byok_key_required', 409, 'provider', _, '运行使用调用方密钥，但网关已不再持有该密钥', '带上 X-OAA-Provider-Key 重新续跑'],
   ['invalid_provider_state', 502, 'provider', _, '提供方原生轮次状态缺失、畸形或校验失败', '开始新会话'],
   ['provider_state_mismatch', 409, 'provider', _, '续接时提供方协议、端点、模型、工具或对话前缀发生了变化', '恢复原始配置或新建会话'],
-  ['provider_state_too_large', 413, 'provider', _, '提供方单轮原生状态超过 2 MiB 上限'],
+  ['provider_state_too_large', 413, 'provider', _, '提供方单轮原生状态的 UTF-8 JSON 超过 2,000,000 字节上限'],
   ['provider_state_unsupported', [502, 503], 'provider', _, '节点、驱动或网关不支持保留该提供方的原生轮次状态'],
   // engine
   ['native_disabled', 503, 'engine', _, '该原生引擎未在 worker 上启用'],

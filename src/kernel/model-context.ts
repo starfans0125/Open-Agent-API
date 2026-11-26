@@ -11,6 +11,7 @@ import {
   JsonByteBudget,
   chargeJson,
   chargeQuoted,
+  snapshotJsonBounded,
   stringifyBounded,
 } from '../core/bounded-json.js';
 import { LIMITS } from '../core/limits.js';
@@ -193,17 +194,15 @@ export function prepareToolPlan(
     chargeReply(bytes, id, '');
     identities.push({ id, name });
   }
-  const room = bytes.remainingBytes;
-  let encoded: string;
+  let stable: ToolPlanMessage | null;
   try {
-    const wire = stringifyBounded(assistant, bytes);
-    if (wire === undefined) throw new TypeError();
-    encoded = wire;
+    const snapshot = snapshotJsonBounded(assistant, bytes.remainingBytes, contextLimit);
+    if (snapshot === undefined) throw new TypeError();
+    stable = snapshot as ToolPlanMessage | null;
   } catch (error) {
     if (error instanceof Fault && error.code === 'context_limit') throw error;
     throw new Fault('invalid_model_result', 'The model tool plan is not JSON.', 502);
   }
-  const stable = JSON.parse(encoded) as ToolPlanMessage | null;
   if (
     stable?.role !== 'assistant' ||
     stable.content !== assistant.content ||
@@ -219,10 +218,6 @@ export function prepareToolPlan(
       'The model tool plan changed identity while being encoded.',
       502,
     );
-  // Parsing raw JSON numbers can expand their next wire representation. Tiny native JSON snapshots
-  // fit even with that expansion; otherwise measure the detached value, not the producer's hooks again.
-  if (encoded.length * 32 > room || 'toJSON' in Object.prototype || 'toJSON' in Array.prototype)
-    chargeJson(stable, new JsonByteBudget(room, contextLimit));
   return stable;
 }
 

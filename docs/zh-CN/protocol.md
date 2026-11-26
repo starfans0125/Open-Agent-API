@@ -987,7 +987,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `byok_key_required` | 409 | 运行使用调用方密钥，但网关已经不再持有它（重启或过期），需要带上 `X-OAA-Provider-Key` 重新续跑 |
 | `invalid_provider_state` | 502 | 提供方原生轮次状态（Provider Turn State）缺失、畸形、校验失败、与归一化结果不匹配，或底层 SDK 无法安全重放；表明状态损坏或被篡改，调用方应开始新会话 |
 | `provider_state_mismatch` | 409 | 续接会话时提供方协议、端点、模型、工具或对话前缀改变，或尝试跨不兼容协议重放原生状态；调用方需恢复原始配置或新建会话 |
-| `provider_state_too_large` | 413 | 提供方单轮原生状态超过 2 MiB 上限；调用方应精简该轮输出/工具数据或新建会话 |
+| `provider_state_too_large` | 413 | 提供方单轮原生状态的 UTF-8 JSON 超过 2,000,000 字节。重放使用的是通过检查的那份快照。请精简该轮输出或工具数据，或新建会话。 |
 | `provider_state_unsupported` | 502/503 | worker 节点或驱动不支持保留该提供方的原生轮次状态、网关未协商原生状态能力，或流式输出包含无法安全保留的状态增量；调用方需路由至支持的节点或新建会话 |
 
 ### 原生智能体与适配器（含 ACP）

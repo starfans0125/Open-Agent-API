@@ -78,12 +78,54 @@ export function stringifyBounded(value: unknown, budget: JsonByteBudget): string
   return encode(value, budget, false);
 }
 
+type Snapshot = { value?: unknown; containers: WeakMap<object, object>; raw: boolean };
+
+function retain(s: Snapshot, holder: object, key: string, root: boolean, value: unknown): void {
+  if (value !== null && typeof value === 'object') {
+    const copy = Array.isArray(value) ? [] : {};
+    s.containers.set(value, copy);
+    value = copy;
+  } else if (typeof value === 'number') {
+    value = Number.isFinite(value) ? value || 0 : null;
+  } else if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    value = null; // Only array slots reach here; omitted object properties never reach the snapshot.
+  }
+  if (root) s.value = value;
+  else {
+    const parent = s.containers.get(holder)! as Record<string, unknown>;
+    // Match JSON.parse for "__proto__" and other inherited names without invoking a setter.
+    if (key in parent)
+      Object.defineProperty(parent, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    else parent[key] = value;
+  }
+}
+
+/** Capture the native traversal once. Strings are immutable: retain them without allocating a second wire body. */
+export function snapshotJsonBounded(value: unknown, limit: number, exceeded: () => Error): unknown {
+  const snapshot: Snapshot = { containers: new WeakMap(), raw: false };
+  encode(value, new JsonByteBudget(limit, exceeded), true, snapshot);
+  // Ordinary native JSON is already canonical. Raw numbers (e.g. 1e20) may expand after parsing.
+  if (snapshot.raw || 'toJSON' in Object.prototype || 'toJSON' in Array.prototype)
+    chargeJson(snapshot.value, new JsonByteBudget(limit, exceeded));
+  return snapshot.value;
+}
+
 /** Measure the native JSON shape without building another copy of its string payloads. */
 export function chargeJson(value: unknown, budget: JsonByteBudget): void {
   encode(value, budget, true);
 }
 
-function encode(value: unknown, budget: JsonByteBudget, measureOnly: boolean): string | undefined {
+function encode(
+  value: unknown,
+  budget: JsonByteBudget,
+  measureOnly: boolean,
+  snapshot?: Snapshot,
+): string | undefined {
   const emitted = new WeakSet<object>();
   let root = true;
   // The replacer charges the native serializer before it emits each property or element.
@@ -106,15 +148,17 @@ function encode(value: unknown, budget: JsonByteBudget, measureOnly: boolean): s
       const raw = member.rawJSON;
       budget.check(raw.length);
       budget.charge(Buffer.byteLength(raw));
+      if (snapshot) {
+        snapshot.raw = true;
+        retain(snapshot, this, key, isRoot, JSON.parse(raw));
+      }
       return measureOnly ? 0 : member;
     }
     const scalar = member !== null && typeof member === 'object' ? unbox(member) : member;
     if (omitted)
       budget.charge(4); // Empty array slots serialize as null.
-    else if (typeof scalar === 'string') {
-      chargeQuoted(scalar, budget);
-      if (measureOnly) return 0;
-    } else if (scalar && typeof scalar === 'object') {
+    else if (typeof scalar === 'string') chargeQuoted(scalar, budget);
+    else if (scalar && typeof scalar === 'object') {
       budget.charge(2);
       emitted.delete(scalar); // A reused object has its own comma count each time it is visited.
     } else if (typeof scalar === 'number')
@@ -122,6 +166,7 @@ function encode(value: unknown, budget: JsonByteBudget, measureOnly: boolean): s
     else if (scalar === null || typeof scalar === 'boolean')
       budget.charge(scalar === false ? 5 : 4);
     // The native serializer rejects bigint. Return the converted scalar so hooks never run twice.
-    return scalar;
+    if (snapshot) retain(snapshot, this, key, isRoot, scalar);
+    return measureOnly && typeof scalar === 'string' ? 0 : scalar;
   });
 }

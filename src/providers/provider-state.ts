@@ -6,10 +6,12 @@ import {
   type ToolCall,
 } from '../core/contracts.js';
 import type { ProviderConfig } from '../config/config.js';
+import { snapshotJsonBounded } from '../core/bounded-json.js';
 import { Fault, sha } from '../core/util.js';
 
 type Projection = { text: string; calls: ToolCall[] };
 const MAX_STATE_BYTES = 2_000_000;
+const sizeExceeded = new Error('Provider state byte budget exceeded.');
 const digest = (value: unknown) => sha(JSON.stringify(value));
 const target = (config: ProviderConfig, agent: AgentDefinition) =>
   digest({
@@ -21,26 +23,39 @@ const target = (config: ProviderConfig, agent: AgentDefinition) =>
       : {}),
   });
 
+function hasStrictEnvelope(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || 'toJSON' in value) return false;
+  // JSON drops undefined fields. Keep rejecting unknown envelope fields without reading their values again.
+  for (const key in value) if (!Object.hasOwn(providerStateSchema.shape, key)) return false;
+  return true;
+}
+
 /** Local consistency checks, not an attestation of a worker or a provider signature. */
 export function validateProviderState(value: unknown, projection: Projection): ProviderTurnState {
-  let serialized: string;
+  let snapshot: unknown;
+  let strict: boolean;
   try {
-    serialized = JSON.stringify(value);
-  } catch {
+    snapshot = snapshotJsonBounded(value, MAX_STATE_BYTES, () => sizeExceeded);
+    strict = hasStrictEnvelope(value);
+  } catch (error) {
+    if (error === sizeExceeded)
+      throw new Fault(
+        'provider_state_too_large',
+        'Provider turn state exceeds 2,000,000 UTF-8 JSON bytes.',
+        413,
+      );
     throw new Fault('invalid_provider_state', 'Provider turn state is not JSON.', 502);
   }
-  if (!serialized)
+  if (snapshot === undefined)
     throw new Fault('invalid_provider_state', 'Provider turn state is missing.', 502);
-  if (Buffer.byteLength(serialized) > MAX_STATE_BYTES)
-    throw new Fault('provider_state_too_large', 'Provider turn state exceeds 2 MiB.', 413);
-  const parsed = providerStateSchema.safeParse(value);
-  if (!parsed.success || parsed.data.projection !== digest(projection))
+  const parsed = providerStateSchema.safeParse(snapshot);
+  if (!parsed.success || !strict || parsed.data.projection !== digest(projection))
     throw new Fault(
       'invalid_provider_state',
       'Provider turn state does not match its normalized result.',
       502,
     );
-  return structuredClone(parsed.data);
+  return parsed.data;
 }
 
 export function captureProviderState(

@@ -963,7 +963,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `byok_key_required` | 409 | The run uses the caller's key, but the gateway no longer holds it (restart or expiry); resume again with `X-OAA-Provider-Key` |
 | `invalid_provider_state` | 502 | The provider's native turn state (Provider Turn State) is missing, malformed, failed verification, does not match the normalized result, or the underlying SDK cannot replay it safely; this indicates corrupted or tampered state, and the caller should start a new session |
 | `provider_state_mismatch` | 409 | The provider protocol, endpoint, model, tools, or conversation prefix changed on continuation, or native state was replayed across incompatible protocols; the caller must restore the original configuration or start a new session |
-| `provider_state_too_large` | 413 | The provider's native state for one turn exceeds the 2 MiB limit; the caller should trim that turn's output or tool data, or start a new session |
+| `provider_state_too_large` | 413 | One turn's native state exceeds 2,000,000 bytes of UTF-8 JSON. The checked state is the snapshot used for replay. Trim the turn's output or tool data, or start a new session. |
 | `provider_state_unsupported` | 502/503 | The worker node or driver cannot keep the provider's native turn state, the gateway did not negotiate native-state capability, or the streamed output contains state deltas that cannot be kept safely; the caller must route to a supported node or start a new session |
 
 ### Native agents and adapters (including ACP)
