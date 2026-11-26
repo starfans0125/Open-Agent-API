@@ -26,6 +26,7 @@ import {
   ExpressionBudget,
   FOREACH_ARGUMENT_TEXT_BYTES,
   FOREACH_COLLECTION_LIMIT,
+  GRAPH_EXPANSION_TEXT_BYTES,
   PreparedArgumentsBudget,
   TextBudget,
 } from './expression-budget.js';
@@ -674,7 +675,7 @@ function references(
   if ('$template' in o) {
     if (typeof o.$template !== 'string')
       throw new Fault('invalid_reference', 'Templates must have a string $template.');
-    const matches = [...o.$template.matchAll(/\{\{(\$?[A-Za-z0-9_-]+(?:#[^}]*)?)\}\}/g)];
+    const matches = [...o.$template.matchAll(templateReferences)];
     return matches
       .map((m) => m[1]!.split('#')[0]!)
       .filter((id) => (includeUnboundLocals || !id.startsWith('$')) && !localVars.has(id));
@@ -975,7 +976,10 @@ export function resolveReferences(
   value: unknown,
   results: Map<string, unknown>,
   shared?: CollectionBudget,
-  expansion?: TextBudget,
+  expansion = new TextBudget(
+    GRAPH_EXPANSION_TEXT_BYTES,
+    'Graph text expansion exceeded its byte budget.',
+  ),
 ): unknown {
   if (Array.isArray(value)) {
     shared?.scan(value.length);
@@ -1006,11 +1010,7 @@ export function resolveReferences(
       shared?.visitShape(val);
       return val;
     };
-    if (expansion) return renderBoundedTemplate(o.$template, lookup, expansion);
-    return o.$template.replaceAll(templateReferences, (_match, ref: string) => {
-      const val = lookup(ref);
-      return typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
-    });
+    return renderBoundedTemplate(o.$template, lookup, expansion);
   }
   if ('$expr' in o && typeof o.$expr === 'string') {
     return evaluateSafeExpr(o.$expr, results, shared, expansion);

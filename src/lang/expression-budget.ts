@@ -4,7 +4,8 @@ import { LIMITS } from '../core/limits.js';
 export const EXPRESSION_COLLECTION_LIMIT = 262_144;
 export const FOREACH_COLLECTION_LIMIT = 4 * EXPRESSION_COLLECTION_LIMIT;
 export const FOREACH_ARGUMENT_TEXT_BYTES = LIMITS.nodeMessageBytes;
-export const EXPRESSION_JSON_TEXT_BYTES = LIMITS.nodeMessageBytes;
+export const GRAPH_EXPANSION_TEXT_BYTES = LIMITS.nodeMessageBytes;
+export const EXPRESSION_JSON_TEXT_BYTES = GRAPH_EXPANSION_TEXT_BYTES;
 
 export class CollectionBudget {
   constructor(
