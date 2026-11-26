@@ -4,10 +4,13 @@ import type { ModelMessage } from '../src/core/contracts.js';
 import { makeBundle, builtin } from '../src/lang/bundle.js';
 import { createGateway } from '../src/gateway/server.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
-import { agent, FixtureModel, setup, token, waitFor } from './helpers.js';
+import { agent, FixtureModel, setup as gatewayFixture, token, waitFor } from './helpers.js';
 
 // 桥接（docs/harness.md）：内核智能体 × Chat Completions。全部离线：Fastify inject，确定性模型替身。
 
+// These are contracts for live calls. Only the explicit expiry case needs a short deadline.
+const setup: typeof gatewayFixture = (driver, extra, options) =>
+  gatewayFixture(driver, { approvalTimeoutMs: 300_000, ...extra }, options);
 type Fixture = Awaited<ReturnType<typeof setup>>;
 const BRIDGE = { 'x-oaa-client-tools': 'bridge' };
 const EDIT = {
@@ -127,7 +130,6 @@ test('bridge: an oversized normalized result neither appends a partial batch nor
             ],
           },
     ),
-    { approvalTimeoutMs: 30_000 },
   );
   try {
     publish(s);
@@ -384,8 +386,11 @@ test('bridge: unknown or foreign call ids fall back to a new request and leave t
   try {
     publish(s);
     const first = await chat(s, { messages: [USER] });
+    assert.equal(first.statusCode, 200);
     const runId = first.headers['x-run-id'] as string;
     const call = first.json().choices[0].message.tool_calls[0];
+    const original = s.store.getApproval(call.id, 'owner');
+    assert.equal(original.status, 'pending');
 
     const unknown = await chat(s, {
       messages: [USER, assistantCalls([{ id: 'call_nope' }]), toolMessage('call_nope', 'x')],
@@ -425,7 +430,7 @@ test('bridge: unknown or foreign call ids fall back to a new request and leave t
       undefined,
     );
     assert.equal(s.store.run(runId).status, 'requires_action');
-    assert.equal(s.store.getApproval(call.id, 'owner').status, 'pending');
+    assert.deepEqual(s.store.getApproval(call.id, 'owner'), original);
   } finally {
     await s.cleanup();
   }
