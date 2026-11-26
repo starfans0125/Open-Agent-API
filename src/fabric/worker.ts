@@ -4,7 +4,6 @@ import { validateModelWork } from '../core/work-manifest.js';
 import { executeNative, collectNativeArtifacts } from './native-executor.js';
 import { ProjectWorkspaces } from './project-workspaces.js';
 import { mkdir, readdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { JsonSchemas } from '../core/schemas.js';
 import { McpConnections, mcpConfigured, descriptorDigest, findMcpTool } from './mcp-connections.js';
 import type { WorkerConfig } from '../config/config.js';
@@ -23,8 +22,9 @@ import {
   type WorkContext,
 } from '../core/contracts.js';
 import { builtin } from '../lang/bundle.js';
-import { WorkerBundles } from './worker-bundles.js';
+import { WorkerBundles, type InstalledBundle } from './worker-bundles.js';
 import { ReasoningWorkspaces } from './reasoning-workspaces.js';
+import { SessionWorkspaces } from './session-workspaces.js';
 import { createModelDriver, providerApiKey, type ModelDriver } from '../providers/models.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import {
@@ -95,8 +95,7 @@ export class WorkerRuntime implements Executor {
   private driverVersions = new Map<string, string>();
   private mcpConnections: McpConnections;
   private ajv = new JsonSchemas();
-  private workspaces = new Map<string, { fingerprint: string; root: string }>();
-  private workspaceInFlight = new Map<string, Promise<string>>();
+  private workspaces: SessionWorkspaces;
   /** OS sandbox for `sandbox`-level scripts; advertised only after its self-check passes. */
   readonly sandbox?: SandboxLauncher;
   /** Settles when the sandbox self-check has finished (immediately without a sandbox). */
@@ -108,6 +107,7 @@ export class WorkerRuntime implements Executor {
     options: { sandbox?: SandboxLauncher } = {},
   ) {
     this.bundles = new WorkerBundles(path.join(config.dataDir, 'bundles'));
+    this.workspaces = new SessionWorkspaces(config);
     this.modelCatalogs = new AgentModelCatalogs(config);
     this.projects = new ProjectWorkspaces(config.dataDir, config.owner);
     this.drivers = drivers;
@@ -312,78 +312,12 @@ export class WorkerRuntime implements Executor {
   install(raw: AgentBundle, signal?: AbortSignal): Promise<void> {
     return this.bundles.install(raw, signal);
   }
-  private async workspace(context: WorkContext): Promise<string> {
-    if (!/^[A-Za-z0-9_-]+$/.test(context.sessionId) || context.owner !== this.config.owner)
-      throw new Fault('invalid_context', 'Worker ownership or session does not match.', 403);
-    const selected = new Map(
-      context.files.map((f) => [f.workspacePath ?? `inputs/${f.id}/${f.name}`, f]),
-    );
-    for (const file of selected.values()) {
-      if (file.allowedNodes && !file.allowedNodes.includes(this.config.nodeId))
-        throw new Fault('data_placement_denied', 'Input file cannot be sent to this node.', 403);
-      if (
-        !/^[a-zA-Z0-9_-]+$/.test(file.id) ||
-        (file.workspacePath && !file.workspacePath.startsWith('outputs/'))
-      )
-        throw new Fault('invalid_file', 'Invalid workspace file reference.');
-    }
-    const sessionKey = `${context.owner}:${context.sessionId}`;
-    const fingerprint = sha(
-      [...selected.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, f]) => `${k}:${f.id}:${f.sha256}`)
-        .join(';'),
-    );
-    const cached = this.workspaces.get(sessionKey);
-    // A pruned workspace (oaa prune) is rebuilt instead of reused from the cache.
-    if (cached && cached.fingerprint === fingerprint && existsSync(cached.root)) return cached.root;
-    const inFlight = this.workspaceInFlight.get(sessionKey);
-    if (inFlight) return inFlight;
-
-    const task = (async () => {
-      const root = path.join(
-        this.config.dataDir,
-        'sessions',
-        sha(context.owner).slice(0, 16),
-        context.sessionId,
-      );
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      for (const file of selected.values()) {
-        const data = Buffer.from(file.content, 'base64');
-        if (sha(data) !== file.sha256)
-          throw new Fault('file_integrity', 'Input file digest mismatch.');
-        const name = file.workspacePath
-          ? relativeName(file.workspacePath)
-          : `inputs/${file.id}/${relativeName(file.name)}`;
-        try {
-          await writePrivate(root, name, data, !file.workspacePath);
-        } catch (error) {
-          if (
-            (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
-            sha(await readBounded(root, name)) !== file.sha256
-          )
-            throw error;
-        }
-      }
-      this.workspaces.set(sessionKey, { fingerprint, root });
-      if (this.workspaces.size > 256) {
-        this.workspaces.delete(this.workspaces.keys().next().value!);
-      }
-      return root;
-    })();
-
-    this.workspaceInFlight.set(sessionKey, task);
-    try {
-      return await task;
-    } finally {
-      this.workspaceInFlight.delete(sessionKey);
-    }
-  }
   lookupA2ATask(receipt: A2ATaskReceipt, signal: AbortSignal): Promise<A2ATaskObservation> {
     return lookupA2ATask(this.config, receipt, signal);
   }
   async execute(work: Work, signal: AbortSignal, emit: Emit): Promise<WorkResult> {
     checkAbort(signal);
+    const workspaces = this.workspaces;
     const reasoning =
       work.kind === 'native' && work.toolsDisabled ? this.reasoningWorkspaces : undefined;
     const digest = work.context.digest;
@@ -391,7 +325,18 @@ export class WorkerRuntime implements Executor {
     checkAbort(signal);
     if (!bundle)
       throw new Fault('bundle_not_loaded', 'Required immutable bundle is not installed.', 409);
-    const root = await this.workspace(work.context);
+    return workspaces.use(work.context, signal, (root) =>
+      this.runWork(work, bundle, root, signal, emit, reasoning),
+    );
+  }
+  private async runWork(
+    work: Work,
+    bundle: InstalledBundle,
+    root: string,
+    signal: AbortSignal,
+    emit: Emit,
+    reasoning?: ReasoningWorkspaces,
+  ): Promise<WorkResult> {
     if (work.kind === 'model' || work.kind === 'native') {
       const agent = validateModelWork(bundle, work, this.modelCatalogs.snapshot());
       if (work.kind === 'native') {
@@ -726,12 +671,14 @@ export class WorkerRuntime implements Executor {
   }
   close(): Promise<void> {
     return (this.closing ??= this.closeResources().finally(() => {
+      this.workspaces = new SessionWorkspaces(this.config);
       this.reasoningWorkspaces = new ReasoningWorkspaces();
       this.closing = undefined;
     }));
   }
   private async closeResources(): Promise<void> {
     try {
+      await this.workspaces.close();
       await this.reasoningWorkspaces.close().finally(async () => {
         await this.modelCatalogs.close();
         await this.projects.ready;

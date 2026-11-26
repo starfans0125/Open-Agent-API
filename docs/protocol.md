@@ -382,6 +382,8 @@ Portable tool and skill bindings belong to kernel agents. Native/external agents
 
 Built-in `read_skill` exposes only files from the immutable selected bundle. Built-in file tools reject traversal/symlinks and operate in the session workspace. Inputs appear at `inputs/<file_id>/<filename>` and artifacts at `outputs/<filename>`.
 
+Concurrent calls in a session can share preparation for the same attachment manifest. Staging a different manifest waits for the current users before replacing an output alias. The session directory and its paths do not change.
+
 ## Node wire protocol
 
 Opening a WebSocket is not node registration. The gateway allows one unfinished handshake per node ID and 64 per gateway; established workers do not count. At capacity or during node hub shutdown, a valid node credential receives HTTP 503 and can retry with backoff. The gateway closes any handshake still unfinished after five seconds. It sends `welcome` before making the worker available for dispatch. Workers also time out waiting for `welcome` after five seconds and reconnect with backoff; HTTP 401/403 still stops reconnect attempts.

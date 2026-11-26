@@ -400,6 +400,8 @@ MCP 桥接复用普通运行端点，不暴露 owner 管理员专用的 A2A 核�
 
 内置的 `read_skill` 只暴露选中的不可变能力包里的文件。内置文件工具拒绝目录穿越/符号链接，并在会话工作区里运行。输入出现在 `inputs/<file_id>/<filename>`，产物在 `outputs/<filename>`。
 
+同一会话内，附件清单相同的并发调用可共用准备结果。不同清单等当前调用结束后再准备，避免运行中覆盖同名产物。会话目录及其路径不变。
+
 <a id="node-wire-protocol"></a>
 
 ## 节点线协议（Node wire protocol）
