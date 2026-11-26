@@ -1,13 +1,6 @@
 /** 工具阶段：执行模型要求的工具调用（含图、工作流、委托与内置记忆工具），结果写回对话。 */
 import { runSandboxed } from '../core/contracts.js';
-import type {
-  AgentBundle,
-  ModelMessage,
-  Run,
-  ToolBinding,
-  ToolCall,
-  ToolResult,
-} from '../core/contracts.js';
+import type { AgentBundle, Run, ToolBinding, ToolCall, ToolResult } from '../core/contracts.js';
 import {
   executeGraph,
   graphToolEffects,
@@ -33,7 +26,7 @@ import type { KernelRuntime } from './runtime.js';
 import type { ExecutionSlice } from './types.js';
 import { awaitApproval, autoApprove } from './approvals.js';
 import * as clientTools from './client-tools.js';
-import { contextLimit, modelTurnLimit, toolReplyContext } from './model-context.js';
+import { prepareToolReplies } from './tool-message.js';
 
 /**
  * 执行模型这一轮要求的全部工具调用，把结果按调用顺序写回对话，然后回到模型阶段。
@@ -104,22 +97,8 @@ export async function runToolPhase(
   checkAbort(signal);
   if (yielding) throw new SchedulingSuspension(approvals);
   if (approvals.length) throw new ApprovalSuspension(approvals);
-  // A later encoding failure must not leave only the first tool replies in the checkpoint.
-  const messages: ModelMessage[] = [];
-  let reserve: ReturnType<typeof toolReplyContext> | undefined;
-  for (const outcome of settled) {
-    if (outcome.status !== 'fulfilled') continue;
-    const { call, value } = outcome.value;
-    const content = clientTools.toolMessageContent(value);
-    reserve ??= toolReplyContext(
-      run.checkpoint,
-      bundle.agent.instructions,
-      () => modelTurnLimit(run, bundle.agent.limits) ?? contextLimit(),
-    );
-    reserve(call.id, content);
-    messages.push({ role: 'tool', tool_call_id: call.id, content });
-  }
-  for (const message of messages) run.checkpoint.messages.push(message);
+  for (const message of prepareToolReplies(run, bundle.agent, settled))
+    run.checkpoint.messages.push(message);
   run.checkpoint.pending = [];
   run.checkpoint.phase = 'model';
   rt.store.save(run);

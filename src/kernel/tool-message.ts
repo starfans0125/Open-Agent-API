@@ -1,6 +1,8 @@
 import { chargeQuoted, JsonByteBudget, stringifyBounded } from '../core/bounded-json.js';
+import type { AgentDefinition, ModelMessage, Run, ToolCall } from '../core/contracts.js';
 import { TOOL_RESULT_JSON_BYTES as limit } from '../core/limits.js';
 import { boundedJson, payloadTooLarge } from '../core/util.js';
+import { contextLimit, modelTurnLimit, toolReplyContext } from './model-context.js';
 
 export class CallerOutput {
   constructor(readonly output: unknown) {}
@@ -50,4 +52,27 @@ export function toolMessageContent(value: unknown): string {
   }
   checkToolString(output);
   return output;
+}
+
+/** Prepare the whole batch before changing the checkpoint, keeping durable step results independent. */
+export function prepareToolReplies(
+  run: Run,
+  agent: AgentDefinition,
+  outcomes: ReadonlyArray<PromiseSettledResult<{ call: ToolCall; value: unknown }>>,
+): ModelMessage[] {
+  const messages: ModelMessage[] = [];
+  let reserve: ReturnType<typeof toolReplyContext> | undefined;
+  for (const outcome of outcomes) {
+    if (outcome.status !== 'fulfilled') continue;
+    const { call, value } = outcome.value;
+    const content = toolMessageContent(value);
+    reserve ??= toolReplyContext(
+      run.checkpoint,
+      agent.instructions,
+      () => modelTurnLimit(run, agent.limits) ?? contextLimit(),
+    );
+    reserve(call.id, content);
+    messages.push({ role: 'tool', tool_call_id: call.id, content });
+  }
+  return messages;
 }
