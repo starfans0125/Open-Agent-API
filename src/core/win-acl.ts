@@ -75,8 +75,8 @@ export function classifyWindowsProfileAcl(value: { user: string; items: Descript
   return 'private';
 }
 
-// Only used for an existing credential. Do not print SIDs, paths or ACL text in a diagnostic.
-export async function orphanKeyPrivacy(file: string, dir: string): Promise<string> {
+// Return only a classification; do not print SIDs, paths or ACL text in a diagnostic.
+async function readProfilePrivacy(file: string, dir: string): Promise<string> {
   const script = `
     $ErrorActionPreference = 'Stop'
     $phase = 'identity'
@@ -120,12 +120,24 @@ export async function orphanKeyPrivacy(file: string, dir: string): Promise<strin
   }
 }
 
+/** A missing helper response is not an ACL decision. Only repeat the read, never the credential operation. */
+export async function orphanKeyPrivacy(
+  file: string,
+  dir: string,
+  observe = readProfilePrivacy,
+): Promise<string> {
+  const first = await observe(file, dir);
+  return first === 'acl-query-unavailable' || first.startsWith('acl-query-exit-')
+    ? observe(file, dir)
+    : first;
+}
+
 /** Only for new, empty staging paths. A lost utility acknowledgement does not undo an applied DACL. */
 export async function protectWindowsStage(
   file: string,
   dir: string,
   set = restrictToOwner,
-  observe = orphanKeyPrivacy,
+  observe = readProfilePrivacy,
 ): Promise<string> {
   let state = 'unverified';
   for (let attempt = 0; attempt < 2; attempt++) {

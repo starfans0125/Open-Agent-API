@@ -21,6 +21,7 @@ import path from 'node:path';
 import { initialize, loadConfig } from '../src/config/config.js';
 import {
   classifyWindowsProfileAcl,
+  orphanKeyPrivacy,
   restrictToOwner,
   runWindowsProfileScript,
 } from '../src/core/win-acl.js';
@@ -55,6 +56,25 @@ test('Windows owner-key decisions distinguish readable directories from writable
   assert.equal(check(own, shared(1)), 'shared-key');
   assert.equal(check(shared(0x10000000, 2)), 'private');
   assert.equal(classifyWindowsProfileAcl({ user: self, items: [] }), 'unreadable');
+});
+
+test('Windows caller-key privacy retries a missing observation once, never a reported unsafe ACL', async () => {
+  const verify = async (observations: string[], expected: string) => {
+    const queue = [...observations];
+    const result = await orphanKeyPrivacy('file', 'parent', async (file, dir) => {
+      assert.equal(file, 'file');
+      assert.equal(dir, 'parent');
+      assert.ok(queue.length, 'unexpected additional observation');
+      return queue.shift()!;
+    });
+    assert.equal(result, expected);
+    assert.equal(queue.length, 0);
+  };
+  await verify(['acl-query-unavailable', 'private'], 'private');
+  await verify(['acl-query-exit-1', 'shared-key'], 'shared-key');
+  await verify(['acl-query-unavailable', 'acl-query-unavailable'], 'acl-query-unavailable');
+  for (const decision of ['private', 'shared-key', 'shared-directory', 'unreadable', 'key-owner'])
+    await verify([decision], decision);
 });
 
 async function profile(t: TestContext) {

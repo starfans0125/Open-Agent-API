@@ -45,10 +45,13 @@ async function removeTemp(file: string): Promise<void> {
 
 async function protectNewFile(file: string, verify: boolean) {
   if (process.platform === 'win32') await restrictToOwner(file);
-  if (verify && (await privateProfileFileIssue(file)))
+  if (!verify) return;
+  const issue = await privateProfileFileIssue(file);
+  if (issue)
     throw new Fault(
       'caller_key_recovery_required',
-      'The new caller key could not be stored privately.',
+      'The new caller key could not be stored privately.' +
+        (process.platform === 'win32' ? ` (Windows ACL: ${issue}.)` : ''),
       409,
     );
 }
