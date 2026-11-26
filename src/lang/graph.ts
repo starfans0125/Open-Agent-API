@@ -1,7 +1,9 @@
 import { GRAPH_LIMITS } from '../core/limits.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { graphSchema, publishedGraphSchema, type GraphStep } from './graph-schema.js';
+import { invokeWithTimeout, stopInvocation, type GraphLeafExecutor } from './graph-invocation.js';
 export { graphSchema, type GraphStep } from './graph-schema.js';
+export type { GraphLeafExecutor } from './graph-invocation.js';
 import type {
   AgentDefinition,
   DelegateBinding,
@@ -9,19 +11,8 @@ import type {
   ToolBinding,
   WorkflowDefinition,
 } from '../core/contracts.js';
-import {
-  ElapsedRunDeadline,
-  Fault,
-  checkAbort,
-  faultOf,
-  sleep,
-  StepCheckpointFailure,
-} from '../core/util.js';
-import {
-  ApprovalSuspension,
-  SchedulingSuspension,
-  collectSuspensions,
-} from '../core/suspension.js';
+import { Fault, checkAbort, sleep } from '../core/util.js';
+import { ApprovalSuspension, collectSuspensions } from '../core/suspension.js';
 import { JsonSchemas } from '../core/schemas.js';
 import {
   BORROW_FIRST_ARGUMENT,
@@ -34,6 +25,7 @@ import {
   CollectionBudget,
   ExpressionBudget,
   FOREACH_COLLECTION_LIMIT,
+  PreparedArgumentsBudget,
 } from './expression-budget.js';
 
 export function graphEffect(
@@ -1018,22 +1010,15 @@ export function resolveReferences(
   return Object.fromEntries(entries.map(([k, v]) => [k, resolveReferences(v, results, shared)]));
 }
 
-// A whole-run interruption or an unconfirmed effect must not become a per-step retry or fallback.
-const stopInvocation = (err: unknown, signal: AbortSignal) =>
-  signal.aborted ||
-  err instanceof ApprovalSuspension ||
-  err instanceof SchedulingSuspension ||
-  err instanceof ElapsedRunDeadline ||
-  err instanceof StepCheckpointFailure ||
-  faultOf(err).uncertain === true;
-
 async function runSingleInvocation(
   step: GraphStep,
   scope: Map<string, unknown>,
   signal: AbortSignal,
   execute: GraphLeafExecutor,
+  prepared?: Record<string, unknown>,
 ): Promise<unknown> {
-  const resolvedArgs = resolveReferences(step.arguments, scope) as Record<string, unknown>;
+  const resolvedArgs =
+    prepared ?? (resolveReferences(step.arguments, scope) as Record<string, unknown>);
   const attempts = 1 + (step.retry?.attempts ?? 0);
   let failure: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -1066,45 +1051,6 @@ async function runSingleInvocation(
   }
 }
 
-/** 执行一个叶子步骤。第三个参数是这一次尝试的中止信号：整个运行中止或本步骤超时都会触发。 */
-export type GraphLeafExecutor = (
-  step: GraphStep,
-  args: Record<string, unknown>,
-  signal: AbortSignal,
-) => Promise<unknown>;
-
-async function invokeWithTimeout(
-  step: GraphStep,
-  args: Record<string, unknown>,
-  signal: AbortSignal,
-  execute: GraphLeafExecutor,
-): Promise<unknown> {
-  if (step.timeout_ms === undefined) return execute(step, args, signal);
-  const attempt = new AbortController();
-  const forward = () => attempt.abort();
-  signal.addEventListener('abort', forward, { once: true });
-  let expired = false;
-  const timer = setTimeout(() => {
-    expired = true;
-    attempt.abort();
-  }, step.timeout_ms);
-  try {
-    return await execute(step, args, attempt.signal);
-  } catch (err) {
-    // 超时把这次尝试中止了：报成明确的超时，而不是笼统的「已取消」。
-    if (expired && !stopInvocation(err, signal))
-      throw new Fault(
-        'step_timeout',
-        `Step '${step.id}' exceeded its ${step.timeout_ms} ms timeout.`,
-        504,
-      );
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', forward);
-  }
-}
-
 export async function executeGraph(
   steps: GraphStep[],
   concurrency: number,
@@ -1127,6 +1073,7 @@ export async function executeGraph(
     items?: unknown[];
     selected?: number[];
     mapped?: unknown[];
+    prepared?: Array<Record<string, unknown> | undefined>;
   };
   type Completion = {
     state: State;
@@ -1180,21 +1127,34 @@ export async function executeGraph(
   const approvals = new Set<string>();
   let remaining = steps.length;
   let stopping = false;
-  let filterUntil: number | undefined;
+  let preflightUntil: number | undefined;
+  const checkpoint = () => {
+    preflightUntil ??= performance.now() + 4;
+    if (performance.now() < preflightUntil) return undefined;
+    return yieldTurn().then(() => {
+      checkAbort(signal);
+      preflightUntil = performance.now() + 4;
+    });
+  };
   const complete = (state: State, value: unknown) => {
     results.set(state.step.id, value);
     delete state.items;
     delete state.selected;
+    delete state.prepared;
     remaining--;
     for (const dependent of state.dependents) {
       if (--dependent.waiting === 0) ready.push(dependent);
     }
   };
+  const stop = () => {
+    stopping = true;
+    for (const state of states.values()) delete state.prepared;
+  };
   const fail = (reason: unknown) => {
     failures.push({ status: 'rejected', reason });
     if (reason instanceof ApprovalSuspension) {
       reason.approvalIds.forEach((id) => approvals.add(id));
-    } else stopping = true;
+    } else stop();
   };
 
   while (ready.length || active) {
@@ -1233,15 +1193,11 @@ export async function executeGraph(
             if (step.foreach.where !== undefined) {
               // Validate all predicates before dispatching any side effect of this map.
               state.selected = [];
-              filterUntil ??= performance.now() + 4;
               for (const [index, item] of state.items.entries()) {
                 // Even an all-false graph must let cancellation and active siblings run.
-                if (performance.now() >= filterUntil) {
-                  await yieldTurn();
-                  checkAbort(signal);
-                  if (stopping) break;
-                  filterUntil = performance.now() + 4;
-                }
+                const wait = checkpoint();
+                if (wait) await wait;
+                if (stopping) break;
                 if (
                   resolveReferences(
                     step.foreach.where,
@@ -1253,29 +1209,56 @@ export async function executeGraph(
               }
               if (stopping) break;
             }
-            state.mapped = new Array(state.selected?.length ?? items.length);
-            if (!state.mapped.length) {
+            const count = state.selected?.length ?? items.length;
+            if (!count) {
               complete(state, []);
               continue;
             }
+            const argumentBudget = new PreparedArgumentsBudget(preflight);
+            const prepared: Array<Record<string, unknown>> = [];
+            for (let slot = 0; slot < count; slot++) {
+              const wait = checkpoint();
+              if (wait) await wait;
+              if (stopping) break;
+              const index = state.selected?.[slot] ?? slot;
+              const scope = itemScope(step.foreach.as, state.items[index], index);
+              const args = resolveReferences(step.arguments, scope, preflight);
+              if (!args || typeof args !== 'object' || Array.isArray(args))
+                throw new Fault(
+                  'invalid_tool_arguments',
+                  'Foreach arguments must resolve to an object.',
+                );
+              argumentBudget.reserve(args as Record<string, unknown>);
+              prepared.push(args as Record<string, unknown>);
+            }
+            const wait = checkpoint();
+            if (wait) await wait;
+            checkAbort(signal);
+            if (stopping) break;
+            state.mapped = new Array(count);
+            state.prepared = prepared;
           }
         }
         const slot = state.next++,
           index = state.selected?.[slot] ?? slot;
+        const prepared = state.prepared?.[slot];
         let scope = results;
         let invocation = step;
         if (step.foreach) {
+          if (!prepared) throw new Fault('invalid_graph', 'Foreach arguments were not prepared.');
+          state.prepared![slot] = undefined;
           scope = itemScope(step.foreach.as, state.items![index], index);
           invocation = { ...step, id: `${step.id}_${index}` };
           // One item per visit keeps sibling maps inside the same concurrency budget.
           if (state.next < state.mapped!.length) ready.push(state);
         }
         active++;
-        void runSingleInvocation(invocation, scope, signal, execute).then(
+        void runSingleInvocation(invocation, scope, signal, execute, prepared).then(
           (value) => publish({ state, index: slot, outcome: { status: 'fulfilled', value } }),
           (reason) => {
             // Fence admissions immediately, before the consumer drains a successful sibling.
             state.blocked = true;
+            delete state.prepared;
             fail(reason);
             publish({ state, index: slot, outcome: { status: 'rejected', reason } });
           },
@@ -1303,7 +1286,7 @@ export async function executeGraph(
         boundary([...approvals]);
       } catch (error) {
         fail(error);
-        stopping = true;
+        stop();
       }
     }
   }

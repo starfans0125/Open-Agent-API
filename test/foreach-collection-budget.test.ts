@@ -46,9 +46,9 @@ test('foreach allows the exact shared boundary but exceeding it dispatches no it
   const steps = loop({ $expr: 'sum(input.values) > 0' });
   const rows = [0, 1, 2, 3];
   const called: string[] = [];
-  const within = (FOREACH_COLLECTION_LIMIT - rows.length) / rows.length;
-  // Four item slots for the source snapshot, then four equally sized scans.
-  assert.equal(within + 1, EXPRESSION_COLLECTION_LIMIT);
+  const within = (FOREACH_COLLECTION_LIMIT - 3 * rows.length) / rows.length;
+  // Each item uses one snapshot slot and one slot each to resolve and size its argument object.
+  assert.equal(within + 3, EXPRESSION_COLLECTION_LIMIT);
   const accepted = await run(steps, { rows, values: Array(within).fill(1) }, called);
   assert.deepEqual(accepted.visit, rows);
   assert.equal(called.length, 4);

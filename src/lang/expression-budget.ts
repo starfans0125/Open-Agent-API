@@ -1,7 +1,9 @@
 import { Fault } from '../core/util.js';
+import { LIMITS } from '../core/limits.js';
 
 export const EXPRESSION_COLLECTION_LIMIT = 262_144;
 export const FOREACH_COLLECTION_LIMIT = 4 * EXPRESSION_COLLECTION_LIMIT;
+export const FOREACH_ARGUMENT_TEXT_BYTES = LIMITS.nodeMessageBytes;
 
 export class CollectionBudget {
   constructor(
@@ -14,12 +16,14 @@ export class CollectionBudget {
     if (this.remaining < 0) throw new Fault('expression_budget_exceeded', this.message);
   }
 
-  visitShape(value: unknown, preserveAliases = false): void {
+  visitShape(value: unknown, preserveAliases = false, onText?: (text: string) => void): void {
+    if (typeof value === 'string') onText?.(value);
     if (!value || typeof value !== 'object') return;
     const stack = [value];
     const seen = preserveAliases ? new WeakSet<object>(stack) : undefined;
     const enqueue = (obj: object, key: string | number) => {
       const v: unknown = Object.getOwnPropertyDescriptor(obj, key)?.value;
+      if (onText && typeof v === 'string') onText(v);
       if (v && typeof v === 'object' && !seen?.has(v)) {
         seen?.add(v);
         stack.push(v);
@@ -33,9 +37,29 @@ export class CollectionBudget {
       } else {
         const keys = Object.keys(next);
         this.scan(keys.length);
-        for (const key of keys) enqueue(next, key);
+        for (const key of keys) {
+          onText?.(key);
+          enqueue(next, key);
+        }
       }
     }
+  }
+}
+
+/** Limit the text retained for a prepared map in addition to its collection slots. */
+export class PreparedArgumentsBudget {
+  private remaining: number = FOREACH_ARGUMENT_TEXT_BYTES;
+
+  constructor(private readonly collection: CollectionBudget) {}
+
+  reserve(value: Record<string, unknown>): void {
+    this.collection.visitShape(value, true, (text) => {
+      if (text.length > this.remaining || (this.remaining -= Buffer.byteLength(text)) < 0)
+        throw new Fault(
+          'expression_budget_exceeded',
+          'Foreach prepared argument text exceeded its byte budget.',
+        );
+    });
   }
 }
 
