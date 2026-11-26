@@ -178,6 +178,9 @@ export class Auth {
   stageKeyRun(...args: Parameters<KeyAccounting['stage']>) {
     return this.accounting.stage(...args);
   }
+  holdKeyRun(...args: Parameters<KeyAccounting['holdAdmission']>) {
+    this.accounting.holdAdmission(...args);
+  }
   rejoinKeyRun(...args: Parameters<KeyAccounting['rejoin']>) {
     this.accounting.rejoin(...args);
   }

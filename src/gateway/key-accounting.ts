@@ -3,7 +3,7 @@ import { terminal, type RunStatus } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import type { UsagePublication } from '../kernel/types.js';
 import { isWriteUnavailable } from '../store/checkpoint.js';
-import { UnconfirmedRunCommit } from '../store/run-creation.js';
+import { UnconfirmedRunCommit, type UnconfirmedAdmissionCommit } from '../store/run-creation.js';
 import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
 import type { AccountKeyPolicy } from './key-types.js';
@@ -38,6 +38,11 @@ type Settlement = {
   minimumTokens: number;
 };
 type HeldSettlement = Settlement & { issue: UnconfirmedRunCommit };
+type HeldAdmission = {
+  owner: string;
+  issue: UnconfirmedAdmissionCommit;
+  publication: UsagePublication;
+};
 
 export class KeyAccounting {
   private timer?: NodeJS.Timeout;
@@ -45,6 +50,7 @@ export class KeyAccounting {
   private recoveryAfter = '0';
   private retrySweep = false;
   private readonly held = new Map<string, HeldSettlement>();
+  private readonly admissions = new Map<string, HeldAdmission>();
   constructor(
     private store: Store,
     private usage: KeyUsage,
@@ -58,6 +64,43 @@ export class KeyAccounting {
     const account = this.accounts.get(keyId);
     if (account && agent !== undefined) this.platform()?.beginRun(account, run, agent);
     return this.usage.stageBegin(keyId, owner, run);
+  }
+  holdAdmission(
+    keyId: string,
+    owner: string,
+    issue: UnconfirmedAdmissionCommit,
+    publication: UsagePublication,
+  ): void {
+    this.admissions.set(keyId, { owner, issue, publication });
+    this.store.accountingReadbacks.add(issue.runId);
+    this.schedule(5000);
+  }
+  private inspectAdmission(keyId: string, { owner, issue }: HeldAdmission) {
+    const seen = issue.inspect();
+    if (seen === 'unknown') return seen;
+    try {
+      const row = this.store
+        .prepare('SELECT owner,key_id FROM api_key_pending_runs WHERE run_id=?')
+        .get(issue.runId);
+      if (seen === 'committed' ? row?.owner === owner && row.key_id === keyId : !row) return seen;
+    } catch {
+      // A run and its key reservation must agree before publishing either outcome.
+    }
+    return 'unknown';
+  }
+  private recoverAdmissions(): void {
+    for (let n = Math.min(this.admissions.size, RECOVERY_PAGE); n > 0; n--) {
+      const [key, ticket] = this.admissions.entries().next().value!;
+      const seen = this.inspectAdmission(key, ticket);
+      this.admissions.delete(key);
+      if (seen === 'unknown') this.admissions.set(key, ticket);
+      else {
+        this.store.accountingReadbacks.delete(ticket.issue.runId);
+        // Publish only accounting, never rerun submission or enqueue from a readback timer.
+        if (seen === 'committed') ticket.publication();
+        else ticket.publication.discard();
+      }
+    }
   }
   begin(...args: Parameters<KeyAccounting['stage']>): void {
     let staged: UsagePublication | undefined;
@@ -232,6 +275,7 @@ export class KeyAccounting {
   }
   recover(): void {
     try {
+      this.recoverAdmissions();
       for (let n = Math.min(this.held.size, RECOVERY_PAGE); n > 0; n--) {
         const [key, ticket] = this.held.entries().next().value!;
         const seen = this.inspect(ticket);
@@ -274,7 +318,7 @@ export class KeyAccounting {
       this.retrySweep = true;
     }
     this.recoveryAfter = '0';
-    if (this.retrySweep || this.held.size) this.schedule(5000);
+    if (this.retrySweep || this.held.size || this.admissions.size) this.schedule(5000);
     else this.warned = false;
     this.retrySweep = false;
   }
@@ -296,7 +340,7 @@ export class KeyAccounting {
     if (delay && !this.warned) {
       this.warned = true;
       process.emitWarning(
-        'Run accounting could not commit; pending settlements will be retried.',
+        'Run accounting could not be confirmed; pending writes will be checked again.',
         'OAASettlement',
       );
     }
@@ -310,5 +354,8 @@ export class KeyAccounting {
     this.timer = undefined;
     for (const ticket of this.held.values()) this.store.accountingReadbacks.delete(ticket.run);
     this.held.clear();
+    for (const ticket of this.admissions.values())
+      this.store.accountingReadbacks.delete(ticket.issue.runId);
+    this.admissions.clear();
   }
 }

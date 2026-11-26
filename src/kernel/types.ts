@@ -1,6 +1,6 @@
 /** 内核各模块共用的类型（只含类型）。kernel.ts 再导出其中对外的名字。 */
 import type { Principal, Run, RunStatus } from '../core/contracts.js';
-import type { ParentStepStart } from '../store/run-creation.js';
+import type { ParentStepStart, UnconfirmedAdmissionCommit } from '../store/run-creation.js';
 import type { RunWriteMode } from '../store/write-lock.js';
 import type { ExecutionPool } from './execution-pool.js';
 
@@ -50,6 +50,12 @@ export type KernelAuth = {
     runId: string,
     agent?: string,
   ): UsagePublication | undefined;
+  holdKeyRun(
+    keyId: string,
+    owner: string,
+    issue: UnconfirmedAdmissionCommit,
+    staged: UsagePublication,
+  ): void;
   /** Throws when the run's own key may not continue it (see Auth.checkResume). */
   checkResume(
     p: Principal,

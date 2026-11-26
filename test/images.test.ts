@@ -1251,14 +1251,15 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
   try {
     const db = s.store.db;
     let armed = false,
-      readback = false;
+      lost = false,
+      readable = false;
     const io = () =>
       Object.assign(new Error('fixture write acknowledgement unavailable'), {
         code: 'ERR_SQLITE_ERROR',
         errcode: 10,
       });
     db.function('mark_run', () => {
-      armed = true;
+      if (!lost) armed = true;
       return 1;
     });
     db.exec(
@@ -1270,16 +1271,13 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
       if (armed && sql === 'COMMIT') {
         armed = false;
         exec(sql);
-        readback = true;
+        lost = true;
         throw io();
       }
       return exec(sql);
     });
     t.mock.method(s.store, 'prepare', (sql: string) => {
-      if (readback) {
-        readback = false;
-        throw io();
-      }
+      if (lost && !readable && sql.includes(' AS event_high_water')) throw io();
       return prepare(sql);
     });
     const response = await s.request('POST', '/v1/chat/completions', {
@@ -1306,8 +1304,30 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
     assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
       code: 'effect_outcome_unknown',
     });
+    assert.ok(s.store.accountingReadbacks.has(run!.id));
     assert.equal(storedBytes(s), PNG.length);
     assert.equal((await s.request('GET', `/v1/files/${run!.fileIds[0]}/content`)).statusCode, 200);
+
+    const changeTime = db.prepare(
+      "UPDATE events SET time=time+? WHERE run_id=? AND type='response.created'",
+    );
+    readable = true;
+    changeTime.run(1, run!.id);
+    s.auth.accounting.recover();
+    assert.ok(s.store.accountingReadbacks.has(run!.id), 'a mismatched initial event is not proof');
+    changeTime.run(-1, run!.id);
+    const journal = db.prepare('UPDATE api_key_pending_runs SET key_id=? WHERE run_id=?');
+    journal.run('wrong-key', run!.id);
+    s.auth.accounting.recover();
+    assert.ok(s.store.accountingReadbacks.has(run!.id), 'a mismatched reservation is not proof');
+    assert.equal(s.auth.keyUsage(keyId).usedRuns, 0);
+    journal.run(keyId, run!.id);
+    await waitFor(() => !s.store.accountingReadbacks.has(run!.id), 8000);
+    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
+    assert.equal(s.store.run(run!.id).status, 'queued');
+    assert.equal(s.seen.length, 0, 'proving the commit must not dispatch the request');
+    assert.equal((await s.request('POST', `/v1/responses/${run!.id}/cancel`)).statusCode, 200);
+    assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 0 });
   } finally {
     await s.cleanup();
   }

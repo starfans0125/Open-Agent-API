@@ -90,6 +90,75 @@ test('failed admission commits neither the run nor key/ledger usage; retry of th
   }
 });
 
+test('online readback releases a rolled-back admission only after proving it absent', async (t) => {
+  const s = await setup();
+  try {
+    s.store.publish('owner', makeBundle(agent()));
+    const key = s.auth.authenticate('Bearer ' + token).keyId!;
+    const db = s.store.db;
+    const exec = db.exec.bind(db);
+    const prepare = s.store.prepare.bind(s.store);
+    let armed = false;
+    let lost = false;
+    let readable = false;
+    db.function('arm_admission', () => {
+      if (!lost) armed = true;
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER arm_admission AFTER INSERT ON runs
+        BEGIN SELECT arm_admission(); END`);
+    t.mock.method(db, 'exec', (sql: string) => {
+      if (!armed || sql !== 'COMMIT') return exec(sql);
+      armed = false;
+      lost = true;
+      exec('ROLLBACK');
+      throw Object.assign(new Error('fixture missing admission acknowledgement'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 10,
+      });
+    });
+    t.mock.method(s.store, 'prepare', (sql: string) => {
+      if (!readable && sql.includes(' AS event_high_water'))
+        throw new Error('fixture cannot read admission');
+      return prepare(sql);
+    });
+    const invoke = () =>
+      s.request(
+        'POST',
+        '/v1/responses',
+        {
+          model: 'agent/test',
+          input: 'fixture',
+        },
+        token,
+        { 'idempotency-key': 'rolled-back-admission' },
+      );
+    const first = await invoke();
+    assert.equal(first.statusCode, 409, first.body);
+    const id = first.json().error.run_id as string;
+    assert.ok(s.store.accountingReadbacks.has(id));
+    assert.equal(s.store.allRuns().length, 0);
+    s.auth.accounting.recover();
+    assert.ok(s.store.accountingReadbacks.has(id));
+    assert.equal((await invoke()).statusCode, 409);
+    assert.equal(s.driver.calls, 0);
+
+    readable = true;
+    s.auth.accounting.recover();
+    assert.ok(!s.store.accountingReadbacks.has(id));
+    assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 0, usedTokens: 0, activeRuns: 0 });
+    assert.equal(s.driver.calls, 0, 'rollback proof does not retry the request');
+    const retry = await invoke();
+    assert.equal(retry.statusCode, 200, retry.body);
+    assert.notEqual(retry.json().id, id);
+    assert.equal((await invoke()).json().id, retry.json().id);
+    assert.equal(s.driver.calls, 1);
+    assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 1, usedTokens: 15, activeRuns: 0 });
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('failed final accounting keeps its marker and survives a prune and restart without re-executing the model', async () => {
   const s = await setup();
   let next: Awaited<ReturnType<typeof createGateway>> | undefined;

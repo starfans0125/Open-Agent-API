@@ -1,5 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { LEGACY_SUBJECT, type ExecutionStep, type Run } from '../core/contracts.js';
+import { LEGACY_SUBJECT, type ExecutionStep, type Run, type RunEvent } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { bi } from '../core/locale.js';
 import type { EventInput } from './output.js';
@@ -60,33 +60,102 @@ export class UnconfirmedRunCommit extends Fault {
     );
   }
 }
-/** An I/O failure can arrive after COMMIT. Only a confirmed row permits normal publication. */
+
+export class UnconfirmedAdmissionCommit extends UnconfirmedRunCommit {
+  constructor(
+    runId: string,
+    parentStep: ExecutionStep | undefined,
+    readonly inspect: () => 'committed' | 'absent' | 'unknown',
+  ) {
+    super(runId, parentStep);
+  }
+}
+
+const readAdmission = `SELECT r.owner,r.subject,e.run_id AS event_run,e.type,e.time,
+    (SELECT seq FROM sqlite_sequence WHERE name='events') AS event_high_water
+  FROM (SELECT 1)
+  LEFT JOIN runs r ON r.id=$run
+  LEFT JOIN events e ON e.id=$event`;
+
+function admissionProof(
+  store: Statements & { db: DatabaseSync },
+  run: string,
+  owner: string,
+  subject: string,
+  event: number,
+  type: string,
+  time: number,
+): UnconfirmedAdmissionCommit['inspect'] {
+  return () => {
+    if (store.db.isTransaction) return 'unknown';
+    try {
+      const row = store.prepare(readAdmission).get({ run, event })!;
+      if (
+        row.owner === owner &&
+        row.subject === subject &&
+        row.event_run === run &&
+        row.type === type &&
+        row.time === time
+      )
+        return 'committed';
+      // A rolled-back event ID can be reused, but a committed ID cannot. A missing
+      // ID below the high-water mark is not proof of rollback (it may have been deleted).
+      const highWater = row.event_high_water;
+      const reused = typeof row.event_run === 'string' && row.event_run !== run;
+      const notReached =
+        highWater === null ||
+        (typeof highWater === 'number' &&
+          Number.isSafeInteger(highWater) &&
+          highWater >= 0 &&
+          highWater < event);
+      if (row.owner === null && (reused || (row.event_run === null && notReached))) return 'absent';
+    } catch {
+      // Unreadable evidence is not proof of either outcome.
+    }
+    return 'unknown';
+  };
+}
+
+/** An I/O failure can arrive after COMMIT. Only confirmed evidence permits publication. */
 export function commitNewRun(
   store: Statements & { db: DatabaseSync },
   run: Run,
   parent?: ParentStepStart,
+  event?: RunEvent,
 ) {
   try {
     store.db.exec('COMMIT');
   } catch (error) {
     if (store.db.isTransaction || !isWriteUnavailable(error)) throw error;
+    const step: ExecutionStep | undefined = parent && {
+      ...parent.step,
+      childRunId: run.id,
+      status: 'uncertain',
+      error: 'effect_outcome_unknown',
+    };
+    const subject = run.subject ?? LEGACY_SUBJECT;
+    if (event) {
+      const inspect = admissionProof(
+        store,
+        run.id,
+        run.owner,
+        subject,
+        event.id,
+        event.type,
+        event.time,
+      );
+      const seen = inspect();
+      if (seen === 'committed') return;
+      if (seen === 'absent') throw error;
+      throw new UnconfirmedAdmissionCommit(run.id, step, inspect);
+    }
     let saved;
     try {
       saved = store
         .prepare('SELECT 1 FROM runs WHERE id=? AND owner=? AND subject=?')
-        .get(run.id, run.owner, run.subject ?? LEGACY_SUBJECT);
+        .get(run.id, run.owner, subject);
     } catch {
-      throw new UnconfirmedRunCommit(
-        run.id,
-        parent
-          ? {
-              ...parent.step,
-              childRunId: run.id,
-              status: 'uncertain',
-              error: 'effect_outcome_unknown',
-            }
-          : undefined,
-      );
+      throw new UnconfirmedRunCommit(run.id, step);
     }
     if (!saved) throw error;
   }

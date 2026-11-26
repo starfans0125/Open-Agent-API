@@ -509,7 +509,9 @@ An API key's in-memory active group is removed after its last run has a confirme
 Historical totals are read by key on demand, with at most 1,024 idle keys cached. Active or
 unconfirmed accounting is kept separately from this cache. An unconfirmed settlement still
 occupies its reservation. If admission cannot confirm its commit, the key keeps its last
-confirmed totals and rejects new accounting writes until a restart reloads durable state.
+confirmed totals and rejects new accounting writes while the gateway checks the original run,
+initial event and key reservation. A confirmed commit publishes accounting; a confirmed
+rollback unlocks the key without charging it. Readback never starts the run or resubmits it.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database

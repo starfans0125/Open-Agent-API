@@ -512,7 +512,7 @@ export class Store {
         );
       const event = initial ? this.insertEvent(run.id, initial) : undefined;
       const publishAdmission = stageAdmission?.();
-      commitNewRun(this, run, parentStart);
+      commitNewRun(this, run, parentStart, event);
       this.provisionalInputs.adopt(run.fileIds);
       publishAdmission?.();
       this.rememberOwner(run.id, run.owner);

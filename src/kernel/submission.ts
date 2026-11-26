@@ -19,7 +19,11 @@ import { asRoutingStrategy, resolveSemanticProfile } from './routing.js';
 import { Fault, canonical, faultOf, id, scopeDenied, sha } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
 import type { SubmissionOptions, UsagePublication } from './types.js';
-import { replayId, UnconfirmedRunCommit } from '../store/run-creation.js';
+import {
+  replayId,
+  UnconfirmedAdmissionCommit,
+  UnconfirmedRunCommit,
+} from '../store/run-creation.js';
 import { agentFallbackChain, routeInspector, toTopologyHint } from './fallback.js';
 import { portableSessions, prepareRunHandoff } from './handoff.js';
 import type { KernelRuntime } from './runtime.js';
@@ -574,7 +578,10 @@ export function submit(
       delegate,
     );
   } catch (error) {
-    if (!(error instanceof UnconfirmedRunCommit) && !rt.store.db.isTransaction) account?.discard();
+    if (error instanceof UnconfirmedAdmissionCommit && account && principal.keyId)
+      rt.auth()?.holdKeyRun(principal.keyId, principal.owner, error, account);
+    else if (!(error instanceof UnconfirmedRunCommit) && !rt.store.db.isTransaction)
+      account?.discard();
     throw error;
   }
   if (!created.created) linkStage?.(created.run);
