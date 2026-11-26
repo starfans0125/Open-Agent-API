@@ -2,14 +2,11 @@ import { Fault } from '../core/util.js';
 import { isWriteUnavailable } from '../store/checkpoint.js';
 import { runSqliteWrite } from '../store/sqlite-write.js';
 import type { Store } from '../store/store.js';
-import { withoutSqliteBusyWait } from '../store/write-lock.js';
 import type { StoredKey } from './key-types.js';
+import { KeyReadbacks } from './key-readbacks.js';
 
 type ManagedKey = { key: StoredKey; payload: string };
 type PendingRevocation = ManagedKey & { revokedPayload: string };
-const FIRST_WAIT = 100;
-const MAX_WAIT = 5000;
-const READS_PER_SLICE = 16;
 const read = 'SELECT payload FROM api_keys WHERE id=? AND owner=?';
 const unconfirmed = () =>
   new Fault(
@@ -31,16 +28,18 @@ function readManagedKey(store: Store, owner: string, keyId: string): ManagedKey 
 
 /** Fence only the affected credential. Recovery reads evidence and never reissues the write. */
 export class KeyRevocations {
-  private readonly pending = new Map<string, PendingRevocation>();
-  private timer?: NodeJS.Timeout;
-  private remaining = 0;
-  private backoff = FIRST_WAIT;
-  private closed = false;
+  private readonly pending: KeyReadbacks<PendingRevocation>;
 
   constructor(
     private readonly store: Store,
     private readonly publish: (key: StoredKey) => void,
-  ) {}
+  ) {
+    this.pending = new KeyReadbacks(store, (ticket) => {
+      const outcome = this.inspect(ticket);
+      if (outcome === 'revoked') this.publish(ticket.key);
+      return outcome !== 'unknown';
+    });
+  }
 
   readKey(owner: string, keyId: string): ManagedKey | undefined {
     const ticket = this.pending.get(keyId);
@@ -77,8 +76,7 @@ export class KeyRevocations {
       const outcome = this.inspect(ticket);
       if (outcome === 'active') throw error;
       if (outcome === 'unknown') {
-        this.pending.set(key.id, ticket);
-        this.schedule(FIRST_WAIT);
+        this.pending.add(key.id, ticket);
         this.store.authorizationChanged(key.owner);
         throw unconfirmed();
       }
@@ -102,51 +100,7 @@ export class KeyRevocations {
     return 'unknown';
   }
 
-  private schedule(delay: number): void {
-    if (this.closed || this.timer) return;
-    this.timer = setTimeout(() => this.tick(), delay).unref();
-  }
-
-  private tick(): void {
-    this.timer = undefined;
-    if (this.closed || !this.pending.size) return;
-    if (!this.store.db.isTransaction) {
-      try {
-        withoutSqliteBusyWait(this.store.db, () => this.slice());
-      } catch {
-        // The next pass can retry readback after the connection becomes usable again.
-        this.remaining = 0;
-      }
-    } else this.remaining = 0;
-    if (!this.pending.size) {
-      this.remaining = 0;
-      this.backoff = FIRST_WAIT;
-    } else if (this.remaining) this.schedule(1);
-    else {
-      this.backoff = Math.min(MAX_WAIT, this.backoff * 2);
-      this.schedule(this.backoff);
-    }
-  }
-
-  private slice(): void {
-    if (!this.remaining) this.remaining = this.pending.size;
-    const until = performance.now() + 4;
-    for (let i = 0; i < READS_PER_SLICE && this.remaining && this.pending.size; i++) {
-      const [id, ticket] = this.pending.entries().next().value!;
-      const outcome = this.inspect(ticket);
-      if (outcome === 'revoked') this.publish(ticket.key);
-      this.pending.delete(id);
-      if (outcome === 'unknown') this.pending.set(id, ticket);
-      else this.backoff = FIRST_WAIT;
-      this.remaining--;
-      if (performance.now() >= until) break;
-    }
-  }
-
   close(): void {
-    this.closed = true;
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    this.pending.clear();
+    this.pending.close();
   }
 }
