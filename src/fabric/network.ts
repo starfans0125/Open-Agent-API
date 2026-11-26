@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
-import { WebSocket, WebSocketServer } from 'ws';
+import type { Duplex } from 'node:stream';
+import { WebSocket } from 'ws';
 import { z } from 'zod';
 import {
   capabilitySchema,
@@ -48,7 +49,6 @@ import {
   checkWorkResult,
   parseNodeMessage,
   workerResultFault,
-  NODE_HANDSHAKE_MS,
   type NodeCallKind,
   type NodeMessage,
 } from './node-messages.js';
@@ -56,6 +56,7 @@ import type { ArtifactWriteStore } from '../store/large-artifacts.js';
 import type { DispatchFence } from '../store/step-preparation.js';
 import { IncomingArtifacts, ReceivedResultFault } from './artifact-transfer.js';
 import { NodeAuthority } from './node-authority.js';
+import { NodeConnections, rejectNodeUpgrade } from './node-connections.js';
 import {
   A2A_LOOKUP_MS,
   A2A_TASK_RECOVERY,
@@ -554,9 +555,8 @@ export class NodeHub {
   private wakeAt = Infinity;
   private heartbeatTimer: NodeJS.Timeout;
   readonly authority: NodeAuthority;
-  private peers = new Map<WebSocket, string>();
   private retiring = new Set<Promise<void>>();
-  private wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.nodeMessageBytes });
+  private readonly connections = new NodeConnections();
   constructor(
     readonly credentials: NodeCredential[],
     readonly leaseMs = 15_000,
@@ -665,7 +665,7 @@ export class NodeHub {
     if (policy.state === 'revoked') {
       // Remove scheduling authority and ignore future frames before asynchronous socket close.
       if (node?.executor instanceof RemoteExecutor) this.retireRemote(policy.nodeId, node.executor);
-      for (const [socket, nodeId] of this.peers) if (nodeId === policy.nodeId) socket.terminate();
+      this.connections.disconnect(policy.nodeId);
     }
     this.events.emit('change', policy.owner);
     this.pump();
@@ -706,7 +706,7 @@ export class NodeHub {
       throw new Fault('node_scope_denied', 'Node advertisement exceeds its grant.', 403);
     return advert;
   }
-  private register(credential: NodeCredential, executor: Executor): void {
+  private register(credential: NodeCredential, executor: Executor, welcome?: () => void): void {
     this.validateAdvertisement(credential, executor.advertisement());
     if (this.nodes.has(credential.nodeId))
       throw new Fault(
@@ -714,6 +714,8 @@ export class NodeHub {
         'A node with this identity is already connected.',
         409,
       );
+    // Registration can wake the scheduler synchronously; its first frame must follow welcome.
+    welcome?.();
     this.nodes.set(credential.nodeId, {
       credential,
       executor,
@@ -727,7 +729,7 @@ export class NodeHub {
     this.events.emit('change', credential.owner);
     this.pump();
   }
-  upgrade(req: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer): void {
+  upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const nodeId = String(req.headers['x-oaa-node-id'] ?? '');
     const token = String(req.headers.authorization ?? '').replace(/^Bearer /, '');
     const credential = this.credentials.find(
@@ -737,80 +739,68 @@ export class NodeHub {
           ? safeEqual(c.token.slice(7), sha(token))
           : safeEqual(c.token, token)),
     );
-    if (!credential || this.closing || this.policy(nodeId) === 'revoked') {
-      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    if (!credential || this.policy(nodeId) === 'revoked') {
+      rejectNodeUpgrade(socket, 401);
       return;
     }
-    if (this.authority.isFenced(nodeId)) {
-      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+    if (this.closing || this.authority.isFenced(nodeId)) {
+      rejectNodeUpgrade(socket, 503);
       return;
     }
-    this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.peers.set(ws, nodeId);
-      ws.once('close', () => this.peers.delete(ws));
-      const timeout = setTimeout(() => ws.close(1008, 'Handshake timeout'), NODE_HANDSHAKE_MS);
-      ws.once('message', (bytes) => {
-        clearTimeout(timeout);
-        try {
-          if (
-            this.closing ||
-            !this.credentials.includes(credential) ||
-            this.authority.isFenced(nodeId) ||
-            this.policy(nodeId) === 'revoked'
-          )
-            throw new Error('Node access changed before handshake completion');
-          const msg = JSON.parse(bytes.toString());
-          if (msg.type !== 'hello' || msg.protocol !== 'oaa/1')
-            throw new Error('Protocol mismatch');
-          const advert = advertisementSchema.parse({
-            ...msg.advertisement,
-            ...(msg.execution ? { execution: msg.execution } : {}),
-          });
-          const executor = new RemoteExecutor(
-            ws,
-            advert,
-            this.leaseMs,
-            (next) => {
-              this.validateAdvertisement(credential, next);
-              queueMicrotask(() => {
-                this.events.emit('change', credential.owner);
-                this.pump();
-              });
-            },
-            this.artifactStore,
-          );
-          this.register(credential, executor);
-          send(ws, {
-            type: 'welcome',
-            protocol: 'oaa/1',
-            leaseMs: this.leaseMs,
-            features: [
-              'execution-capabilities-v1',
-              'byok-v1',
-              'sandbox-v1',
-              'provider-turn-v1',
-              'client-tools-v1',
-              'image-input-v1',
-              'model-catalog-v1',
-              'agent-policy-v1',
-              'tool-free-reasoning-v1',
-              'trace-context-v1',
-              'conversion-profiles-v1',
-              A2A_TASK_RECOVERY,
-              ...(this.artifactStore ? ['artifact-chunks-v1'] : []),
-            ],
-          });
-          ws.once('close', () => {
-            this.retireRemote(nodeId, executor);
+    this.connections.upgrade(req, socket, head, nodeId, (ws, hello) => {
+      if (
+        this.closing ||
+        !this.credentials.includes(credential) ||
+        this.authority.isFenced(nodeId) ||
+        this.policy(nodeId) === 'revoked'
+      )
+        throw new Error('Node access changed before handshake completion');
+      const msg = JSON.parse(hello);
+      if (msg.type !== 'hello' || msg.protocol !== 'oaa/1') throw new Error('Protocol mismatch');
+      const advert = advertisementSchema.parse({
+        ...msg.advertisement,
+        ...(msg.execution ? { execution: msg.execution } : {}),
+      });
+      const executor = new RemoteExecutor(
+        ws,
+        advert,
+        this.leaseMs,
+        (next) => {
+          this.validateAdvertisement(credential, next);
+          queueMicrotask(() => {
             this.events.emit('change', credential.owner);
             this.pump();
           });
-        } catch {
-          ws.close(1008, 'Invalid or duplicate node');
-        }
+        },
+        this.artifactStore,
+      );
+      ws.once('close', () => {
+        this.retireRemote(nodeId, executor);
+        this.events.emit('change', credential.owner);
+        this.pump();
       });
-      ws.once('close', () => clearTimeout(timeout));
-      ws.on('error', () => {});
+      this.register(credential, executor, () =>
+        send(ws, {
+          type: 'welcome',
+          protocol: 'oaa/1',
+          leaseMs: this.leaseMs,
+          features: [
+            'execution-capabilities-v1',
+            'byok-v1',
+            'sandbox-v1',
+            'provider-turn-v1',
+            'client-tools-v1',
+            'image-input-v1',
+            'model-catalog-v1',
+            'agent-policy-v1',
+            'tool-free-reasoning-v1',
+            'trace-context-v1',
+            'conversion-profiles-v1',
+            A2A_TASK_RECOVERY,
+            ...(this.artifactStore ? ['artifact-chunks-v1'] : []),
+          ],
+        }),
+      );
     });
   }
   /**
@@ -1335,10 +1325,8 @@ export class NodeHub {
     clearTimeout(this.wakeTimer);
     for (const j of [...this.queue]) j.abort();
     for (const n of this.nodes.values()) await n.executor.close();
-    for (const socket of this.peers.keys()) socket.terminate();
-    this.peers.clear();
+    this.connections.close();
     this.nodes.clear();
-    this.wss.close();
     await Promise.all(this.retiring);
   }
 }

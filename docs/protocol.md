@@ -384,7 +384,7 @@ Built-in `read_skill` exposes only files from the immutable selected bundle. Bui
 
 ## Node wire protocol
 
-Opening a WebSocket is not node registration. After sending `hello`, the worker waits up to five seconds for a valid `welcome`. If it does not arrive, the worker reconnects with its existing backoff. No job is accepted before registration; an HTTP 401/403 still stops reconnect attempts.
+Opening a WebSocket is not node registration. The gateway allows one unfinished handshake per node ID and 64 per gateway; established workers do not count. At capacity or during node hub shutdown, a valid node credential receives HTTP 503 and can retry with backoff. The gateway closes any handshake still unfinished after five seconds. It sends `welcome` before making the worker available for dispatch. Workers also time out waiting for `welcome` after five seconds and reconnect with backoff; HTTP 401/403 still stops reconnect attempts.
 
 If `welcome.features` includes `artifact-chunks-v1`, a worker may deliver an output over its existing execution lease. Each `artifact_chunk` carries the RPC `id`, `leaseId`, zero-based artifact `index`, byte `offset`, total `bytes`, `name`, SHA-256 `sha256` and base64 `data` (up to 128 KiB decoded). Wait for `artifact_ack` with the matching lease, index and offset before the next chunk. The final result references the matching manifest entry with `transferIndex` and empty `content`; a worker path is never a wire reference. An interrupted transfer is discarded, not automatically replayed.
 

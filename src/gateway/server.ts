@@ -10,6 +10,7 @@ import { setArtifactByteLimit } from '../store/large-artifacts.js';
 import { Auth } from './auth.js';
 import { Kernel } from '../kernel/kernel.js';
 import { NodeHub } from '../fabric/network.js';
+import { rejectNodeUpgrade } from '../fabric/node-connections.js';
 import type { AgentDefinition, Principal } from '../core/contracts.js';
 import { principalSubject, visibleSubject } from '../core/contracts.js';
 import { Fault, canonical, faultOf, secret, sha } from '../core/util.js';
@@ -387,7 +388,7 @@ export async function createGateway(
     });
     app.server.on('upgrade', (req, socket, head) => {
       if (req.url !== '/v1/nodes/connect' || !allowedHost(req.headers.host) || req.headers.origin) {
-        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        rejectNodeUpgrade(socket, 403);
         return;
       }
       hub.upgrade(req, socket, head);
