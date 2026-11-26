@@ -55,6 +55,7 @@ import {
 import type { ArtifactWriteStore } from '../store/large-artifacts.js';
 import type { DispatchFence } from '../store/step-preparation.js';
 import { IncomingArtifacts, ReceivedResultFault } from './artifact-transfer.js';
+import { NodeAuthority } from './node-authority.js';
 import {
   A2A_LOOKUP_MS,
   A2A_TASK_RECOVERY,
@@ -552,7 +553,7 @@ export class NodeHub {
   private wakeTimer: NodeJS.Timeout | undefined;
   private wakeAt = Infinity;
   private heartbeatTimer: NodeJS.Timeout;
-  private policies = new Map<string, NodePolicy>();
+  readonly authority: NodeAuthority;
   private peers = new Map<WebSocket, string>();
   private retiring = new Set<Promise<void>>();
   private wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.nodeMessageBytes });
@@ -568,16 +569,7 @@ export class NodeHub {
         'Node credentials must have unique identities.',
         409,
       );
-    for (const policy of policies) {
-      const credential = credentials.find((c) => c.nodeId === policy.nodeId);
-      if (credential && credential.owner !== policy.owner)
-        throw new Fault(
-          'node_owner_conflict',
-          'A configured node identity is reserved by another owner.',
-          409,
-        );
-      this.policies.set(policy.nodeId, policy);
-    }
+    this.authority = new NodeAuthority(credentials, policies);
     this.heartbeatTimer = setInterval(
       () => {
         for (const node of this.nodes.values())
@@ -592,16 +584,16 @@ export class NodeHub {
     this.heartbeatTimer.unref();
   }
   addLocal(credential: NodeCredential, executor: Executor): void {
-    if (this.policies.has(credential.nodeId))
-      throw new Fault(
-        'node_identity_reserved',
-        'A remote lifecycle policy already reserves this local node ID.',
-        409,
-      );
+    this.authority.requireLocalIdentity(credential.nodeId);
     this.register(credential, executor);
   }
   policy(nodeId: string): NodePolicy['state'] {
-    return this.policies.get(nodeId)?.state ?? 'active';
+    return this.authority.state(nodeId);
+  }
+  fencePolicy(nodeId: string, owner: string, blocked: boolean): void {
+    this.authority.fence(nodeId, blocked);
+    this.notifyChange(owner);
+    this.pump();
   }
   /**
    * Announce a node-state change that happened outside the hub (e.g. a local backend toggle).
@@ -667,7 +659,7 @@ export class NodeHub {
         'Remote credential controls cannot change the local worker.',
         409,
       );
-    this.policies.set(policy.nodeId, policy);
+    this.authority.apply(policy);
     const node = this.nodes.get(policy.nodeId);
     const affected = node?.active ?? 0;
     if (policy.state === 'revoked') {
@@ -749,6 +741,10 @@ export class NodeHub {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       return;
     }
+    if (this.authority.isFenced(nodeId)) {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      return;
+    }
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       this.peers.set(ws, nodeId);
       ws.once('close', () => this.peers.delete(ws));
@@ -759,6 +755,7 @@ export class NodeHub {
           if (
             this.closing ||
             !this.credentials.includes(credential) ||
+            this.authority.isFenced(nodeId) ||
             this.policy(nodeId) === 'revoked'
           )
             throw new Error('Node access changed before handshake completion');
@@ -884,8 +881,12 @@ export class NodeHub {
         connected_at: n.connectedAt,
         admission_state: this.policy(n.credential.nodeId),
         accepting: this.policy(n.credential.nodeId) === 'active',
+        ...(this.authority.isFenced(n.credential.nodeId) ? { policy_confirmed: false } : {}),
         local: !(n.executor instanceof RemoteExecutor),
-        drained: this.policy(n.credential.nodeId) === 'draining' && n.active === 0,
+        drained:
+          !this.authority.isFenced(n.credential.nodeId) &&
+          this.policy(n.credential.nodeId) === 'draining' &&
+          n.active === 0,
       }));
   }
   releaseRun(runId: string): void {

@@ -28,6 +28,7 @@ import { assertMayManageKey } from './key-guard.js';
 import { KeyRevocations } from './key-revocation.js';
 import { KeyIssuance } from './key-issuance.js';
 import { NodeEnrollment } from './node-enrollment.js';
+import { NodePolicyWrites } from './node-policy-writes.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
@@ -46,6 +47,7 @@ export class Auth {
   private readonly revocations: KeyRevocations;
   private readonly issuance: KeyIssuance;
   private readonly enrollment: NodeEnrollment;
+  private readonly nodePolicyWrites: NodePolicyWrites;
   private readonly usage: KeyUsage;
   readonly accounting: KeyAccounting;
   constructor(readonly store: Store) {
@@ -57,6 +59,7 @@ export class Auth {
     this.revocations = new KeyRevocations(store, (key) => this.dropManagedKey(key));
     this.issuance = new KeyIssuance(store, (key, order) => this.indexKey(key, order));
     this.enrollment = new NodeEnrollment(store);
+    this.nodePolicyWrites = new NodePolicyWrites(store);
     this.reloadManagedKeys();
   }
   private reloadManagedKeys(): void {
@@ -477,7 +480,7 @@ export class Auth {
     if (dropped || released) this.store.authorizationChanged(owner);
   }
   close(): void {
-    this.enrollment.close();
+    this.prepareClose();
     this.issuance.close();
     this.revocations.close();
     this.rates.close();
@@ -503,11 +506,15 @@ export class Auth {
     this.enrollment.enroll(credential);
     return { credential, token };
   }
-  attachNodeRegistry(registry: Parameters<NodeEnrollment['attach']>[0]): void {
+  attachNodeRegistry(
+    registry: Parameters<NodeEnrollment['attach']>[0] & Parameters<NodePolicyWrites['attach']>[0],
+  ): void {
     this.enrollment.attach(registry);
+    this.nodePolicyWrites.attach(registry);
   }
   prepareClose(): void {
     this.enrollment.close();
+    this.nodePolicyWrites.close();
     this.accounting.stopResets();
   }
   nodeCredentials(): NodeCredential[] {
@@ -531,58 +538,12 @@ export class Auth {
         return policy;
       });
   }
-  setNodePolicy(
-    p: Principal,
-    credential: NodeCredential,
-    state: NodePolicyState,
-    reason: string,
-  ): NodePolicy {
+  setNodePolicy(p: Principal, credential: NodeCredential, state: NodePolicyState, reason: string) {
     this.requireNodeAdmin(p);
     if (credential.owner !== p.owner)
       throw new Fault('node_not_found', 'Node registration not found.', 404);
     this.enrollment.requireConfirmed(credential.nodeId, p.owner);
-    const db = this.store.db;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const row = db
-        .prepare('SELECT payload FROM node_policies WHERE node_id=?')
-        .get(credential.nodeId);
-      const prior = row ? nodePolicySchema.parse(JSON.parse(String(row.payload))) : undefined;
-      if (prior && prior.owner !== p.owner)
-        throw new Fault('node_owner_conflict', 'Node identity is reserved by another owner.', 409);
-      if (prior?.state === state) {
-        db.exec('COMMIT');
-        return prior;
-      }
-      if (prior?.state === 'revoked')
-        throw new Fault(
-          'node_revoked',
-          'Revocation is terminal. Enroll a new node identity after review.',
-          409,
-        );
-      const next: NodePolicy = {
-        nodeId: credential.nodeId,
-        owner: p.owner,
-        state,
-        actor: p.name,
-        reason,
-        updatedAt: Date.now(),
-      };
-      const payload = JSON.stringify(next);
-      db.prepare(
-        'INSERT INTO node_policies VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET payload=excluded.payload',
-      ).run(next.nodeId, p.owner, payload);
-      db.prepare('INSERT INTO node_policy_events(node_id,owner,payload) VALUES(?,?,?)').run(
-        next.nodeId,
-        p.owner,
-        payload,
-      );
-      db.exec('COMMIT');
-      return next;
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
-    }
+    return this.nodePolicyWrites.set(credential.nodeId, p.owner, state, p.name, reason);
   }
   nodePolicyHistory(p: Principal, nodeId: string, after: number, limit: number) {
     this.requireNodeAdmin(p);

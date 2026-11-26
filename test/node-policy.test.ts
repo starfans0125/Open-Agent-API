@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -118,6 +119,53 @@ async function denied(url: string, nodeToken: string) {
     });
     ws.on('error', () => {});
   });
+}
+
+function losePolicyReply(
+  t: TestContext,
+  s: Awaited<ReturnType<typeof setup>>,
+  outcome: 'commit' | 'rollback',
+  readableNow = false,
+) {
+  const { store } = s;
+  const exec = store.db.exec.bind(store.db);
+  const prepare = store.prepare.bind(store);
+  const unavailable = () =>
+    Object.assign(new Error('fixture policy acknowledgement unavailable'), {
+      code: 'ERR_SQLITE_ERROR',
+      errcode: 10,
+    });
+  let lost = false;
+  let readable = readableNow;
+  let unavailableReads = 0;
+  let witness: ReturnType<typeof prepare> | undefined;
+  t.mock.method(store.db, 'exec', (sql: string) => {
+    if (lost || sql !== 'COMMIT') return exec(sql);
+    exec(outcome === 'commit' ? sql : 'ROLLBACK');
+    lost = true;
+    throw unavailable();
+  });
+  t.mock.method(store, 'prepare', (sql: string) => {
+    const statement = prepare(sql);
+    if (witness !== statement && sql.startsWith('SELECT p.owner AS policy_owner')) {
+      witness = statement;
+      const get = statement.get.bind(statement);
+      t.mock.method(statement, 'get', (bindings: { node: string; event: string }) => {
+        if (lost && !readable && bindings.node === nodeId) {
+          unavailableReads++;
+          throw unavailable();
+        }
+        return get(bindings);
+      });
+    }
+    return statement;
+  });
+  return {
+    readbackAttempts: () => unavailableReads,
+    restoreReadback() {
+      readable = true;
+    },
+  };
 }
 
 for (const change of ['drain', 'revoke', 'capability', 'receipt', 'lease', 'replacement'] as const)
@@ -312,6 +360,15 @@ test('policy and audit failures roll back before scheduling authority or the con
     assert.equal(s.hub.policy(nodeId), 'active');
     assert.ok(s.hub.nodes.has(nodeId));
     s.store.db.exec('DROP TRIGGER fail_node_policy_audit');
+    s.store.db.exec(`CREATE TEMP TRIGGER rewrite_policy_audit AFTER INSERT ON node_policy_events
+      BEGIN UPDATE node_policy_events SET payload=json_set(NEW.payload,'$.reason','rewritten') WHERE id=NEW.id; END`);
+    const rewritten = await s.request('POST', api('revoke'), {});
+    assert.equal(rewritten.statusCode, 500, rewritten.body);
+    assert.equal(rewritten.json().error.code, 'node_policy_integrity');
+    assert.equal(s.auth.nodePolicies().length, 0);
+    assert.equal(s.store.db.prepare('SELECT count(*) AS n FROM node_policy_events').get()?.n, 0);
+    assert.equal(s.hub.policy(nodeId), 'active');
+    s.store.db.exec('DROP TRIGGER rewrite_policy_audit');
     assert.equal((await s.kernel.wait(s.submit().id)).status, 'completed');
     assert.equal((await s.request('POST', api('drain'), {})).statusCode, 200);
     assert.equal((await s.request('POST', api('drain'), {})).statusCode, 200);
@@ -320,6 +377,177 @@ test('policy and audit failures roll back before scheduling authority or the con
     await s.cleanup();
   }
 });
+
+test('a witnessed policy commit is applied despite a lost acknowledgement, without replaying its audit', async (t) => {
+  const s = await start(async () => ({ value: 'fixture' }));
+  try {
+    losePolicyReply(t, s, 'commit', true);
+    const ack = await s.request('POST', api('revoke'), { reason: 'fixture' });
+    assert.equal(ack.statusCode, 200, ack.body);
+    assert.equal(ack.json().state, 'revoked');
+    assert.equal(ack.json().external_effects_stopped, 'not_verified');
+    assert.equal(s.hub.policy(nodeId), 'revoked');
+    assert.equal(await denied(s.url, s.nodeToken), 401);
+    assert.equal((await s.request('POST', api('revoke'), {})).statusCode, 200);
+    assert.equal((await s.request('GET', api('history'))).json().data.length, 1);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+for (const outcome of ['commit', 'rollback'] as const) {
+  test(
+    `an unreadable node policy fences new execution until readback proves ${outcome}`,
+    { timeout: 12000 },
+    async (t) => {
+      let calls = 0;
+      let aborted = false;
+      const gate = Promise.withResolvers<void>();
+      const s = await start(async (_args, _ctx, signal) => {
+        calls++;
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborted = true;
+          },
+          { once: true },
+        );
+        await gate.promise;
+        return { value: 'fixture' };
+      });
+      try {
+        const run = s.submit();
+        await waitFor(() => calls === 1);
+        const lost = losePolicyReply(t, s, outcome);
+        const uncertain = await s.request('POST', api('revoke'), {});
+        assert.equal(uncertain.statusCode, 409, uncertain.body);
+        assert.equal(uncertain.json().error.code, 'effect_outcome_unknown');
+        assert.equal(s.hub.policy(nodeId), 'draining');
+        assert.ok(
+          s.hub.nodes.has(nodeId),
+          'the fence is not an assertion that running work stopped',
+        );
+        assert.equal(aborted, false);
+        const registration = (await s.request('GET', '/v1/nodes/registrations'))
+          .json()
+          .data.find((entry: { nodeId: string }) => entry.nodeId === nodeId);
+        assert.equal(registration.state, 'active', 'the attempted state was not yet published');
+        assert.equal(registration.policy_confirmed, false);
+        assert.equal(await denied(s.url, s.nodeToken), 503);
+        const refused = await s.request('POST', '/v1/responses', {
+          model: 'agent/test',
+          input: 'new work',
+        });
+        assert.equal(refused.statusCode, 503, refused.body);
+        assert.equal(calls, 1);
+        assert.equal(
+          (await s.request('POST', api('drain'), {})).json().error.code,
+          'effect_outcome_unknown',
+        );
+        assert.equal(
+          (await s.request('GET', api('history'))).json().data.length,
+          outcome === 'commit' ? 1 : 0,
+        );
+
+        await waitFor(() => lost.readbackAttempts() >= 2);
+        assert.equal(s.hub.policy(nodeId), 'draining');
+        if (outcome === 'rollback') {
+          s.auth.enroll(principal, 'audit-peer', ['agent/test'], ['*']);
+          assert.equal((await s.request('POST', '/v1/nodes/audit-peer/drain', {})).statusCode, 200);
+          const reused = s.store.db
+            .prepare('SELECT node_id FROM node_policy_events WHERE id=1')
+            .get();
+          assert.equal(reused?.node_id, 'audit-peer');
+        }
+        lost.restoreReadback();
+        await waitFor(() => !s.hub.authority.isFenced(nodeId));
+        assert.equal(s.hub.policy(nodeId), outcome === 'commit' ? 'revoked' : 'active');
+        assert.equal(s.hub.nodes.has(nodeId), outcome === 'rollback');
+        assert.equal(
+          (await s.request('GET', api('history'))).json().data.length,
+          outcome === 'commit' ? 1 : 0,
+        );
+        if (outcome === 'commit') assert.equal(await denied(s.url, s.nodeToken), 401);
+        else {
+          gate.resolve();
+          assert.equal(
+            (await s.kernel.wait(run.id, false, AbortSignal.timeout(5000))).status,
+            'completed',
+          );
+          assert.equal(calls, 1, 'rollback did not repeat the in-flight operation');
+        }
+      } finally {
+        gate.resolve();
+        await s.cleanup();
+      }
+    },
+  );
+}
+
+test('an idle node is not reported as drained until the drain is confirmed', async (t) => {
+  const s = await start(async () => ({ value: 'fixture' }));
+  const inventory = async () =>
+    (await s.request('GET', '/v1/nodes')).json().data.find((entry: { nodeId: string }) => {
+      return entry.nodeId === nodeId;
+    });
+  try {
+    const lost = losePolicyReply(t, s, 'commit');
+    assert.equal((await s.request('POST', api('drain'), {})).statusCode, 409);
+    const idle = await inventory();
+    assert.equal(idle.active, 0);
+    assert.equal(idle.accepting, false);
+    assert.equal(idle.policy_confirmed, false);
+    assert.equal(idle.drained, false);
+
+    lost.restoreReadback();
+    await waitFor(() => !s.hub.authority.isFenced(nodeId));
+    const drained = await inventory();
+    assert.equal(drained.drained, true);
+    assert.equal(drained.accepting, false);
+    assert.equal(drained.policy_confirmed, undefined);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test(
+  'a temporary policy fence also blocks a hello after a previously accepted upgrade',
+  { timeout: 12000 },
+  async (t) => {
+    const s = await setup();
+    let peer: WebSocket | undefined;
+    try {
+      const enrolled = s.auth.enroll(principal, nodeId, ['*'], ['*']);
+      const url = await s.listen();
+      peer = new WebSocket(url.replace('http:', 'ws:') + '/v1/nodes/connect', {
+        headers: { Authorization: `Bearer ${enrolled.token}`, 'X-OAA-Node-ID': nodeId },
+      });
+      await once(peer, 'open');
+      losePolicyReply(t, s, 'commit');
+      assert.equal((await s.request('POST', api('revoke'), {})).statusCode, 409);
+      const closed = once(peer, 'close');
+      peer.send(
+        JSON.stringify({
+          type: 'hello',
+          protocol: 'oaa/1',
+          advertisement: {
+            nodeId,
+            providers: [],
+            natives: [],
+            capabilities: [],
+            warm: [],
+            concurrency: 1,
+          },
+        }),
+      );
+      assert.equal((await closed)[0], 1008);
+      assert.equal(s.hub.nodes.has(nodeId), false);
+    } finally {
+      peer?.terminate();
+      await s.cleanup();
+    }
+  },
+);
 
 test('node administration is owner-wide, credentials are never listed, and local workers are protected', async () => {
   const s = await start(async () => ({ value: 'okay' }));

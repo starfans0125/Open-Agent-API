@@ -23,12 +23,7 @@ export function registerNodeRoutes(app: FastifyInstance, deps: NodeRouteDeps): v
     const online = new Map(
       hub.inventory(principal.owner).map((node) => [String(node.nodeId), node]),
     );
-    const policies = new Map(
-      auth
-        .nodePolicies()
-        .filter((policy) => policy.owner === principal.owner)
-        .map((policy) => [policy.nodeId, policy]),
-    );
+    const policies = new Map(hub.authority.policies(principal.owner).map((p) => [p.nodeId, p]));
     const configured = new Set(config.nodeKeys.map((key) => key.nodeId));
     const owned = hub.credentials.filter((credential) => credential.owner === principal.owner);
     const ids = new Set([
@@ -41,6 +36,7 @@ export function registerNodeRoutes(app: FastifyInstance, deps: NodeRouteDeps): v
         node = online.get(nodeId),
         policy = policies.get(nodeId);
       const local = hub.isLocal(nodeId) || config.localWorker?.nodeId === nodeId;
+      const fenced = hub.authority.isFenced(nodeId);
       return {
         nodeId,
         source: local
@@ -52,9 +48,10 @@ export function registerNodeRoutes(app: FastifyInstance, deps: NodeRouteDeps): v
             : 'retired',
         manageable: !local && !!credential,
         state: policy?.state ?? 'active',
+        ...(fenced ? { policy_confirmed: false } : {}),
         connected: !!node,
         active: node?.active ?? null,
-        drained: !!node && policy?.state === 'draining' && node.active === 0,
+        drained: !!node && !fenced && policy?.state === 'draining' && node.active === 0,
         agent_grants: credential?.agents ?? node?.agent_grants ?? [],
         capability_grants: credential?.capabilities ?? node?.capability_grants ?? [],
         updated_at: policy?.updatedAt ?? null,
@@ -108,8 +105,7 @@ export function registerNodeRoutes(app: FastifyInstance, deps: NodeRouteDeps): v
         (c) => c.nodeId === nodeId && c.owner === req.principal.owner,
       );
       if (!credential) throw new Fault('node_not_found', 'Node registration not found.', 404);
-      const policy = auth.setNodePolicy(req.principal, credential, state, reason);
-      const result = hub.applyPolicy(policy);
+      const result = auth.setNodePolicy(req.principal, credential, state, reason);
       return {
         ...nodeRegistrations(req.principal).find((node) => node.nodeId === nodeId),
         ...result,
