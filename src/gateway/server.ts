@@ -640,7 +640,7 @@ export async function createGateway(
       await kernel.close();
     });
     app.addHook('onClose', async () => {
-      auth.accounting.close();
+      auth.close();
       store.close();
     });
     return {

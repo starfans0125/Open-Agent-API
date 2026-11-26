@@ -18,11 +18,12 @@ import {
 } from '../core/contracts.js';
 import { Store } from '../store/store.js';
 import { KeyAccounting } from './key-accounting.js';
-import { Fault, RetryLaterFault, id, safeEqual, secret, sha } from '../core/util.js';
+import { Fault, id, safeEqual, secret, sha } from '../core/util.js';
 import { permits } from '../fabric/network.js';
 import { KeyUsage, type KeyUsageView } from './key-usage.js';
 import { generateApiKey, invalidKey, missingKey } from './api-key.js';
 import { prepareKeyQuota } from './key-quota.js';
+import { KeyRateLimits } from './key-rate-limits.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
@@ -34,7 +35,7 @@ export class Auth {
   private configured: { principal: Principal; token: string; hash: string }[] = [];
   private configuredByHash = new Map<string, { principal: Principal; token: string }>();
   private managedByHash = new Map<string, StoredKey>();
-  private counts = new Map<string, { start: number; count: number }>();
+  private readonly rates = new KeyRateLimits();
   private readonly usage: KeyUsage;
   readonly accounting: KeyAccounting;
   constructor(readonly store: Store) {
@@ -90,22 +91,7 @@ export class Auth {
   }
   authenticate(header: string | undefined): Principal {
     const { principal, hash } = this.verifyHeader(header);
-    const now = Date.now();
-    const count = this.counts.get(hash) ?? { start: now, count: 0 };
-    if (now - count.start >= 60_000) {
-      count.start = now;
-      count.count = 0;
-    }
-    const rpmLimit = principal.quota?.rpm ?? 600;
-    if (++count.count > rpmLimit)
-      // 固定窗口从 count.start 起 60 秒：Retry-After 给窗口真实的剩余秒数。
-      throw new RetryLaterFault(
-        'rate_limited',
-        'API key request rate exceeded.',
-        429,
-        Math.max(1, Math.ceil((count.start + 60_000 - now) / 1000)),
-      );
-    this.counts.set(hash, count);
+    this.rates.consume(hash, principal.quota?.rpm ?? 600);
     return principal;
   }
   revalidate(header: string | undefined): Principal {
@@ -432,7 +418,7 @@ export class Auth {
     this.store.db
       .prepare('UPDATE api_keys SET payload=? WHERE id=?')
       .run(JSON.stringify(key), keyId);
-    this.managedByHash.delete(key.hash);
+    this.dropManagedKey(key.hash);
     this.indexAccountKey(key, accountId);
     this.store.authorizationChanged(owner);
   }
@@ -480,8 +466,16 @@ export class Auth {
     this.store.db
       .prepare('UPDATE api_keys SET payload=? WHERE id=?')
       .run(JSON.stringify(key), keyId);
-    this.managedByHash.delete(key.hash);
+    this.dropManagedKey(key.hash);
     this.store.authorizationChanged(key.owner);
+  }
+  private dropManagedKey(hash: string): void {
+    this.managedByHash.delete(hash);
+    if (!this.configuredByHash.has(hash)) this.rates.forget(hash);
+  }
+  close(): void {
+    this.rates.close();
+    this.accounting.close();
   }
   enroll(
     p: Principal,

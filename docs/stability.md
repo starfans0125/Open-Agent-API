@@ -526,6 +526,8 @@ leaves the same hold eligible for retry; a committed settlement is no longer an 
 Unreadable billing evidence is not treated as a missing run or as permission to refund it.
 An invalid legacy row defers later holds on the same account so they cannot spend its balance
 first; holds on independent accounts can still settle.
+In-memory API-key rate counters are dropped on revocation. An idle sweep checks windows in
+small batches and removes only expired counters without touching durable usage.
 
 - The storage schema version is `PRAGMA user_version` (currently 4). Every start migrates older
   databases inside one `BEGIN IMMEDIATE` transaction; a failure rolls back and leaves the database
