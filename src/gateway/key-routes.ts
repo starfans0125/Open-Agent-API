@@ -5,7 +5,6 @@ import type { Auth } from './auth.js';
 import type { AuditLog } from '../store/audit.js';
 import type { GatewayConfig } from '../config/config.js';
 import type { Store } from '../store/store.js';
-import type { NodeHub } from '../fabric/network.js';
 import { executionLevels, isOwnerWide, keyQuotaSchema } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { assertQuotaWithin } from './key-guard.js';
@@ -19,8 +18,7 @@ export function registerKeyRoutes(
     audit,
     config,
     store,
-    hub,
-  }: { auth: Auth; audit: AuditLog; config: GatewayConfig; store: Store; hub: NodeHub },
+  }: { auth: Auth; audit: AuditLog; config: GatewayConfig; store: Store },
 ): void {
   app.get('/v1/audit', async (req) => {
     if (!isOwnerWide(req.principal))
@@ -60,11 +58,8 @@ export function registerKeyRoutes(
         );
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(b.name))
         throw new Fault('invalid_request', 'Node name must match ^[A-Za-z0-9_-]{1,64}$.', 400);
-      if (hub.credentials.some((c) => c.nodeId === b.name) || hub.nodes.has(b.name))
-        throw new Fault('node_exists', 'Node ID is already configured.', 409);
       const capabilities = b.capabilities ?? ['*'];
       const enrolled = auth.enroll(req.principal, b.name, b.agents, capabilities);
-      hub.credentials.push(enrolled.credential);
       return {
         id: b.name,
         node_id: b.name,

@@ -21,7 +21,6 @@ async function wire(t: TestContext) {
     base = await s.listen(),
     other = new DatabaseSync(path.join(s.store.root, 'state.sqlite'));
   const key = s.auth.enroll(principal, 'fixture', ['*'], ['*']);
-  s.hub.credentials.push(key.credential);
   const peer = new WebSocket(base.replace('http:', 'ws:') + '/v1/nodes/connect', {
     headers: { authorization: 'Bearer ' + key.token, 'x-oaa-node-id': 'fixture' },
   });

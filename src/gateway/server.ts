@@ -81,6 +81,7 @@ export async function createGateway(
     );
     credentials.push(...auth.nodeCredentials());
     const hub = new NodeHub(credentials, config.leaseMs, auth.nodePolicies(), store);
+    auth.attachNodeRegistry(hub);
     cleanupHub = () => hub.close();
     if (config.localWorker) {
       hub.addLocal(
@@ -499,7 +500,7 @@ export async function createGateway(
       localExecutor,
       configFile: options.configFile,
     });
-    registerNodeEnrollRoute(app, { auth, config, hub });
+    registerNodeEnrollRoute(app, { auth });
     registerUsageRoutes(app, { auth, config, store, kernel, hub, isLocalRequest: isLocalProbe });
     registerEvaluationRoutes(app, {
       auth,
@@ -542,7 +543,7 @@ export async function createGateway(
       store.provisionalInputs.stopAccepting();
       await coldReads?.close();
     });
-    registerOwnerRoutes(app, { auth, audit, config, store, kernel, hub, providerKeyOf, admission });
+    registerOwnerRoutes(app, { auth, audit, config, store, kernel, providerKeyOf, admission });
     registerMetricsRoutes(app, {
       auth,
       store,
@@ -634,7 +635,7 @@ export async function createGateway(
     });
     app.addHook('onReady', async () => auth.accounting.recover());
     app.addHook('preClose', async () => {
-      auth.accounting.stopResets();
+      auth.prepareClose();
       platform?.close();
       cleanupCatalog();
       await kernel.close();

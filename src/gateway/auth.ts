@@ -27,6 +27,7 @@ import { KeyRateLimits } from './key-rate-limits.js';
 import { assertMayManageKey } from './key-guard.js';
 import { KeyRevocations } from './key-revocation.js';
 import { KeyIssuance } from './key-issuance.js';
+import { NodeEnrollment } from './node-enrollment.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
@@ -44,6 +45,7 @@ export class Auth {
   private readonly rates = new KeyRateLimits();
   private readonly revocations: KeyRevocations;
   private readonly issuance: KeyIssuance;
+  private readonly enrollment: NodeEnrollment;
   private readonly usage: KeyUsage;
   readonly accounting: KeyAccounting;
   constructor(readonly store: Store) {
@@ -54,6 +56,7 @@ export class Auth {
     this.accounting = new KeyAccounting(store, this.usage, this.accountOfKey, () => this.platform);
     this.revocations = new KeyRevocations(store, (key) => this.dropManagedKey(key));
     this.issuance = new KeyIssuance(store, (key, order) => this.indexKey(key, order));
+    this.enrollment = new NodeEnrollment(store);
     this.reloadManagedKeys();
   }
   private reloadManagedKeys(): void {
@@ -474,6 +477,7 @@ export class Auth {
     if (dropped || released) this.store.authorizationChanged(owner);
   }
   close(): void {
+    this.enrollment.close();
     this.issuance.close();
     this.revocations.close();
     this.rates.close();
@@ -488,11 +492,6 @@ export class Auth {
     this.require(p, 'admin');
     if (agents.some((a) => !permits(p.agents, a)))
       throw new Fault('scope_denied', 'Cannot grant agents outside this key scope.', 403);
-    if (
-      this.store.db.prepare('SELECT id FROM node_credentials WHERE id=?').get(nodeId) ||
-      this.store.db.prepare('SELECT node_id FROM node_policies WHERE node_id=?').get(nodeId)
-    )
-      throw new Fault('node_exists', 'This node ID has already been enrolled.', 409);
     const token = `oan_${randomBytes(32).toString('base64url')}`;
     const credential: NodeCredential = {
       nodeId,
@@ -501,10 +500,15 @@ export class Auth {
       capabilities,
       token: `sha256:${sha(token)}`,
     };
-    this.store.db
-      .prepare('INSERT INTO node_credentials VALUES(?,?,?)')
-      .run(nodeId, p.owner, JSON.stringify(credential));
+    this.enrollment.enroll(credential);
     return { credential, token };
+  }
+  attachNodeRegistry(registry: Parameters<NodeEnrollment['attach']>[0]): void {
+    this.enrollment.attach(registry);
+  }
+  prepareClose(): void {
+    this.enrollment.close();
+    this.accounting.stopResets();
   }
   nodeCredentials(): NodeCredential[] {
     return this.store.db
@@ -536,6 +540,7 @@ export class Auth {
     this.requireNodeAdmin(p);
     if (credential.owner !== p.owner)
       throw new Fault('node_not_found', 'Node registration not found.', 404);
+    this.enrollment.requireConfirmed(credential.nodeId, p.owner);
     const db = this.store.db;
     db.exec('BEGIN IMMEDIATE');
     try {

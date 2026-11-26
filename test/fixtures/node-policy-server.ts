@@ -9,7 +9,6 @@ import { waitFor } from '../helpers.js';
 const s = await setup();
 const nodeId = 'fixture-remote-no-live-model';
 const enrolled = s.auth.enroll(principal, nodeId, ['agent/fixture-only'], []);
-s.hub.credentials.push(enrolled.credential);
 const url = await s.listen();
 const tokenFile = path.join(s.dir, 'node.token');
 await writeFile(tokenFile, enrolled.token, { mode: 0o600 });

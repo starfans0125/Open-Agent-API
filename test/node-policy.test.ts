@@ -42,7 +42,6 @@ async function start(handler: LocalHandler, configured = false, effect: Effect =
   const enrollment = configured
     ? null
     : s.auth.enroll(principal, nodeId, ['agent/test'], [capability.id]);
-  if (enrollment) s.hub.credentials.push(enrollment.credential);
   const nodeToken = enrollment?.token ?? configuredToken;
   const tokenFile = path.join(s.dir, 'node.token');
   await writeFile(tokenFile, nodeToken, { mode: 0o600 });
@@ -364,7 +363,6 @@ test('a revoked credential cannot complete a handshake that was already accepted
   let ws: WebSocket | undefined;
   try {
     const enrolled = s.auth.enroll(principal, nodeId, ['*'], ['*']);
-    s.hub.credentials.push(enrolled.credential);
     const url = await s.listen();
     ws = new WebSocket(url.replace('http:', 'ws:') + '/v1/nodes/connect', {
       headers: { Authorization: `Bearer ${enrolled.token}`, 'X-OAA-Node-ID': nodeId },
@@ -407,7 +405,6 @@ test('a drain during bundle preparation cannot start a new execution after the i
     executions = 0;
   try {
     const enrolled = s.auth.enroll(principal, nodeId, ['agent/remote-model'], ['*']);
-    s.hub.credentials.push(enrolled.credential);
     s.store.publish(
       'owner',
       makeBundle(

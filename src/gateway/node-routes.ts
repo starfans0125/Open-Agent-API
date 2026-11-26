@@ -118,8 +118,11 @@ export function registerNodeRoutes(app: FastifyInstance, deps: NodeRouteDeps): v
     });
 }
 
-export function registerNodeEnrollRoute(app: FastifyInstance, deps: NodeRouteDeps): void {
-  const { auth, hub } = deps;
+export function registerNodeEnrollRoute(
+  app: FastifyInstance,
+  deps: Pick<NodeRouteDeps, 'auth'>,
+): void {
+  const { auth } = deps;
   app.post('/v1/nodes/enroll', async (req) => {
     const body = z
       .object({
@@ -129,10 +132,7 @@ export function registerNodeEnrollRoute(app: FastifyInstance, deps: NodeRouteDep
       })
       .strict()
       .parse(req.body);
-    if (hub.credentials.some((c) => c.nodeId === body.node_id) || hub.nodes.has(body.node_id))
-      throw new Fault('node_exists', 'Node ID is already configured.', 409);
     const result = auth.enroll(req.principal, body.node_id, body.agents, body.capabilities);
-    hub.credentials.push(result.credential);
     return { node_id: body.node_id, token: result.token };
   });
 }

@@ -478,7 +478,6 @@ test('actual worker registration, advertisement changes and disconnection invali
   let peer: WebSocket | undefined;
   try {
     const enrollment = s.auth.enroll(principal, 'remote-catalog', ['agent/remote'], ['*']);
-    s.hub.credentials.push(enrollment.credential);
     s.store.publish(
       'owner',
       makeBundle(
