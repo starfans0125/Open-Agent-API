@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { makeBundle } from '../src/lang/bundle.js';
 import { setup, agent, FixtureModel, principal } from './helpers.js';
 import { validateOrchestrationPlan } from '../src/kernel/orchestration.js';
-import { sleep } from '../src/core/util.js';
 import { RunTextSink } from '../src/kernel/text-sink.js';
 
 const definition = () =>
@@ -302,74 +301,104 @@ test('a recommendation with an incompatible output schema cannot fall through to
   }
 });
 
-test('independent analysis stages overlap at most two at a time, before the sole executor', async () => {
-  let active = 0;
-  let maximum = 0;
-  const model = new FixtureModel(async (a, messages) => {
-    const input = messages
-      .filter((m) => m.role === 'user')
-      .map((m) => m.content)
-      .join('\n');
-    if (input.startsWith('Plan this task;'))
-      return {
-        text: JSON.stringify({
-          stages: [
-            {
-              id: 'first',
-              role: 'analyze',
-              agent: a.id,
-              model: 'one',
-              task: 'Analyze first part.',
-            },
-            {
-              id: 'second',
-              role: 'analyze',
-              agent: a.id,
-              model: 'two',
-              task: 'Analyze second part.',
-            },
-            {
-              id: 'execute',
-              role: 'execute',
-              agent: a.id,
-              model: 'one',
-              task: 'Combine the evidence.',
-            },
-          ],
-        }),
-      };
-    if (input.startsWith('Analyze only your assigned part.')) {
-      active++;
-      maximum = Math.max(maximum, active);
-      await sleep(20);
-      active--;
-      return { text: 'Analysis evidence.' };
-    }
-    assert.equal(active, 0);
-    return { text: 'Combined.' };
-  });
-  const s = await setup(model);
-  try {
-    const a = definition();
-    s.store.publish('owner', makeBundle(a));
-    const run = s.kernel.submit(principal, {
-      protocol: 'oaa/1',
-      agent: a.id,
-      model: 'auto',
-      input: 'Analyze two independent parts carefully and combine their conclusions.'.repeat(4),
-      file_ids: [],
-      metadata: {},
-      stream: false,
-      background: false,
+test(
+  'independent analysis stages overlap at most two at a time, before the sole executor',
+  { timeout: 30_000 },
+  async (t) => {
+    const pair = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const unblock = () => {
+      pair.resolve();
+      release.resolve();
+    };
+    const parts = ['first', 'second', 'third'];
+    const finished = new Set<string>();
+    let active = 0;
+    let maximum = 0;
+    let executions = 0;
+    const model = new FixtureModel(async (a, messages) => {
+      const input = messages
+        .filter((m) => m.role === 'user')
+        .map((m) => m.content)
+        .join('\n');
+      if (input.startsWith('Plan this task;'))
+        return {
+          text: JSON.stringify({
+            stages: [
+              ...parts.map((id, i) => ({
+                id,
+                role: 'analyze',
+                agent: a.id,
+                model: i === 1 ? 'two' : 'one',
+                task: `Analyze ${id} part.`,
+              })),
+              {
+                id: 'execute',
+                role: 'execute',
+                agent: a.id,
+                model: 'one',
+                task: 'Combine the evidence.',
+              },
+            ],
+          }),
+        };
+      if (input.startsWith('Analyze only your assigned part.')) {
+        active++;
+        maximum = Math.max(maximum, active);
+        if (active === 2) pair.resolve();
+        try {
+          await release.promise;
+          t.signal.throwIfAborted();
+          const assignment = input.split('\n')[1]!;
+          assert.ok(!finished.has(assignment));
+          finished.add(assignment);
+          return { text: 'Analysis evidence.' };
+        } finally {
+          active--;
+        }
+      }
+      assert.equal(active, 0);
+      assert.deepEqual(finished, new Set(parts.map((id) => `Analyze ${id} part.`)));
+      executions++;
+      return { text: 'Combined.' };
     });
-    const result = await s.kernel.wait(run.id);
-    assert.equal(result.status, 'completed', JSON.stringify(result.error));
-    assert.equal(maximum, 2);
-    assert.equal(result.checkpoint.orchestration?.used, 4);
-  } finally {
-    await s.cleanup();
-  }
-});
+    const s = await setup(model);
+    t.signal.addEventListener('abort', unblock, { once: true });
+    try {
+      const a = definition();
+      s.store.publish('owner', makeBundle(a));
+      const run = s.kernel.submit(principal, {
+        protocol: 'oaa/1',
+        agent: a.id,
+        model: 'auto',
+        input: 'Analyze two independent parts carefully and combine their conclusions.'.repeat(4),
+        file_ids: [],
+        metadata: {},
+        stream: false,
+        background: false,
+      });
+      const done = s.kernel.wait(run.id);
+      await Promise.race([pair.promise, done]);
+      t.signal.throwIfAborted();
+      assert.equal(active, 2);
+      // Both slots are occupied: the third stage must not even have been admitted yet.
+      assert.deepEqual(
+        new Set(s.store.run(run.id).checkpoint.orchestration?.started),
+        new Set(['plan', 'first', 'second']),
+      );
+      release.resolve();
+      const result = await done;
+      assert.equal(result.status, 'completed', JSON.stringify(result.error));
+      assert.equal(maximum, 2);
+      assert.equal(executions, 1);
+      assert.equal(result.checkpoint.orchestration?.used, 5);
+    } finally {
+      unblock();
+      t.signal.removeEventListener('abort', unblock);
+      await s.cleanup();
+    }
+  },
+);
 
 test('a negative review triggers a bounded correction and re-review, never a false success', async () => {
   let reviews = 0;
