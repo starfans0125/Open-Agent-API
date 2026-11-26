@@ -1,5 +1,6 @@
 import { Fault } from '../core/util.js';
 import type { ExpressionBudget } from './expression-budget.js';
+import { stringifyBounded } from './bounded-json.js';
 
 export const SAFE_FUNCTIONS = new Set([
   'len',
@@ -221,7 +222,7 @@ export function evalBuiltinCall(name: string, args: unknown[], budget: Expressio
     }
     case 'json': {
       budget.visitShape(args[0]);
-      return JSON.stringify(args[0] ?? null);
+      return stringifyBounded(args[0] ?? null, budget.jsonText());
     }
     default:
       throw new Fault('invalid_expression', `Unknown safe function: ${name}`);

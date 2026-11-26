@@ -615,11 +615,12 @@ export function evaluateSafeExpr(
   expr: string,
   results: Map<string, unknown>,
   shared?: CollectionBudget,
+  expansion?: TextBudget,
 ): unknown {
   const s = expr.trim();
   if (!s) return null;
   const ast = parseExprAst(s);
-  return evalAstNode(ast, results, new ExpressionBudget(shared));
+  return evalAstNode(ast, results, new ExpressionBudget(shared, expansion));
 }
 
 export function validateSafeExpression(expr: string): void {
@@ -974,11 +975,11 @@ export function resolveReferences(
   value: unknown,
   results: Map<string, unknown>,
   shared?: CollectionBudget,
-  templateBudget?: TextBudget,
+  expansion?: TextBudget,
 ): unknown {
   if (Array.isArray(value)) {
     shared?.scan(value.length);
-    return value.map((v) => resolveReferences(v, results, shared, templateBudget));
+    return value.map((v) => resolveReferences(v, results, shared, expansion));
   }
   if (!value || typeof value !== 'object') return value;
   const o = value as Record<string, unknown>;
@@ -1005,19 +1006,19 @@ export function resolveReferences(
       shared?.visitShape(val);
       return val;
     };
-    if (templateBudget) return renderBoundedTemplate(o.$template, lookup, templateBudget);
+    if (expansion) return renderBoundedTemplate(o.$template, lookup, expansion);
     return o.$template.replaceAll(templateReferences, (_match, ref: string) => {
       const val = lookup(ref);
       return typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
     });
   }
   if ('$expr' in o && typeof o.$expr === 'string') {
-    return evaluateSafeExpr(o.$expr, results, shared);
+    return evaluateSafeExpr(o.$expr, results, shared, expansion);
   }
   const entries = Object.entries(o);
   shared?.scan(entries.length);
   return Object.fromEntries(
-    entries.map(([k, v]) => [k, resolveReferences(v, results, shared, templateBudget)]),
+    entries.map(([k, v]) => [k, resolveReferences(v, results, shared, expansion)]),
   );
 }
 
@@ -1205,7 +1206,7 @@ export async function executeGraph(
               // Validate all predicates before dispatching any side effect of this map.
               const predicateText = new TextBudget(
                 FOREACH_ARGUMENT_TEXT_BYTES,
-                'Foreach predicate template expansion exceeded its byte budget.',
+                'Foreach predicate text expansion exceeded its byte budget.',
               );
               state.selected = [];
               for (const [index, item] of state.items.entries()) {
@@ -1242,7 +1243,7 @@ export async function executeGraph(
                 step.arguments,
                 scope,
                 preflight,
-                argumentBudget.templateDraft(),
+                argumentBudget.expansionDraft(),
               );
               if (!args || typeof args !== 'object' || Array.isArray(args))
                 throw new Fault(

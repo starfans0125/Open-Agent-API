@@ -100,7 +100,7 @@ test('foreach uses the remaining loop allowance while composing argument templat
     executeGraph(plan(args), 1, new AbortController().signal, async () => ++calls, undefined, {
       $input: input,
     });
-  const exceeds = { code: 'expression_budget_exceeded', message: /argument template expansion/ };
+  const exceeds = { code: 'expression_budget_exceeded', message: /argument text expansion/ };
   assert.equal(FOREACH_ARGUMENT_TEXT_BYTES, 24 * 1024 * 1024);
 
   await assert.rejects(run({ text: { $template: block.repeat(25) } }), exceeds);
@@ -127,7 +127,7 @@ test('foreach predicate templates share an expansion budget before dispatch', as
     executeGraph(steps, 1, new AbortController().signal, async () => ++calls, undefined, {
       $input: { rows: [1, 2], text: 'a'.repeat(1024 * 1024) },
     }),
-    { code: 'expression_budget_exceeded', message: /predicate template expansion/ },
+    { code: 'expression_budget_exceeded', message: /predicate text expansion/ },
   );
   assert.equal(calls, 0);
 });

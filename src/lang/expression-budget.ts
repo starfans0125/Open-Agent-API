@@ -4,6 +4,7 @@ import { LIMITS } from '../core/limits.js';
 export const EXPRESSION_COLLECTION_LIMIT = 262_144;
 export const FOREACH_COLLECTION_LIMIT = 4 * EXPRESSION_COLLECTION_LIMIT;
 export const FOREACH_ARGUMENT_TEXT_BYTES = LIMITS.nodeMessageBytes;
+export const EXPRESSION_JSON_TEXT_BYTES = LIMITS.nodeMessageBytes;
 
 export class CollectionBudget {
   constructor(
@@ -80,9 +81,9 @@ export class PreparedArgumentsBudget {
 
   constructor(private readonly collection: CollectionBudget) {}
 
-  templateDraft(): TextBudget {
+  expansionDraft(): TextBudget {
     // Rendering gets a provisional allowance; reserve charges the complete argument only once.
-    return this.text.draft('Foreach argument template expansion exceeded its byte budget.');
+    return this.text.draft('Foreach argument text expansion exceeded its byte budget.');
   }
 
   reserve(value: Record<string, unknown>): void {
@@ -94,8 +95,18 @@ export class PreparedArgumentsBudget {
 export class ExpressionBudget extends CollectionBudget {
   private nodes = 0;
 
-  constructor(private readonly shared?: CollectionBudget) {
+  constructor(
+    private readonly shared?: CollectionBudget,
+    private expansion?: TextBudget,
+  ) {
     super(EXPRESSION_COLLECTION_LIMIT, 'Expression collection work exceeded its item budget.');
+  }
+
+  jsonText(): TextBudget {
+    return (this.expansion ??= new TextBudget(
+      EXPRESSION_JSON_TEXT_BYTES,
+      'Expression JSON output exceeded its byte budget.',
+    ));
   }
 
   node(): void {
