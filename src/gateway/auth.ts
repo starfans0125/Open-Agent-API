@@ -22,6 +22,7 @@ import { Fault, RetryLaterFault, id, safeEqual, secret, sha } from '../core/util
 import { permits } from '../fabric/network.js';
 import { KeyUsage, type KeyUsageView } from './key-usage.js';
 import { generateApiKey, invalidKey, missingKey } from './api-key.js';
+import { prepareKeyQuota } from './key-quota.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
@@ -167,6 +168,7 @@ export class Auth {
     return this.usage.keyUsage(keyId);
   }
   checkQuotaForRun(p: Principal, agent?: string): void {
+    this.accounting.assertQuotaWritable(p.keyId);
     if (p.quota?.expiresAt && Date.now() >= p.quota.expiresAt) {
       throw new Fault('key_expired', 'API key has expired.', 401);
     }
@@ -280,9 +282,10 @@ export class Auth {
       )
       .all(p.owner)
       .flatMap((row) => {
-        const { hash, ...key } = JSON.parse(row.payload as string) as StoredKey;
+        const stored = JSON.parse(row.payload as string) as StoredKey;
         // Account keys are managed separately; revoked keys are not listed.
-        if (key.accountId || key.revoked) return [];
+        if (stored.accountId || stored.revoked) return [];
+        const { hash, ...key } = this.managedByHash.get(stored.hash) ?? stored;
         return [{ ...key, managed: true, usage: this.usage.listedUsage(key.id, row) }];
       });
     return [
@@ -433,40 +436,37 @@ export class Auth {
     this.indexAccountKey(key, accountId);
     this.store.authorizationChanged(owner);
   }
-  updateQuota(
-    p: Principal,
-    keyId: string,
-    quota: KeyQuota | undefined,
-    resetUsage = false,
-  ): Record<string, unknown> {
+  updateQuota(p: Principal, keyId: string, quota: KeyQuota | undefined): Record<string, unknown> {
     this.require(p, 'admin');
-    if (resetUsage) this.accounting.beforeReset(p.owner, keyId);
-    const row = this.store.db
-      .prepare('SELECT payload FROM api_keys WHERE id=? AND owner=?')
-      .get(keyId, p.owner);
-    if (row) {
-      const key = JSON.parse(row.payload as string) as StoredKey;
-      if (quota && Object.keys(quota).length) key.quota = quota;
-      else delete key.quota;
-      this.store.db
-        .prepare('UPDATE api_keys SET payload=? WHERE id=?')
-        .run(JSON.stringify(key), keyId);
-      if (!key.revoked) this.managedByHash.set(key.hash, key);
-    } else {
-      const cfg = this.configured.find(
-        (k) =>
-          k.principal.owner === p.owner &&
-          (k.principal.keyId === keyId || `config:${k.principal.name}` === keyId),
-      );
-      if (!cfg) throw new Fault('key_not_found', 'API key was not found for this owner.', 404);
-      if (quota && Object.keys(quota).length) cfg.principal.quota = quota;
-      else delete cfg.principal.quota;
-    }
-    if (resetUsage) this.usage.reset(keyId, p.owner);
+    const stage = this.quotaUpdate(p, keyId, quota, false);
+    this.accounting.assertQuotaWritable(keyId);
+    stage()();
+    return this.quotaResult(keyId, quota);
+  }
+  async resetQuota(p: Principal, keyId: string, quota: KeyQuota | undefined, check: () => void) {
+    this.require(p, 'admin');
+    const usage = await this.accounting.resetQuota(p.owner, keyId, () => {
+      check();
+      return this.quotaUpdate(p, keyId, quota, true);
+    });
+    return this.quotaResult(keyId, quota, usage);
+  }
+  private quotaUpdate(p: Principal, keyId: string, quota: KeyQuota | undefined, active: boolean) {
+    return prepareKeyQuota(
+      this.store,
+      this.configured,
+      this.managedByHash,
+      p,
+      keyId,
+      quota,
+      active,
+    );
+  }
+  private quotaResult(keyId: string, quota: KeyQuota | undefined, usage = this.keyUsage(keyId)) {
     return {
       id: keyId,
       quota: quota && Object.keys(quota).length ? quota : null,
-      usage: this.keyUsage(keyId),
+      usage,
     };
   }
   revoke(p: Principal, keyId: string): void {

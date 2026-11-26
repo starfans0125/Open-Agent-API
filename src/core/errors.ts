@@ -76,6 +76,7 @@ const ROWS: Row[] = [
   ['rate_limited', 429, 'request', R, '超出该密钥每分钟请求数（默认 600）', '稍后重试，或请 owner 调高该密钥的每分钟请求数'],
   ['concurrency_limit', 429, 'request', R, 'owner 的活跃请求过多', '等待已有请求完成后重试'],
   ['admission_busy', 503, 'request', R, '运行尚未创建，数据库写入准入等待超时或已满', '稍后使用相同的幂等键重试'],
+  ['key_quota_busy', 503, 'request', R, '密钥额度正在重置，或重置暂时无法取得写锁', '等待当前操作完成后再试'],
   ['upload_busy',503,'request',R,'文件尚未发布，上传写锁等待超时或已满','稍后重试上传'],
   ['file_commit_unconfirmed',409,'request',_,'文件可能已经提交，暂时无法回读确认','先查询返回的文件编号，不要盲目重传'],
   ['subject_concurrency_limit', 429, 'request', R, '同一调用方的未完成请求数已达上限', '等待已有请求完成后重试'],

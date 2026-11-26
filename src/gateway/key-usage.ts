@@ -10,6 +10,7 @@ import type { UsagePublication } from '../kernel/types.js';
 import { startupRunIds } from '../store/recovery-candidates.js';
 import { withSavepoint } from '../store/savepoint.js';
 import type { Store } from '../store/store.js';
+import { runSqliteWrite } from '../store/sqlite-write.js';
 import { installKeySettlementCandidates } from './key-settlement-candidates.js';
 
 export type KeyUsageView = { usedTokens: number; usedRuns: number; activeRuns: number };
@@ -85,6 +86,9 @@ function installUsageCatalog(store: Store): void {
       'CREATE TABLE IF NOT EXISTS api_key_pending_runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,key_id TEXT NOT NULL)',
     );
     installKeySettlementCandidates(db);
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS api_key_quota_resets(key_id TEXT PRIMARY KEY,owner TEXT NOT NULL,receipt TEXT NOT NULL)',
+    );
     // Those older interruptions already charged their cumulative usage. Only a later delta is new.
     if (!seeded) seedLegacyUsage(store);
   });
@@ -317,13 +321,19 @@ export class KeyUsage {
     this.cache(keyId, { usedRuns, usedTokens });
     this.releaseRun(keyId, runId);
   }
-  reset(keyId: string, owner: string): void {
-    this.assertConfirmed(keyId, owner);
-    this.store
-      .prepare(
-        'INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at) VALUES(?,?,0,0,?) ON CONFLICT(key_id) DO UPDATE SET used_tokens=0,used_runs=0,updated_at=excluded.updated_at',
-      )
-      .run(keyId, owner, Date.now());
-    this.cache(keyId, ZERO);
+  stageReset(keyId: string, owner: string, receipt: string): UsagePublication {
+    return this.stage(keyId, owner, receipt, () => {
+      const result = runSqliteWrite(
+        this.store.prepare(`INSERT INTO api_key_usage(key_id,owner,used_tokens,used_runs,updated_at)
+        VALUES(?,?,0,0,?) ON CONFLICT(key_id) DO UPDATE SET used_tokens=0,used_runs=0,updated_at=excluded.updated_at
+        WHERE api_key_usage.owner=excluded.owner`),
+        keyId,
+        owner,
+        Date.now(),
+      );
+      if (Number(result.changes) !== 1)
+        throw new Fault('persistence_failed', 'Key usage belongs to a different owner.', 500);
+      return () => this.cache(keyId, ZERO);
+    });
   }
 }

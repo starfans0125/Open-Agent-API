@@ -9,6 +9,7 @@ import type { NodeHub } from '../fabric/network.js';
 import { executionLevels, isOwnerWide, keyQuotaSchema } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { assertMayManageKey, assertQuotaWithin } from './key-guard.js';
+import { requestGrant } from './request-grant.js';
 
 /** 审计记录、API 密钥与运行事件回调的管理接口（`/v1/audit`、`/v1/keys`、`/v1/webhooks`）。 */
 export function registerKeyRoutes(
@@ -88,7 +89,7 @@ export function registerKeyRoutes(
       b.connection,
     );
   });
-  app.post('/v1/keys/:id/quota', async (req) => {
+  app.post('/v1/keys/:id/quota', async (req, reply) => {
     const b = z
       .object({
         quota: keyQuotaSchema.nullable().optional(),
@@ -97,9 +98,10 @@ export function registerKeyRoutes(
       .strict()
       .parse(req.body);
     const keyId = (req.params as { id: string }).id;
-    assertMayManageKey(req.principal, keyId, auth.list(req.principal));
-    assertQuotaWithin(req.principal, b.quota);
-    return auth.updateQuota(req.principal, keyId, b.quota ?? undefined, b.reset_usage);
+    const quota = b.quota ?? undefined;
+    return b.reset_usage
+      ? auth.resetQuota(req.principal, keyId, quota, requestGrant(auth, req, reply, 'quota reset'))
+      : auth.updateQuota(req.principal, keyId, quota);
   });
   app.delete('/v1/keys/:id', async (req, reply) => {
     const keyId = (req.params as { id: string }).id;

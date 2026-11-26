@@ -6,10 +6,12 @@ import type { UsagePublication } from '../kernel/types.js';
 import { isWriteUnavailable } from '../store/checkpoint.js';
 import { UnconfirmedRunCommit, type UnconfirmedAdmissionCommit } from '../store/run-creation.js';
 import { withSavepoint } from '../store/savepoint.js';
+import { runSqliteWrite } from '../store/sqlite-write.js';
 import type { Store } from '../store/store.js';
+import { KeyQuotaResets, type StageQuota } from './key-quota-resets.js';
 import type { AccountKeyPolicy } from './key-types.js';
 import type { KeyUsage } from './key-usage.js';
-import { keySettlements, keySettlementsForKey } from './key-settlement-candidates.js';
+import { keySettlements } from './key-settlement-candidates.js';
 
 const RECOVERY_PAGE = 64;
 
@@ -49,12 +51,21 @@ export class KeyAccounting {
   private retrySweep = false;
   private readonly held = new Map<string, HeldSettlement>();
   private readonly admissions = new Map<string, HeldAdmission>();
+  private readonly resets: KeyQuotaResets;
   constructor(
     private store: Store,
     private usage: KeyUsage,
     private accounts: ReadonlyMap<string, string>,
     private platform: () => AccountKeyPolicy | undefined,
-  ) {}
+  ) {
+    this.resets = new KeyQuotaResets(
+      store,
+      usage,
+      (owner, key) => this.assertResettable(owner, key),
+      (owner, key, run, total, status) => this.settle(key, owner, run, total, status),
+      () => this.schedule(5000),
+    );
+  }
 
   checkInterruptedResume(own: Principal, run: Pick<Run, 'id' | 'agentId'>, self: boolean): void {
     if (own.quota?.expiresAt && Date.now() >= own.quota.expiresAt)
@@ -66,11 +77,13 @@ export class KeyAccounting {
       !(own.scopes.includes('invoke') || own.scopes.includes('admin'))
     )
       throw new Fault('scope_denied', "The response's API key no longer grants this agent.", 403);
+    this.assertQuotaWritable(own.keyId);
     if (own.accountId) this.platform()?.checkRun(own.accountId, run.agentId);
     this.usage.checkQuota(own, run.id);
   }
 
   prepareQueuedRecovery(principal: Principal, run: Run, keyId: string): () => void {
+    this.assertQuotaWritable(keyId);
     this.usage.assertConfirmed(keyId);
     if (
       !this.store
@@ -87,6 +100,7 @@ export class KeyAccounting {
 
   stage(keyId: string | undefined, owner: string, run: string, agent?: string) {
     if (!keyId) return;
+    this.assertQuotaWritable(keyId);
     this.requireSettled(keyId, owner);
     const account = this.accounts.get(keyId);
     if (account && agent !== undefined) this.platform()?.beginRun(account, run, agent);
@@ -147,6 +161,7 @@ export class KeyAccounting {
   }
   stageRejoin(keyId: string | undefined, run: string) {
     if (!keyId) return;
+    this.assertQuotaWritable(keyId);
     this.requireSettled(keyId);
     this.usage.assertConfirmed(keyId);
     this.usage.markPending(keyId, run);
@@ -260,9 +275,20 @@ export class KeyAccounting {
           receipt ? { id: receipt, previous } : undefined,
         );
         if (done) {
-          this.store
-            .prepare('DELETE FROM api_key_pending_runs WHERE run_id=? AND owner=? AND key_id=?')
-            .run(run, owner, keyId);
+          const removed = runSqliteWrite(
+            this.store.prepare(
+              'DELETE FROM api_key_pending_runs WHERE run_id=? AND owner=? AND key_id=?',
+            ),
+            run,
+            owner,
+            keyId,
+          );
+          if (old?.pendingKey != null && Number(removed.changes) !== 1)
+            throw new Fault(
+              'persistence_failed',
+              'The run accounting journal was not cleared.',
+              500,
+            );
           if (receipt && old) {
             const counted = previous?.tokens ?? 0;
             ticket = {
@@ -301,7 +327,9 @@ export class KeyAccounting {
     publish!();
   }
   recover(): void {
+    let pendingResets = false;
     try {
+      pendingResets = this.resets.recover();
       this.recoverAdmissions();
       for (let n = Math.min(this.held.size, RECOVERY_PAGE); n > 0; n--) {
         const [key, ticket] = this.held.entries().next().value!;
@@ -343,20 +371,23 @@ export class KeyAccounting {
       this.retrySweep = true;
     }
     this.recoveryAfter = '0';
-    if (this.retrySweep || this.held.size || this.admissions.size) this.schedule(5000);
+    if (this.retrySweep || this.held.size || this.admissions.size || pendingResets)
+      this.schedule(5000);
     else this.warned = false;
     this.retrySweep = false;
   }
-  beforeReset(owner: string, keyId: string): void {
+  assertResettable(owner: string, keyId: string): void {
     this.requireSettled(keyId, owner);
     this.usage.assertConfirmed(keyId, owner);
-    // A delayed pre-reset charge must not appear in the freshly reset totals.
-    for (;;) {
-      const rows = keySettlementsForKey(this.store, owner, keyId, RECOVERY_PAGE);
-      for (const r of rows)
-        this.settle(keyId, owner, String(r.run_id), Number(r.total_tokens), r.status as RunStatus);
-      if (rows.length < RECOVERY_PAGE) return;
-    }
+  }
+  assertQuotaWritable(keyId?: string): void {
+    this.resets.assertIdle(keyId);
+  }
+  resetQuota(owner: string, keyId: string, prepare: () => StageQuota) {
+    return this.resets.reset(owner, keyId, prepare);
+  }
+  stopResets(): void {
+    this.resets.stop();
   }
   private requestSweep() {
     // A newly terminal run may be behind a page cursor while another sweep is already queued.
@@ -378,6 +409,7 @@ export class KeyAccounting {
     }, delay).unref();
   }
   close() {
+    this.stopResets();
     clearTimeout(this.timer);
     this.timer = undefined;
     for (const ticket of this.held.values()) this.store.accountingReadbacks.delete(ticket.run);

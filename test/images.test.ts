@@ -1305,7 +1305,7 @@ test('images: an unconfirmed HTTP admission never discards an input its committe
       1,
     );
     assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 0, usedTokens: 0, activeRuns: 0 });
-    assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
+    assert.throws(() => s.auth.accounting.assertResettable('owner', keyId), {
       code: 'effect_outcome_unknown',
     });
     assert.ok(s.store.accountingReadbacks.has(run!.id));

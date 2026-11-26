@@ -18,6 +18,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   rate_limited: ['This key exceeded its requests-per-minute limit (600 by default).', 'Retry later, or ask the owner to raise this key\'s per-minute limit.'],
   concurrency_limit: ['The owner has too many active requests.', 'Retry after some in-flight requests finish.'],
   admission_busy: ['The gateway could not acquire the run admission writer in time or the wait queue is full.', 'Retry later with the same idempotency key.'],
+  key_quota_busy: ['The API key is undergoing a quota reset, or the reset could not acquire the writer.', 'Retry after the current operation finishes.'],
   upload_busy:['File publication did not obtain the database writer within its wait budget.','Retry the upload later.'],
   file_commit_unconfirmed:['The file publication outcome is unconfirmed.','Inspect the returned file ID before uploading again.'],
   subject_concurrency_limit: ['This caller has reached its limit of unfinished requests.', 'Retry after some in-flight requests finish.'],

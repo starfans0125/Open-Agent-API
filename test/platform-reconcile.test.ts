@@ -184,9 +184,10 @@ for (const mode of ['commit', 'rollback', 'restart'] as const)
         assert.equal(detail.json().error.run_id, id);
         assert.equal(detail.headers['x-should-retry'], 'false');
         if (!rollback)
-          assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
-            code: 'effect_outcome_unknown',
-          });
+          await assert.rejects(
+            s.auth.resetQuota(s.auth.revalidate('Bearer ' + ADMIN), keyId, undefined, () => {}),
+            { code: 'effect_outcome_unknown' },
+          );
         s.auth.accounting.recover();
         assert.deepEqual(s.auth.keyUsage(keyId), { usedRuns: 1, usedTokens: 0, activeRuns: 1 });
         assert.equal(platform.account(accountId).balance, 9);

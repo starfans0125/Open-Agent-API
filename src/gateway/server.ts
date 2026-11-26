@@ -634,6 +634,7 @@ export async function createGateway(
     });
     app.addHook('onReady', async () => auth.accounting.recover());
     app.addHook('preClose', async () => {
+      auth.accounting.stopResets();
       platform?.close();
       cleanupCatalog();
       await kernel.close();

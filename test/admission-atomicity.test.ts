@@ -26,9 +26,12 @@ test('usage reset settles outstanding terminal deltas first and does not restore
       "CREATE TEMP TRIGGER fail_total BEFORE UPDATE OF used_tokens ON api_key_usage BEGIN SELECT RAISE(ABORT,'fixture settlement failure'); END",
     );
     await s.request('POST', '/v1/responses', { model: 'agent/test', input: 'hello' });
-    assert.throws(() => s.auth.updateQuota(p, key, undefined, true), /fixture settlement failure/);
+    await assert.rejects(
+      s.auth.resetQuota(p, key, undefined, () => {}),
+      /fixture settlement failure/,
+    );
     s.store.db.exec('DROP TRIGGER fail_total');
-    s.auth.updateQuota(p, key, undefined, true);
+    await s.auth.resetQuota(p, key, undefined, () => {});
     s.auth.accounting.recover();
     assert.deepEqual(s.auth.keyUsage(key), { usedRuns: 0, usedTokens: 0, activeRuns: 0 });
     assert.equal(s.driver.calls, 1);
@@ -275,10 +278,10 @@ for (const mode of [
         const denied = await invoke();
         assert.equal(denied.statusCode, 409, denied.body);
         assert.equal(denied.json().error.code, 'effect_outcome_unknown');
-        assert.throws(() => s.auth.accounting.beforeReset('owner', keyId), {
+        assert.throws(() => s.auth.accounting.assertResettable('owner', keyId), {
           code: 'effect_outcome_unknown',
         });
-        s.auth.accounting.beforeReset('second', keyId);
+        s.auth.accounting.assertResettable('second', keyId);
         assert.deepEqual(platform.reconcile(), {
           settled: 0,
           interrupted: 0,
