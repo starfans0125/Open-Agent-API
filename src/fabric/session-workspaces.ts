@@ -4,7 +4,12 @@ import type { WorkerConfig } from '../config/config.js';
 import { AbortableWait } from '../core/abortable-wait.js';
 import type { FilePayload, WorkContext } from '../core/contracts.js';
 import { abortError, checkAbort, Fault, relativeName, sha, writePrivate } from '../core/util.js';
-import { missing, verifiedWorkspaceFileStamp, workspaceFileStamp } from './workspace-file.js';
+import {
+  matchesWorkspaceFiles,
+  missing,
+  verifiedWorkspaceFileStamp,
+  workspaceFileStamp,
+} from './workspace-file.js';
 
 type Phase = {
   fingerprint: string;
@@ -146,6 +151,10 @@ export class SessionWorkspaces {
     // A different manifest may change aliases even if its staging eventually fails.
     if (!warm) this.forget(session);
     await mkdir(root, { recursive: true, mode: 0o700 });
+    if (warm && (await matchesWorkspaceFiles(root, warm.stamps))) {
+      this.remember(session, warm);
+      return root;
+    }
     const stamps = new Map<string, string>();
     for (const [name, file] of files) {
       const stamp = warm

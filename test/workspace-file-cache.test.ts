@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +39,8 @@ test('a new worker phase restores missing declared files without rebuilding the 
   const manifest = context([
     file('attached', 'input bytes'),
     file('prior_output', 'artifact bytes', alias),
+    file('companion', 'companion bytes'),
+    file('second_output', 'another artifact', 'outputs/another.txt'),
   ]);
   const run = (name: string) =>
     worker.execute(
@@ -70,11 +72,20 @@ test('a new worker phase restores missing declared files without rebuilding the 
 test('unchanged files require no read handle; a metadata change verifies just that file', async (t) => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'oaa-prepared-witness-'));
   const workspaces = new SessionWorkspaces(config(base));
-  const manifest = context([file('attached', 'first'), file('other', 'second')]);
+  const manifest = context([
+    file('attached', 'first'),
+    file('other', 'second'),
+    file('output', 'third', alias),
+    file('output2', 'fourth', 'outputs/second.txt'),
+  ]);
   const fs = createRequire(import.meta.url)(
     'node:fs/promises',
   ) as typeof import('node:fs/promises');
   const original = fs.open;
+  const realpath = fs.realpath;
+  const mkdir = fs.mkdir;
+  let roots = 0;
+  let creates = 0;
   const reads: string[] = [];
   const mocked = t.mock.method(fs, 'open', (...args: Parameters<typeof original>) => {
     const [target, flags] = args;
@@ -82,13 +93,24 @@ test('unchanged files require no read handle; a metadata change verifies just th
       reads.push(String(target));
     return original(...args);
   });
+  const resolved = t.mock.method(fs, 'realpath', (...args: Parameters<typeof realpath>) => {
+    roots++;
+    return realpath(...args);
+  });
+  const made = t.mock.method(fs, 'mkdir', (...args: Parameters<typeof mkdir>) => {
+    creates++;
+    return mkdir(...args);
+  });
   syncBuiltinESMExports();
   const activate = () => workspaces.use(manifest, signal(), async (root) => root);
   try {
     const root = await activate();
     reads.length = 0;
+    roots = creates = 0;
     assert.equal(await activate(), root);
     assert.deepEqual(reads, []);
+    assert.equal(roots, 2, 'resolve the root once, then recheck it');
+    assert.equal(creates, 1, 'do not repeat root preparation for each path');
     const touched = path.join(root, inputPath);
     await utimes(touched, new Date(), new Date('2020-01-01T00:00:00Z'));
     await activate();
@@ -101,7 +123,71 @@ test('unchanged files require no read handle; a metadata change verifies just th
     assert.deepEqual(reads, []);
   } finally {
     mocked.mock.restore();
+    resolved.mock.restore();
+    made.mock.restore();
     syncBuiltinESMExports();
+    await workspaces.close();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+const batchFiles = () =>
+  Array.from({ length: 4 }, (_, i) =>
+    file(`output_${i}`, `fixture-${i}`, `outputs/nested/note-${i}.txt`),
+  );
+
+test('a parent replaced after the batch has seen its final leaf invalidates the shared observation', async (t) => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'oaa-prepared-parent-change-'));
+  const workspaces = new SessionWorkspaces(config(base));
+  const manifest = context(batchFiles());
+  const fs = createRequire(import.meta.url)(
+    'node:fs/promises',
+  ) as typeof import('node:fs/promises');
+  const stat = fs.lstat;
+  let changed = false;
+  const root = await workspaces.use(manifest, signal(), async (root) => root);
+  const directory = path.join(root, 'outputs', 'nested');
+  const mocked = t.mock.method(fs, 'lstat', async (...args: Parameters<typeof stat>) => {
+    const observed = await stat(...args);
+    if (!changed && String(args[0]).endsWith(path.join('outputs', 'nested', 'note-3.txt'))) {
+      changed = true;
+      await rename(directory, directory + '-saved');
+      await mkdir(directory);
+      await writeFile(path.join(directory, 'note-0.txt'), 'new local bytes');
+    }
+    return observed;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      workspaces.use(manifest, signal(), async () => assert.fail('old directory snapshot passed')),
+      { code: 'file_integrity' },
+    );
+    assert.equal(changed, true);
+    assert.equal(await readFile(path.join(directory, 'note-0.txt'), 'utf8'), 'new local bytes');
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await workspaces.close();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('batched metadata checks do not follow a symbolic parent even to matching fixture files', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'oaa-prepared-link-parent-'));
+  const workspaces = new SessionWorkspaces(config(base));
+  const manifest = context(batchFiles());
+  try {
+    const root = await workspaces.use(manifest, signal(), async (root) => root);
+    const directory = path.join(root, 'outputs', 'nested');
+    const saved = path.join(base, 'outside-session');
+    await rename(directory, saved);
+    await symlink(saved, directory, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(
+      workspaces.use(manifest, signal(), async () => assert.fail('linked parent passed')),
+      { code: 'invalid_path' },
+    );
+  } finally {
     await workspaces.close();
     await rm(base, { recursive: true, force: true });
   }
