@@ -24,7 +24,7 @@ import { JsonSchemas } from '../core/schemas.js';
 import { AbortableWait } from '../core/abortable-wait.js';
 import { findStepApproval, pendingApprovalIds } from '../store/approval-rows.js';
 import { ApprovalSuspension } from '../core/suspension.js';
-import { Fault, boundedJson, checkAbort, id } from '../core/util.js';
+import { Fault, checkAbort, id } from '../core/util.js';
 import type { Approval, Store } from '../store/store.js';
 import type { ClientResult } from '../store/caller-returns.js';
 import type { UploadGuard } from '../store/file-writer.js';
@@ -36,6 +36,8 @@ export { abandonCallerTool } from './caller-abandonment.js';
 import { assertClientToolsSupported, requestedClientToolsMode } from './harness.js';
 import type { Invocation } from './invocation.js';
 import { stepIdFor } from './run-state.js';
+import { CallerOutput } from './tool-message.js';
+export { CallerOutput, toolMessageContent } from './tool-message.js';
 
 const schemas = new JsonSchemas();
 const CLIENT_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -159,28 +161,6 @@ export function withClientBindings(
     agent: { ...agent, tools: [...agent.tools, ...bindings] },
     toolNames: [...(bridge.boundary === 'client' ? [] : toolNames), ...bindings.map((b) => b.name)],
   };
-}
-
-/**
- * 调用方回传的结果（字符串）。写回对话时：能解析成 JSON 对象或数组就按解析后的值写回，否则按
- * 原字符串写回、不加引号。只用于调用方工具；已发布工具的结果照旧经 `boundedJson`。
- */
-export class CallerOutput {
-  constructor(readonly output: unknown) {}
-}
-/** 工具阶段把结果写回对话：调用方结果按上面的规则，其余照旧 `boundedJson`。 */
-export function toolMessageContent(value: unknown): string {
-  if (!(value instanceof CallerOutput)) return boundedJson(value);
-  const output = value.output;
-  if (typeof output !== 'string') return boundedJson(output);
-  try {
-    const parsed: unknown = JSON.parse(output);
-    if (parsed && typeof parsed === 'object') return boundedJson(parsed);
-  } catch {
-    // 不是 JSON：按原字符串写回。
-  }
-  boundedJson(output); // 同样的大小上限
-  return output;
 }
 
 const timeoutFault = () =>

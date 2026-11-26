@@ -115,6 +115,51 @@ test('bridge: single call parks, returns tool_calls, and the same run continues'
   }
 });
 
+test('bridge: an oversized normalized result neither appends a partial batch nor starts a model turn', async () => {
+  const s = await setup(
+    new FixtureModel((_agent, messages) =>
+      toolResults(messages).length
+        ? { text: 'done' }
+        : {
+            calls: [
+              { id: 'first', name: 'lint', arguments: {} },
+              { id: 'second', name: 'edit_file', arguments: { path: 'a.ts' } },
+            ],
+          },
+    ),
+    { approvalTimeoutMs: 30_000 },
+  );
+  try {
+    publish(s);
+    const first = await chat(s, { messages: [USER], tools: [EDIT, LINT] });
+    assert.equal(first.statusCode, 200);
+    const runId = String(first.headers['x-run-id']);
+    const calls: { id: string; function: { name: string } }[] =
+      first.json().choices[0].message.tool_calls;
+    const firstId = calls.find((c) => c.function.name === 'lint')?.id;
+    const secondId = calls.find((c) => c.function.name === 'edit-file')?.id;
+    assert.ok(firstId && secondId);
+    const content = '[' + Array(50_000).fill('1e20').join(',') + ']';
+    // Exercise the kernel handoff directly; a single Chat text part has a smaller input limit.
+    const result = await s.kernel.resolveClientTools(s.auth.authenticate('Bearer ' + token), [
+      { call_id: firstId, output: 'first result' },
+      { call_id: secondId, output: content },
+    ]);
+    assert.ok(result);
+    await waitFor(() => ['failed', 'completed', 'incomplete'].includes(s.store.run(runId).status));
+    const run = s.store.run(runId);
+    assert.equal(run.error?.code, 'payload_too_large');
+    assert.equal(s.driver.calls, 1);
+    assert.deepEqual(toolResults(run.checkpoint.messages), []);
+    assert.deepEqual(
+      s.store.steps(runId).map((step) => step.status),
+      ['completed', 'completed'],
+    );
+  } finally {
+    await s.cleanup();
+  }
+});
+
 test('bridge: failure on the second result rolls back the entire submitted batch and its cursor', async () => {
   const s = await setup(
     new FixtureModel((_a, m) =>

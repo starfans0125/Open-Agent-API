@@ -1,4 +1,5 @@
 import { types } from 'node:util';
+import { JsonByteBudget } from '../core/bounded-json.js';
 import { Fault } from '../core/util.js';
 import { LIMITS } from '../core/limits.js';
 
@@ -81,19 +82,9 @@ export class CollectionBudget {
   }
 }
 
-export class TextBudget {
-  constructor(
-    private remaining: number,
-    private readonly message: string,
-  ) {}
-
-  check(bytes: number): void {
-    if (bytes > this.remaining) throw new Fault('expression_budget_exceeded', this.message);
-  }
-
-  charge(bytes: number): void {
-    this.check(bytes);
-    this.remaining -= bytes;
+export class TextBudget extends JsonByteBudget {
+  constructor(remaining: number, message: string) {
+    super(remaining, () => new Fault('expression_budget_exceeded', message));
   }
 
   chargeText(text: string): void {

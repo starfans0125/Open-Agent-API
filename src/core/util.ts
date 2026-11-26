@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { TOOL_RESULT_JSON_BYTES } from './limits.js';
 import { resolveWindowsCommand } from './which.js';
 import { restrictToOwner } from './win-acl.js';
 import { windowsUnsafeSegment } from './win-path.js';
@@ -176,10 +177,11 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', abort, { once: true });
   });
 }
-export function boundedJson(value: unknown, limit = 1_048_576): string {
+export const payloadTooLarge = () =>
+  new Fault('payload_too_large', 'Payload exceeds the configured byte limit.', 413);
+export function boundedJson(value: unknown, limit = TOOL_RESULT_JSON_BYTES): string {
   const result = JSON.stringify(value);
-  if (Buffer.byteLength(result) > limit)
-    throw new Fault('payload_too_large', 'Payload exceeds the configured byte limit.', 413);
+  if (Buffer.byteLength(result) > limit) throw payloadTooLarge();
   return result;
 }
 export function relativeName(name: string): string {

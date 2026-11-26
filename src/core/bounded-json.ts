@@ -1,0 +1,96 @@
+import { types } from 'node:util';
+
+export class JsonByteBudget {
+  constructor(
+    protected remaining: number,
+    private readonly exceeded: () => Error,
+  ) {}
+
+  check(bytes: number): void {
+    if (bytes > this.remaining) throw this.exceeded();
+  }
+
+  charge(bytes: number): void {
+    this.check(bytes);
+    this.remaining -= bytes;
+  }
+}
+
+const isRawJSON = (
+  JSON as JSON & {
+    isRawJSON?: (value: unknown) => value is { rawJSON: string };
+  }
+).isRawJSON;
+const needsEncoding = /["\\\u0000-\u001f\u0080-\uffff]/;
+
+export const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+export const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+export function chargeQuoted(text: string, budget: JsonByteBudget): void {
+  budget.charge(text.length + 2);
+  if (!needsEncoding.test(text)) return;
+  for (let from = 0; from < text.length;) {
+    let to = Math.min(text.length, from + 4096);
+    if (
+      to < text.length &&
+      isHighSurrogate(text.charCodeAt(to - 1)) &&
+      isLowSurrogate(text.charCodeAt(to))
+    )
+      to--;
+    const part = text.slice(from, to);
+    // The UTF-16 units and quotes are reserved; only charge extra UTF-8 or escape bytes.
+    if (part.length === text.length || needsEncoding.test(part))
+      budget.charge(Buffer.byteLength(JSON.stringify(part)) - 2 - part.length);
+    from = to;
+  }
+}
+
+function unbox(value: unknown): unknown {
+  if (!types.isBoxedPrimitive(value)) return value;
+  if (types.isStringObject(value)) return String(value);
+  if (types.isNumberObject(value)) return +value;
+  if (types.isBooleanObject(value)) return Boolean.prototype.valueOf.call(value);
+  if (types.isBigIntObject(value)) return BigInt.prototype.valueOf.call(value);
+  return value;
+}
+
+export function stringifyBounded(value: unknown, budget: JsonByteBudget): string | undefined {
+  const emitted = new WeakSet<object>();
+  let root = true;
+  // The replacer charges the native serializer before it emits each property or element.
+  return JSON.stringify(value, function (this: object, key, member: unknown) {
+    const parentIsArray = Array.isArray(this);
+    const omitted =
+      member === undefined || typeof member === 'symbol' || typeof member === 'function';
+    const isRoot = root;
+    root = false;
+    if (omitted && !parentIsArray) return member;
+    if (!isRoot) {
+      if (emitted.has(this)) budget.charge(1);
+      emitted.add(this);
+      if (!parentIsArray) {
+        chargeQuoted(key, budget);
+        budget.charge(1);
+      }
+    }
+    if (member !== null && typeof member === 'object' && isRawJSON?.(member)) {
+      const raw = member.rawJSON;
+      budget.check(raw.length);
+      budget.charge(Buffer.byteLength(raw));
+      return member;
+    }
+    const scalar = member !== null && typeof member === 'object' ? unbox(member) : member;
+    if (omitted)
+      budget.charge(4); // Empty array slots serialize as null.
+    else if (typeof scalar === 'string') chargeQuoted(scalar, budget);
+    else if (scalar && typeof scalar === 'object') {
+      budget.charge(2);
+      emitted.delete(scalar); // A reused object has its own comma count each time it is visited.
+    } else if (typeof scalar === 'number')
+      budget.charge(Number.isFinite(scalar) ? String(scalar).length : 4);
+    else if (scalar === null || typeof scalar === 'boolean')
+      budget.charge(scalar === false ? 5 : 4);
+    // The native serializer rejects bigint. Return the converted scalar so hooks never run twice.
+    return scalar;
+  });
+}

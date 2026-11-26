@@ -1,6 +1,13 @@
 /** 工具阶段：执行模型要求的工具调用（含图、工作流、委托与内置记忆工具），结果写回对话。 */
 import { runSandboxed } from '../core/contracts.js';
-import type { AgentBundle, Run, ToolBinding, ToolCall, ToolResult } from '../core/contracts.js';
+import type {
+  AgentBundle,
+  ModelMessage,
+  Run,
+  ToolBinding,
+  ToolCall,
+  ToolResult,
+} from '../core/contracts.js';
 import {
   executeGraph,
   graphToolEffects,
@@ -93,16 +100,21 @@ export async function runToolPhase(
   await Promise.all(Array.from({ length: Math.min(limit, calls.length) }, drive));
   const settled = outcomes.filter((outcome) => outcome !== undefined);
   const approvals = collectSuspensions(settled);
-  const results = settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []));
   checkAbort(signal);
   if (yielding) throw new SchedulingSuspension(approvals);
   if (approvals.length) throw new ApprovalSuspension(approvals);
-  for (const r of results)
-    run.checkpoint.messages.push({
+  // A later encoding failure must not leave only the first tool replies in the checkpoint.
+  const messages: ModelMessage[] = [];
+  for (const outcome of settled) {
+    if (outcome.status !== 'fulfilled') continue;
+    const { call, value } = outcome.value;
+    messages.push({
       role: 'tool',
-      tool_call_id: r.call.id,
-      content: clientTools.toolMessageContent(r.value),
+      tool_call_id: call.id,
+      content: clientTools.toolMessageContent(value),
     });
+  }
+  for (const message of messages) run.checkpoint.messages.push(message);
   run.checkpoint.pending = [];
   run.checkpoint.phase = 'model';
   rt.store.save(run);

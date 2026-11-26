@@ -5,6 +5,8 @@
  * 报错文案仍写在各自的抛出处，须与这里的数值一致（例如上下文上限的文案写的是 2 MB（2,000,000 字节））。
  */
 export const ACTION_PREVIEW_BYTES = 8000;
+/** Encoded UTF-8 bytes for one kernel tool result written back to the model. */
+export const TOOL_RESULT_JSON_BYTES = 1_048_576;
 
 export const LIMITS = {
   /** 每个 owner 同时未完成的请求数（kernel：超出报 concurrency_limit）。 */
