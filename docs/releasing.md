@@ -6,6 +6,8 @@ This document explains how to release a version, how local development packaging
 
 ## Cut a release
 
+Starting with `v0.0.73`, ship a patch after every ten completed, verified improvement rounds on the public main branch. A round can include multiple commits; packaging-only commits and CI reruns do not count. Run the platform checks for the tag before publishing.
+
 1. **Bump the version** (4 places, all set to the same new version):
    - `version` in `package.json`
    - `version` at the top of `package-lock.json` and `packages[""].version` (2 places)

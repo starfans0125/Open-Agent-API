@@ -14,7 +14,9 @@ const { withTimeout, waitForProcessExit } = lifecycle;
 const require = createRequire(import.meta.url),
   here = path.dirname(fileURLToPath(import.meta.url)),
   root = path.resolve(here, '../..');
-const { values } = parseArgs({ options: { executable: { type: 'string' } } });
+const { values } = parseArgs({
+  options: { executable: { type: 'string' }, 'expect-version': { type: 'string' } },
+});
 if (values.executable && !path.isAbsolute(values.executable))
   throw Error('The packaged desktop executable must be an absolute path.');
 const data = await fs.mkdtemp(path.join(os.tmpdir(), 'oaa-desktop-smoke-'));
@@ -29,6 +31,8 @@ try {
     timeout: 30000,
   });
   const window = await application.firstWindow({ timeout: 20000 });
+  if (values.executable)
+    assert.equal(await application.evaluate(({ app }) => app.isPackaged), true);
   desktopPid = await application.evaluate(() => process.pid);
   window.setDefaultTimeout(10000);
   await window.waitForFunction(() => !!sessionStorage.getItem('oaa-token'));
@@ -108,19 +112,20 @@ try {
   void closing.catch(() => {});
   await waitForProcessExit(desktopPid);
   console.log('[desktop-smoke] Desktop process exited.');
+  const health = await (
+    await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(5000) })
+  ).json();
   assert.equal(
-    (
-      await (
-        await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(5000) })
-      ).json()
-    ).protocol,
+    health.protocol,
     'oaa/1',
     'Quitting the desktop must not stop its accepted gateway work.',
   );
+  if (values['expect-version']) assert.equal(health.version, values['expect-version']);
   const report = {
     platform: process.platform,
     arch: process.arch,
     packaged: !!values.executable,
+    gatewayVersion: health.version,
     automaticConnection: true,
     firstRunSeeded: true,
     noPersistentTokenLeak: true,

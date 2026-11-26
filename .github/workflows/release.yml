@@ -233,6 +233,7 @@ jobs:
           file "${res}/node/bin/node" "${mnt}/Open Agent API.app/Contents/MacOS/OpenAgentAPI"
           codesign --verify --deep --strict "${mnt}/Open Agent API.app"
           "${res}/node/bin/node" scripts/smoke-release.mjs --launcher "${res}/oaa" --expect-version "$VERSION" --app-dir "${res}/gateway"
+          node desktop/cross-platform/smoke.mjs --executable "${mnt}/Open Agent API.app/Contents/MacOS/OpenAgentAPI" --expect-version "$VERSION"
 
       - name: 烟雾测试（Linux：解压到含空格与中文的路径，用包内 Node 运行 CLI 与网关，再把 install.sh 当本地安装源试一遍）
         if: matrix.platform == 'linux'
@@ -250,6 +251,7 @@ jobs:
           test ! -e "${bundle}/app/node_modules/typescript"
           file "${bundle}/runtime/bin/node"
           "${bundle}/runtime/bin/node" scripts/smoke-release.mjs --launcher "${bundle}/oaa" --expect-version "$VERSION" --app-dir "${bundle}/app"
+          xvfb-run -a node desktop/cross-platform/smoke.mjs --executable "${bundle}/desktop/open-agent-api" --expect-version "$VERSION"
           # install.sh：把 release/linux 当作「发布页」安装到临时前缀，启动一次，再卸载。
           sh -n scripts/install.sh
           prefix="${RUNNER_TEMP}/安装 前缀"
@@ -274,6 +276,8 @@ jobs:
           if (Test-Path -LiteralPath (Join-Path $bundle "app\node_modules\@anthropic-ai\claude-agent-sdk")) { throw "不应带 claude-agent-sdk" }
           & $node scripts/smoke-release.mjs --launcher (Join-Path $bundle "oaa.cmd") --expect-version $env:VERSION --app-dir (Join-Path $bundle "app")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node desktop/cross-platform/smoke.mjs --executable (Join-Path $bundle "desktop\open-agent-api.exe") --expect-version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 只检查打包脚本自己写出的 3 个 .ps1（在 ASCII 路径的组装目录里，不依赖脚本里写中文），
       # 不递归进 app\node_modules：第三方包里的 .ps1 与本项目无关。
@@ -295,6 +299,14 @@ jobs:
             else { Write-Host "syntax ok: $($f.Name)" }
           }
           if ($bad) { exit 1 }
+
+      - name: Archive packaged desktop test receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaged-ui-${{ matrix.platform }}-${{ matrix.arch }}
+          path: output/desktop-smoke-*/result.json
+          if-no-files-found: error
+          retention-days: 7
 
       # 只上传安装包；SHA256SUMS 由最后的 release 作业统一重新生成（三个平台各有一个同名文件，
       # 合并下载时会互相覆盖）。

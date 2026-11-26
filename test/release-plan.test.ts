@@ -435,7 +435,19 @@ test('发布矩阵：字段齐全、被引用的字段都存在、与打包脚�
     assert.ok(plan[arches].includes(arch));
   }
   // 上传的产物名要能被汇总作业的 pattern 命中；两边同一份前缀。
-  const upload = build.steps.find((st: any) => /upload-artifact@/.test(st.uses ?? ''));
+  const uploads = build.steps.filter((st: any) => /upload-artifact@/.test(st.uses ?? ''));
+  const upload = uploads.find((st: any) => st.with.name.startsWith('oaa-'));
+  const receipt = uploads.find((st: any) => st.with.name.startsWith('packaged-ui-'));
+  assert.equal(receipt.with.path, 'output/desktop-smoke-*/result.json');
+  assert.equal(receipt.with['if-no-files-found'], 'error');
+  for (const platform of new Set(include.map((row) => row.platform))) {
+    const step = build.steps.find(
+      (st: any) =>
+        st.if === `matrix.platform == '${platform}'` &&
+        st.run?.includes('desktop/cross-platform/smoke.mjs'),
+    );
+    assert.match(step?.run ?? '', /smoke\.mjs --executable .+ --expect-version/, platform);
+  }
   const download = wf.jobs.release.steps.find((st: any) =>
     /download-artifact@/.test(st.uses ?? ''),
   );

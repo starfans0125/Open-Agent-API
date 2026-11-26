@@ -4,6 +4,13 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.73 (2026-11-26)
+
+- The kernel rejects tool replies that cannot fit the model conversation before saving the batch. Completed steps keep their records. An oversized normalized result is no longer retried as plain text, and a failed batch never appends only some replies.
+- OAA-Lang supports bounded array indexing and field selection. Collection scans, independent reference copies, template expansion and `json()` are limited; a `foreach` validates all selected arguments before its first tool dispatch.
+- Workspace attachments and worker reconnects now verify availability before reuse. Large event replays, retention and accounting recovery operate in bounded batches, keeping unrelated requests responsive.
+- This desktop and gateway release includes the bundled EverythingACP 0.4.0 conversion core, explicit ACP model restoration and scoped, version-pinned skill resources. The separately versioned MCPB preview is not replaced.
+
 - Cancellation retains valid usage from the matching ACP prompt response received within the existing grace period, without treating the interrupted run as successful.
 - The stdio MCP bridge supports both the legacy initialization handshake and `2026-07-28` discovery, without changing gateway credential scopes.
 - Interrupted planning turns on generic adapters and their delegated steps now require reconciliation when effects are unconfirmed. Confirmed planning results are still reused.
