@@ -44,6 +44,7 @@ export const GATEWAY_FEATURES = [
   'webhooks-v1',
   'workflow-output-v1',
   'foreach-where-v1',
+  'graph-array-index-v1',
 ].sort();
 
 export const buildEndpointDirectory = (baseUrl: string) => {

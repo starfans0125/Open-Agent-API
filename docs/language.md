@@ -314,6 +314,7 @@ agent "agent/step-block" {
   - A string containing `{{...}}` is a template, for example `"{{$input.prefix}}:{{doc.title}}"`; to write ordinary text that contains `{{`, use `literal("...")` (it accepts only a string).
   - An explicit JSON descriptor `{ "$ref": "doc#/text", "$default": "none" }` is kept as is and is no longer parsed as shorthand.
   - In `$(input.limit ?? 10)`, use 10 only when the field is missing or null. The operator returns the value itself, preserving 0, false and empty strings, and does not evaluate an unused default. Both operands are still checked at compile time. It binds below `||` and above `? :`; parenthesize mixed expressions for readability. Older runtimes need an upgrade before using this syntax.
+  - `$(input.rows[input.pick] ?? "missing")` selects one array element using a computed zero-based index. Only non-negative safe integers are accepted; an invalid or out-of-range index, a missing element, or a non-array target yields `null`. It does not look up object properties or coerce numeric strings. Subscripts bind before arithmetic and can be chained for nested arrays. Require `graph-array-index-v1` in `GET /health` and upgrade any workers that install such bundles.
 
 ```oaa
 agent "agent/values" {

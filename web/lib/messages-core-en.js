@@ -167,6 +167,7 @@ export const en = {
   'feature.webhooks-v1': 'Run-event webhooks',
   'feature.workflow-output-v1': 'Workflow result projection',
   'feature.foreach-where-v1': 'Per-item workflow filters',
+  'feature.graph-array-index-v1': 'Computed array indexing',
   'html.nav.console': 'Console navigation',
   'html.nav.workspace': 'Workspace',
   'html.brand.overview': 'Open Agent API overview',
