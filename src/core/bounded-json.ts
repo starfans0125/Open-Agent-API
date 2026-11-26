@@ -6,6 +6,10 @@ export class JsonByteBudget {
     private readonly exceeded: () => Error,
   ) {}
 
+  get remainingBytes(): number {
+    return this.remaining;
+  }
+
   check(bytes: number): void {
     if (bytes > this.remaining) throw this.exceeded();
   }
@@ -26,9 +30,21 @@ const needsEncoding = /["\\\u0000-\u001f\u0080-\uffff]/;
 export const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 export const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
-export function chargeQuoted(text: string, budget: JsonByteBudget): void {
+/** When a sink is supplied, emit only checked fragments of the native quoted representation. */
+export function chargeQuoted(
+  text: string,
+  budget: JsonByteBudget,
+  emit?: (fragment: string) => void,
+): void {
   budget.charge(text.length + 2);
-  if (!needsEncoding.test(text)) return;
+  if (emit && (text.length <= 4096 || 5 * text.length <= budget.remainingBytes)) {
+    const encoded = JSON.stringify(text);
+    budget.charge(Buffer.byteLength(encoded) - 2 - text.length);
+    emit(encoded);
+    return;
+  }
+  if (!emit && !needsEncoding.test(text)) return;
+  emit?.('"');
   for (let from = 0; from < text.length;) {
     let to = Math.min(text.length, from + 4096);
     if (
@@ -39,10 +55,14 @@ export function chargeQuoted(text: string, budget: JsonByteBudget): void {
       to--;
     const part = text.slice(from, to);
     // The UTF-16 units and quotes are reserved; only charge extra UTF-8 or escape bytes.
-    if (part.length === text.length || needsEncoding.test(part))
-      budget.charge(Buffer.byteLength(JSON.stringify(part)) - 2 - part.length);
+    if (emit || part.length === text.length || needsEncoding.test(part)) {
+      const encoded = JSON.stringify(part);
+      budget.charge(Buffer.byteLength(encoded) - 2 - part.length);
+      emit?.(encoded.slice(1, -1));
+    }
     from = to;
   }
+  emit?.('"');
 }
 
 function unbox(value: unknown): unknown {

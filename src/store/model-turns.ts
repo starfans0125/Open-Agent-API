@@ -6,7 +6,13 @@ import {
   type CheckpointSource,
 } from './run-checkpoints.js';
 
-export type ModelPermit = { verify: () => undefined; dispatched: () => void };
+export type ModelContextWitness = Readonly<{ bytes: number; digest: string }>;
+export type ModelPermit = Readonly<{
+  admittedContext: ModelContextWitness;
+  verify: () => undefined;
+  dispatched: () => void;
+  rejectChangedRequest: () => void;
+}>;
 function inputOf(saved: string) {
   const run = JSON.parse(saved) as Run;
   run.updatedAt = 0;
@@ -23,6 +29,23 @@ export class ModelTurns {
   release(run: Run) {
     this.sent.delete(run);
   }
+  private protectRejectedContext(live: Run, source: CheckpointSource) {
+    if (this.checkpoints.sourceOf(live) !== source || runCheckpointScope(live) !== source.scope)
+      throw this.checkpoints.detached(live);
+    this.checkpoints.protectTerminal(
+      live,
+      'model',
+      () =>
+        this.checkpoints.sourceOf(live) === source &&
+        runCheckpointScope(live) === source.scope &&
+        source.matches(),
+    );
+    // Reject from the confirmed conversation, not from mutable input that just failed its check.
+    const confirmed = (JSON.parse(source.saved) as Run).checkpoint;
+    live.checkpoint.messages = confirmed.messages;
+    if (confirmed.modelInstructions === undefined) delete live.checkpoint.modelInstructions;
+    else live.checkpoint.modelInstructions = confirmed.modelInstructions;
+  }
   async prepare(
     live: Run,
     mark: ModelMark,
@@ -30,6 +53,7 @@ export class ModelTurns {
     limit: number,
     events: EventInput[],
     signal: AbortSignal,
+    admit: () => ModelContextWitness,
   ): Promise<ModelPermit> {
     const source = this.checkpoints.sourceOf(live),
       last = live.checkpoint.marks?.at(-1);
@@ -42,6 +66,16 @@ export class ModelTurns {
       !mark.receipt
     )
       throw this.checkpoints.detached(live);
+    const guard = this.checkpoints.guard(live, signal);
+    guard();
+    let admittedContext: ModelContextWitness;
+    try {
+      admittedContext = Object.freeze(admit());
+    } catch (error) {
+      // No attempt was written: the terminal rejection must still belong to this exact source.
+      this.protectRejectedContext(live, source);
+      throw error;
+    }
     const next = {
       ...live,
       checkpoint: {
@@ -50,13 +84,13 @@ export class ModelTurns {
         marks: [...(live.checkpoint.marks ?? []), mark].slice(-limit),
       },
     };
-    const guard = this.checkpoints.guard(live, signal);
     const proof = await this.checkpoints.model(live, next, source, events, { guard, signal });
     guard();
     const prepared = this.checkpoints.sourceOf(live);
     if (!prepared || prepared.mark !== mark.receipt) throw this.checkpoints.detached(live);
     const ticket = {
       permit: {
+        admittedContext,
         verify: (): undefined => {
           guard();
           if (ticket.verified || this.sent.get(live) !== ticket || !proof())
@@ -66,6 +100,10 @@ export class ModelTurns {
         dispatched: () => {
           if (ticket.verified && this.sent.get(live) === ticket) ticket.sent = true;
         },
+        rejectChangedRequest: () => {
+          if (this.sent.get(live) !== ticket) throw this.checkpoints.detached(live);
+          this.protectRejectedContext(live, prepared);
+        },
       },
       receipt: mark.receipt,
       source: prepared,
@@ -73,7 +111,7 @@ export class ModelTurns {
       verified: false,
     };
     this.sent.set(live, ticket);
-    return ticket.permit;
+    return Object.freeze(ticket.permit);
   }
   async finish(live: Run, permit: ModelPermit, events: EventInput[], project: (next: Run) => void) {
     const source = this.checkpoints.sourceOf(live),

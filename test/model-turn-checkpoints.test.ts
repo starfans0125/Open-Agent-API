@@ -15,6 +15,8 @@ const io = () =>
 
 for (const mode of [
   'prompt',
+  'long-prompt',
+  'shared-prompt',
   'route',
   'credential',
   'file',
@@ -25,7 +27,8 @@ for (const mode of [
   test('the actual model handoff matches its prepared request: ' + mode, async (t) => {
     const { s, post, handed, turns } = await fixture(t),
       execute = s.hub.execute.bind(s.hub);
-    let id = '';
+    let id = '',
+      tailReads = 0;
     t.mock.method(s.hub, 'execute', (...args: Parameters<typeof execute>) => {
       const work = args[0],
         original = args[4]?.onStart;
@@ -39,6 +42,21 @@ for (const mode of [
           onStart: async (node, fence) => {
             await original(node, fence);
             if (mode === 'prompt') work.messages = [{ role: 'user', content: 'different fixture' }];
+            if (mode === 'long-prompt')
+              work.messages = [
+                {
+                  role: 'user',
+                  content: 'x'.repeat(16_384),
+                  providerItems: [
+                    {
+                      get tail() {
+                        tailReads++;
+                        return 1;
+                      },
+                    },
+                  ],
+                },
+              ];
             if (mode === 'route') work.agent = { ...work.agent, model: 'other' };
             if (mode === 'credential') work.credential = { apiKey: 'fixture-only' };
             if (mode === 'file')
@@ -48,6 +66,11 @@ for (const mode of [
             if (mode === 'cancel')
               fence.verifyAtHandoff(() => {
                 void s.kernel.cancel(principal, id);
+              });
+            if (mode === 'shared-prompt')
+              fence.verifyAtHandoff(() => {
+                work.messages[1]!.content = 'not the committed fixture';
+                return undefined;
               });
             if (mode === 'replaced')
               s.store.db
@@ -64,6 +87,7 @@ for (const mode of [
       body = await response.json();
     assert.ok(id);
     assert.equal(handed(), 0);
+    assert.equal(tailReads, 0, 'a changed prompt stops at its originally admitted size');
     assert.equal(turns.length, 0);
     const saved = s.store.run(id);
     assert.equal(saved.checkpoint.marks!.at(-1)!.dispatched, undefined);
@@ -79,8 +103,57 @@ for (const mode of [
     } else {
       assert.equal(saved.status, mode === 'cancel' ? 'cancelled' : 'failed');
       assert.equal(saved.metadata['oaa.usage_complete'], undefined);
+      if (mode === 'shared-prompt') {
+        assert.equal(saved.error?.code, 'persistence_failed');
+        assert.ok(saved.checkpoint.messages.some((m) => m.content.includes(payload.input)));
+        assert.ok(
+          !saved.checkpoint.messages.some((m) => m.content.includes('not the committed fixture')),
+        );
+      }
     }
   });
+
+test('an oversized uncommitted input is not written back with its admission failure', async (t) => {
+  const { s, post, handed } = await fixture(t);
+  const prepare = s.store.modelTurns.prepare.bind(s.store.modelTurns);
+  let id = '';
+  t.mock.method(s.store.modelTurns, 'prepare', (...args: Parameters<typeof prepare>) => {
+    id = args[0].id;
+    args[0].checkpoint.messages = [{ role: 'user', content: 'x'.repeat(2_000_001) }];
+    return prepare(...args);
+  });
+  const res = await post();
+  await res.arrayBuffer();
+  const saved = s.store.run(id);
+  assert.equal(saved.error?.code, 'context_limit');
+  assert.equal(handed(), 0);
+  assert.equal(saved.checkpoint.marks?.length ?? 0, 0);
+  assert.ok(saved.checkpoint.messages.some((m) => m.content.includes(payload.input)));
+});
+
+test('a changed live conversation after preparation cannot replace the committed prompt', async (t) => {
+  const { s, post, handed } = await fixture(t);
+  const prepare = s.store.modelTurns.prepare.bind(s.store.modelTurns);
+  let id = '';
+  t.mock.method(s.store.modelTurns, 'prepare', async (...args: Parameters<typeof prepare>) => {
+    const ticket = await prepare(...args);
+    id = args[0].id;
+    args[0].checkpoint.messages = [{ role: 'user', content: 'not the committed fixture' }];
+    return ticket;
+  });
+  const res = await post();
+  await res.arrayBuffer();
+  assert.equal(handed(), 0);
+  const saved = s.store.run(id);
+  assert.equal(res.status, 409);
+  assert.equal(saved.status, 'in_progress');
+  assert.equal(s.store.terminalPublications.issue(id)?.boundary, 'model');
+  assert.ok(
+    !saved.checkpoint.messages.some((m) => m.content.includes('not the committed fixture')),
+  );
+  assert.ok(saved.checkpoint.messages.some((m) => m.content.includes(payload.input)));
+  assert.equal(saved.checkpoint.marks?.at(-1)?.dispatched, undefined);
+});
 
 for (const window of ['before-write', 'after-commit'] as const)
   test('a returned model answer may not advance a superseded run: ' + window, async (t) => {

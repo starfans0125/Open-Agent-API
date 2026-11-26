@@ -11,7 +11,7 @@ import type {
   Work,
 } from '../core/contracts.js';
 import { bindModelRequest } from './model-request.js';
-import { baseModelInstructions, contextLimit, modelTurnLimit } from './model-context.js';
+import { baseModelInstructions, modelContextWitness, modelTurnLimit } from './model-context.js';
 import type { NodeHub } from '../fabric/network.js';
 import { asRoutingStrategy } from './routing.js';
 import { Fault, RunErrorFault, checkAbort, faultOf, id } from '../core/util.js';
@@ -168,6 +168,10 @@ export async function runModelTurn(
             .map((t) => ({ name: t.name, reasons: t.reasons })),
         },
       });
+    let generated: string | undefined;
+    const currentInstructions = () =>
+      run.checkpoint.modelInstructions ??
+      (generated ??= instructions(bundle, context, availability.toolNames));
     permit = await rt.store.modelTurns.prepare(
       run,
       mark,
@@ -175,10 +179,15 @@ export async function runModelTurn(
       LIMITS.modelTurnMarks,
       events,
       signal,
+      () =>
+        modelContextWitness([
+          { role: 'system', content: currentInstructions() },
+          ...run.checkpoint.messages,
+        ]),
     );
     mark = run.checkpoint.marks!.at(-1)!;
-    requestInstructions =
-      run.checkpoint.modelInstructions ?? instructions(bundle, context, availability.toolNames);
+    // Waiting for the writer can replace the live checkpoint. The handoff must verify this view.
+    requestInstructions = currentInstructions();
     const messages = [
       {
         role: 'system' as const,
@@ -186,8 +195,6 @@ export async function runModelTurn(
       },
       ...run.checkpoint.messages,
     ];
-    const encodedMessages = JSON.stringify(messages);
-    if (Buffer.byteLength(encodedMessages) > LIMITS.contextBytes) throw contextLimit();
     const rawChoice = run.checkpoint.toolChoice;
     const callerToolCompleted =
       !!run.checkpoint.bridge?.tools.length &&
@@ -263,7 +270,7 @@ export async function runModelTurn(
       };
       work = await rt.hub.execute(request, bundle, signal, session.emit, {
         requireStartReceipt: true,
-        checkRequest: bindModelRequest(request, encodedMessages),
+        checkRequest: bindModelRequest(request, permit),
         onStart: (_node, fence) => fence.verifyAtHandoff(permit.verify),
         onDispatched: (at) => {
           permit.dispatched();

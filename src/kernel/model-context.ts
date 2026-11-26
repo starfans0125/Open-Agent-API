@@ -1,7 +1,15 @@
-import type { AgentDefinition, Checkpoint, Run } from '../core/contracts.js';
-import { JsonByteBudget, chargeJson, chargeQuoted } from '../core/bounded-json.js';
+import { types } from 'node:util';
+import { createHash } from 'node:crypto';
+import type { AgentDefinition, Checkpoint, ModelMessage, Run } from '../core/contracts.js';
+import {
+  JsonByteBudget,
+  chargeJson,
+  chargeQuoted,
+  stringifyBounded,
+} from '../core/bounded-json.js';
 import { LIMITS } from '../core/limits.js';
-import { Fault, RunErrorFault } from '../core/util.js';
+import { Fault, RunErrorFault, sha } from '../core/util.js';
+import type { ModelContextWitness } from '../store/model-turns.js';
 
 export const contextLimit = () =>
   new Fault(
@@ -9,6 +17,118 @@ export const contextLimit = () =>
     'Context exceeds 2 MB (2,000,000 bytes). Start a new session with selected artifacts.',
     409,
   );
+
+// A short, getter-free text history can prove it fits (or cannot fit) from lengths alone.
+// Uncertain cases use the exact bounded serializer, without invoking any hook during this probe.
+function flatMessageBound(messages: ModelMessage[], limit: number): number | undefined {
+  if (
+    !Array.isArray(messages) ||
+    types.isProxy(messages) ||
+    Object.getPrototypeOf(messages) !== Array.prototype ||
+    Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
+    'toJSON' in messages ||
+    messages.length > 32
+  )
+    return;
+  let floor = 2,
+    units = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const slot = Object.getOwnPropertyDescriptor(messages, i);
+    if (!slot || !Object.hasOwn(slot, 'value')) return;
+    const m: unknown = slot.value;
+    if (!m || typeof m !== 'object' || types.isProxy(m)) return;
+    const proto = Object.getPrototypeOf(m);
+    if (
+      proto !== Object.prototype ||
+      Array.isArray(m) ||
+      types.isBoxedPrimitive(m) ||
+      'toJSON' in m
+    )
+      return;
+    floor += 2 + (i ? 1 : 0);
+    let comma = 0;
+    for (const key of Object.keys(m)) {
+      if (key !== 'role' && key !== 'content' && key !== 'tool_call_id' && key !== 'tool_calls')
+        return;
+      const property = Object.getOwnPropertyDescriptor(m, key)!;
+      if (!Object.hasOwn(property, 'value')) return;
+      const v: unknown = property.value;
+      if (v === undefined) continue;
+      if (typeof v === 'string') {
+        floor += v.length + 2;
+        units += v.length;
+      } else if (
+        key === 'tool_calls' &&
+        Array.isArray(v) &&
+        !types.isProxy(v) &&
+        Object.getPrototypeOf(v) === Array.prototype &&
+        !v.length &&
+        !('toJSON' in v)
+      )
+        floor += 2;
+      else return;
+      floor += key.length + 3 + comma;
+      if (floor > limit) throw contextLimit();
+      comma = 1;
+    }
+  }
+  return floor + 5 * units;
+}
+
+// Only called for the plain, entirely data-valued fields proved above. Hash quoted values in order.
+function hashFlatMessages(messages: ModelMessage[], budget: JsonByteBudget): string {
+  const hash = createHash('sha256');
+  let block = '';
+  const write = (part: string) => {
+    if (block.length + part.length > 16_384 && block.length) {
+      hash.update(block);
+      block = '';
+    }
+    if (part.length > 16_384) hash.update(part);
+    else block += part;
+  };
+  let syntax = '[';
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    syntax += i ? ',{' : '{';
+    let comma = '';
+    for (const [key, value] of Object.entries(message)) {
+      if (value === undefined) continue;
+      syntax += `${comma}"${key}":`;
+      comma = ',';
+      if (typeof value === 'string') {
+        budget.charge(syntax.length);
+        write(syntax);
+        syntax = '';
+        chargeQuoted(value, budget, write);
+      } else syntax += '[]';
+    }
+    syntax += '}';
+  }
+  budget.charge(syntax.length + 1);
+  write(syntax + ']');
+  return hash.update(block).digest('hex');
+}
+
+/** Keep only the size and digest while the attempt waits for SQLite or for a worker. */
+export function modelContextWitness(
+  messages: ModelMessage[],
+  limit: number = LIMITS.contextBytes,
+): ModelContextWitness {
+  const bound = flatMessageBound(messages, limit);
+  if (bound !== undefined && bound <= limit) {
+    const encoded = JSON.stringify(messages);
+    return { bytes: Buffer.byteLength(encoded), digest: sha(encoded) };
+  }
+  const budget = new JsonByteBudget(limit, contextLimit);
+  if (bound !== undefined) {
+    const digest = hashFlatMessages(messages, budget);
+    return { bytes: limit - budget.remainingBytes, digest };
+  }
+  const encoded = stringifyBounded(messages, budget);
+  if (encoded === undefined) throw new TypeError('Model messages must encode as JSON.');
+  return { bytes: limit - budget.remainingBytes, digest: sha(encoded) };
+}
 
 export function modelTurnLimit(run: Run, limits: AgentDefinition['limits']): Fault | undefined {
   if (run.checkpoint.turn >= limits.maxTurns)

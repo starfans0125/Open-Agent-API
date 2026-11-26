@@ -201,7 +201,7 @@ export class SuspensionWrites {
       retries = 0,
       committed = false;
     const protect = () =>
-      s.runCheckpoints.protectRegistration(live, boundary, () => {
+      s.runCheckpoints.protectTerminal(live, boundary, () => {
         if (initialFence?.() || publishedFence?.()) return true;
         const latest = s.runCheckpoints.sourceOf(live);
         return (
