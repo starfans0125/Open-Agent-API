@@ -382,7 +382,7 @@ Portable tool and skill bindings belong to kernel agents. Native/external agents
 
 Built-in `read_skill` exposes only files from the immutable selected bundle. Built-in file tools reject traversal/symlinks and operate in the session workspace. Inputs appear at `inputs/<file_id>/<filename>` and artifacts at `outputs/<filename>`.
 
-Concurrent calls in a session can share preparation for the same attachment manifest. Staging a different manifest waits for the current users before replacing an output alias. The session directory and its paths do not change.
+Concurrent calls in a session can share preparation for the same attachment manifest. Staging a different manifest waits for the current users before replacing an output alias. A new use of a cached manifest checks its declared files before dispatch: missing files are restored from the authorized payload, and changed metadata requires a digest check. A mismatched file is not overwritten by cache repair. The session directory and its paths do not change.
 
 ## Node wire protocol
 

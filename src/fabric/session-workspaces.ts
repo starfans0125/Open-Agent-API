@@ -1,18 +1,10 @@
-import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { WorkerConfig } from '../config/config.js';
 import { AbortableWait } from '../core/abortable-wait.js';
 import type { FilePayload, WorkContext } from '../core/contracts.js';
-import {
-  abortError,
-  checkAbort,
-  Fault,
-  readBounded,
-  relativeName,
-  sha,
-  writePrivate,
-} from '../core/util.js';
+import { abortError, checkAbort, Fault, relativeName, sha, writePrivate } from '../core/util.js';
+import { missing, verifiedWorkspaceFileStamp, workspaceFileStamp } from './workspace-file.js';
 
 type Phase = {
   fingerprint: string;
@@ -23,11 +15,15 @@ type Phase = {
   ready: AbortableWait<string>;
 };
 type Lane = { phases: Phase[]; idle: PromiseWithResolvers<void> };
+type Prepared = { fingerprint: string; stamps: Map<string, string> };
+const PREPARED_SESSIONS = 256;
+const PREPARED_FILES = 4096;
 
 /** Same manifests can use one session directory concurrently. A change waits for its old users. */
 export class SessionWorkspaces {
   private readonly lanes = new Map<string, Lane>();
-  private readonly prepared = new Map<string, string>();
+  private readonly prepared = new Map<string, Prepared>();
+  private preparedFiles = 0;
   private closing?: Promise<void>;
 
   constructor(
@@ -145,27 +141,69 @@ export class SessionWorkspaces {
       sha(this.config.owner).slice(0, 16),
       session,
     );
-    if (this.prepared.get(session) === fingerprint && existsSync(root)) return root;
-    // If staging fails partway, no prior fingerprint may stand in for the resulting directory.
-    this.prepared.delete(session);
+    const previous = this.prepared.get(session);
+    const warm = previous?.fingerprint === fingerprint ? previous : undefined;
+    // A different manifest may change aliases even if its staging eventually fails.
+    if (!warm) this.forget(session);
     await mkdir(root, { recursive: true, mode: 0o700 });
+    const stamps = new Map<string, string>();
     for (const [name, file] of files) {
-      const data = Buffer.from(file.content, 'base64');
-      if (sha(data) !== file.sha256)
-        throw new Fault('file_integrity', 'Input file digest mismatch.');
+      const stamp = warm
+        ? await this.revalidate(root, name, file, warm.stamps.get(name))
+        : await this.materialize(root, name, file, !file.workspacePath);
+      if (files.size <= PREPARED_FILES) stamps.set(name, stamp);
+    }
+    if (files.size <= PREPARED_FILES) this.remember(session, { fingerprint, stamps });
+    return root;
+  }
+
+  private async revalidate(
+    root: string,
+    name: string,
+    file: FilePayload,
+    previous?: string,
+  ): Promise<string> {
+    const observed = await workspaceFileStamp(root, name);
+    if (observed !== undefined) {
+      if (observed === previous) return observed;
       try {
-        await this.write(root, name, data, !file.workspacePath);
+        return await verifiedWorkspaceFileStamp(root, name, file.sha256);
       } catch (error) {
-        if (
-          (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
-          sha(await readBounded(root, name)) !== file.sha256
-        )
-          throw error;
+        if (!missing(error)) throw error;
       }
     }
-    this.prepared.set(session, fingerprint);
-    if (this.prepared.size > 256) this.prepared.delete(this.prepared.keys().next().value!);
-    return root;
+    // Repair an absent path only. A concurrent replacement must pass verification, not be erased.
+    return this.materialize(root, name, file, true);
+  }
+
+  private async materialize(
+    root: string,
+    name: string,
+    file: FilePayload,
+    exclusive: boolean,
+  ): Promise<string> {
+    const data = Buffer.from(file.content, 'base64');
+    if (sha(data) !== file.sha256) throw new Fault('file_integrity', 'Input file digest mismatch.');
+    try {
+      await this.write(root, name, data, exclusive);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    // Read back materialized bytes once. A pathname stat alone cannot prove a completed write.
+    return verifiedWorkspaceFileStamp(root, name, file.sha256);
+  }
+
+  private forget(session: string): void {
+    this.preparedFiles -= this.prepared.get(session)?.stamps.size ?? 0;
+    this.prepared.delete(session);
+  }
+
+  private remember(session: string, prepared: Prepared): void {
+    this.forget(session);
+    this.prepared.set(session, prepared);
+    this.preparedFiles += prepared.stamps.size;
+    while (this.prepared.size > PREPARED_SESSIONS || this.preparedFiles > PREPARED_FILES)
+      this.forget(this.prepared.keys().next().value!);
   }
 
   close(): Promise<void> {
@@ -175,5 +213,6 @@ export class SessionWorkspaces {
   private async drain(): Promise<void> {
     await Promise.all([...this.lanes.values()].map((lane) => lane.idle.promise));
     this.prepared.clear();
+    this.preparedFiles = 0;
   }
 }
