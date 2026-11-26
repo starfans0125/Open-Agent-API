@@ -281,6 +281,7 @@ const FEATURE_LABELS = {
   'workflow-output-v1': t('feature.workflow-output-v1'),
   'foreach-where-v1': t('feature.foreach-where-v1'),
   'graph-array-index-v1': t('feature.graph-array-index-v1'),
+  'graph-static-field-v1': t('feature.graph-static-field-v1'),
 };
 // A capability this console does not know yet (a newer gateway) reads as plain words and a
 // version, "New thing · v2", never as a raw identifier.

@@ -45,6 +45,7 @@ export const GATEWAY_FEATURES = [
   'workflow-output-v1',
   'foreach-where-v1',
   'graph-array-index-v1',
+  'graph-static-field-v1',
 ].sort();
 
 export const buildEndpointDirectory = (baseUrl: string) => {

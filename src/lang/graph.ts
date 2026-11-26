@@ -61,15 +61,13 @@ export interface CompiledGraphPlan {
   maxParallelWidth: number;
 }
 
+const reservedProperty = (key: string) => ['__proto__', 'prototype', 'constructor'].includes(key);
+
 function pointerTarget(baseObj: unknown, pointer?: string): unknown {
   let result = baseObj;
   for (const raw of pointer ? pointer.slice(1).split('/') : []) {
     const part = raw.replaceAll('~1', '/').replaceAll('~0', '~');
-    if (
-      ['__proto__', 'prototype', 'constructor'].includes(part) ||
-      result === null ||
-      typeof result !== 'object'
-    )
+    if (reservedProperty(part) || result === null || typeof result !== 'object')
       throw new Fault('invalid_reference', `Unknown JSON pointer component: ${part}`);
     if (Array.isArray(result)) {
       const idx = Number(part);
@@ -98,6 +96,7 @@ type ExprTokenType =
   | 'BOOL'
   | 'NULL'
   | 'REF'
+  | 'FIELD'
   | 'OP'
   | 'LPAREN'
   | 'RPAREN'
@@ -218,6 +217,14 @@ function tokenizeExpr(expr: string): ExprToken[] {
       continue;
     }
 
+    // A postfix field is not a step reference. The dependency scan can skip it.
+    if (ch === '.' && /[A-Za-z_]/.test(expr[i + 1] ?? '')) {
+      const start = ++i;
+      while (i < expr.length && /[A-Za-z0-9_-]/.test(expr[i]!)) i++;
+      tokens.push({ type: 'FIELD', value: expr.slice(start, i) });
+      continue;
+    }
+
     // Identifiers & Step/Local References (e.g. step1#/a/b, step1.a.b, $item#/id, len)
     if (/[A-Za-z_$]/.test(ch)) {
       let ref = '';
@@ -269,6 +276,7 @@ type AstNode =
   | { kind: 'array'; items: AstNode[] }
   | { kind: 'ref'; raw: string }
   | { kind: 'index'; target: AstNode; index: AstNode }
+  | { kind: 'field'; target: AstNode; name: string }
   | { kind: 'unary'; op: string; arg: AstNode }
   | { kind: 'binary'; op: string; left: AstNode; right: AstNode }
   | { kind: 'ternary'; cond: AstNode; consequent: AstNode; alternate: AstNode }
@@ -292,6 +300,7 @@ const PRECEDENCE: Record<string, number> = {
   '%': 70,
 };
 
+const EXPR_DEPTH = 32;
 const exprAstCache = new Map<string, AstNode>();
 
 function parseExprAst(expr: string): AstNode {
@@ -307,14 +316,20 @@ function parseExprAst(expr: string): AstNode {
   const next = () => tokens[Math.min(pos++, tokens.length - 1)]!;
 
   function parseExpression(minPrec: number, depth: number): AstNode {
-    if (depth > 32) {
+    if (depth > EXPR_DEPTH) {
       throw new Fault('invalid_expression', 'Expression nesting depth exceeds limit.');
     }
     let left = parsePrimary(depth + 1);
-    let subscriptDepth = depth;
-    while (peek().type === 'LBRACKET') {
-      next();
-      const index = parseExpression(0, ++subscriptDepth);
+    let postfixDepth = depth;
+    while (peek().type === 'LBRACKET' || peek().type === 'FIELD') {
+      const token = next();
+      if (++postfixDepth > EXPR_DEPTH)
+        throw new Fault('invalid_expression', 'Expression nesting depth exceeds limit.');
+      if (token.type === 'FIELD') {
+        left = { kind: 'field', target: left, name: token.value };
+        continue;
+      }
+      const index = parseExpression(0, postfixDepth);
       if (next().type !== 'RBRACKET')
         throw new Fault('invalid_expression', "Expected closing ']' after an array index.");
       left = { kind: 'index', target: left, index };
@@ -425,6 +440,15 @@ function parseExprAst(expr: string): AstNode {
   return ast;
 }
 
+function selectOwnValue(target: object, key: string | number, copy: boolean): unknown {
+  try {
+    const selected: unknown = Object.getOwnPropertyDescriptor(target, key)?.value ?? null;
+    return copy ? structuredClone(selected) : selected;
+  } catch {
+    return null;
+  }
+}
+
 function evalAstNode(
   node: AstNode,
   scope: Map<string, unknown>,
@@ -464,12 +488,18 @@ function evalAstNode(
         index >= target.length
       )
         return null;
-      const selected: unknown = Object.getOwnPropertyDescriptor(target, index)?.value ?? null;
-      try {
-        return copySelected ? structuredClone(selected) : selected;
-      } catch {
+      return selectOwnValue(target, index, copySelected);
+    }
+    case 'field': {
+      const target = evalAstNode(node.target, scope, budget, bareIdentAsLiteral, false);
+      if (
+        !target ||
+        typeof target !== 'object' ||
+        Array.isArray(target) ||
+        reservedProperty(node.name)
+      )
         return null;
-      }
+      return selectOwnValue(target, node.name, copySelected);
     }
     case 'unary': {
       const v = evalAstNode(node.arg, scope, budget, bareIdentAsLiteral);
@@ -514,9 +544,7 @@ function evalAstNode(
           if (typeof right === 'string') return right.includes(String(left ?? ''));
           if (right && typeof right === 'object') {
             return (
-              typeof left === 'string' &&
-              !['__proto__', 'prototype', 'constructor'].includes(left) &&
-              Object.hasOwn(right, left)
+              typeof left === 'string' && !reservedProperty(left) && Object.hasOwn(right, left)
             );
           }
           return false;

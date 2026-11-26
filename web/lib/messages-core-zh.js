@@ -156,6 +156,7 @@ export const zh = {
   'feature.workflow-output-v1': '工作流结果投影',
   'feature.foreach-where-v1': '工作流逐项筛选',
   'feature.graph-array-index-v1': '动态数组下标',
+  'feature.graph-static-field-v1': '表达式固定字段',
   'html.nav.console': '控制台导航',
   'html.nav.workspace': '工作区',
   'html.brand.overview': 'Open Agent API 概览',

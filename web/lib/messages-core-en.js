@@ -168,6 +168,7 @@ export const en = {
   'feature.workflow-output-v1': 'Workflow result projection',
   'feature.foreach-where-v1': 'Per-item workflow filters',
   'feature.graph-array-index-v1': 'Computed array indexing',
+  'feature.graph-static-field-v1': 'Static expression fields',
   'html.nav.console': 'Console navigation',
   'html.nav.workspace': 'Workspace',
   'html.brand.overview': 'Open Agent API overview',
