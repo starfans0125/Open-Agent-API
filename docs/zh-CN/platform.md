@@ -246,6 +246,8 @@ curl -s https://api.example.com/v1/portal/keys \
 
 返回 201，其中的 `token` 形如 `sk-oaa-…`（`sk-oaa-` 加 48 位字母数字），只显示这一次；旧的 `oaa_` 开头的密钥继续有效。未删除的密钥达到 `maxKeysPerAccount` 时返回 409 `key_limit_reached`。删除用 `DELETE /v1/portal/keys/:id`：密钥立即失效，并且不再出现在密钥列表里。
 
+owner 级管理员也可以通过 `DELETE /v1/keys/:id` 撤销已知 ID 的开发者密钥。两种方式在撤销确认后都释放名额，但不删除历史账目，也不取消已经受理的运行。
+
 账号密钥的权限是固定的：`scopes` 为 `invoke`、`read`、`files`，没有 `approve` 和 `admin`。它能看到和调用的智能体，是 owner 名下上架且启用的智能体。执行等级和配额取自 `platform` 配置。同一账号的几把密钥共享运行与文件。
 
 ### 查看可调用的智能体

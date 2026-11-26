@@ -24,13 +24,17 @@ import { KeyUsage, type KeyUsageView } from './key-usage.js';
 import { generateApiKey, invalidKey, missingKey } from './api-key.js';
 import { prepareKeyQuota } from './key-quota.js';
 import { KeyRateLimits } from './key-rate-limits.js';
+import { assertMayManageKey } from './key-guard.js';
+import { persistKeyRevocation, readManagedKey } from './key-revocation.js';
 
 import type { StoredKey, AccountKeyView, AccountKeyPolicy } from './key-types.js';
 export type { AccountKeyView, AccountKeyPolicy } from './key-types.js';
+const accountScope = (owner: string, accountId: string) => JSON.stringify([owner, accountId]);
 export class Auth {
   private platform?: AccountKeyPolicy;
-  /** keyId -> accountId (revoked keys included: their runs still settle); accountId -> keys. */
+  /** Historical key id -> account id, even after revocation, for settlement. */
   private accountOfKey = new Map<string, string>();
+  /** Live keys only, in issuance order per owner and account. */
   private keysOfAccount = new Map<string, Map<string, StoredKey>>();
   private configured: { principal: Principal; token: string; hash: string }[] = [];
   private configuredByHash = new Map<string, { principal: Principal; token: string }>();
@@ -47,24 +51,20 @@ export class Auth {
     this.reloadManagedKeys();
   }
   private reloadManagedKeys(): void {
-    this.managedByHash.clear();
-    this.keysOfAccount.clear();
-    for (const row of this.store.prepare('SELECT payload FROM api_keys ORDER BY rowid').all()) {
-      const key = JSON.parse(row.payload as string) as StoredKey;
-      if (key.accountId) {
-        this.accountOfKey.set(key.id, key.accountId);
-        this.indexAccountKey(key, key.accountId);
-      }
-      if (!key.revoked) this.managedByHash.set(key.hash, key);
-    }
+    for (const row of this.store.prepare('SELECT payload FROM api_keys ORDER BY rowid').iterate())
+      this.indexKey(JSON.parse(String(row.payload)) as StoredKey);
   }
-  private indexAccountKey(key: StoredKey, accountId: string): void {
-    let keys = this.keysOfAccount.get(accountId);
+  private indexKey(key: StoredKey): void {
+    if (key.accountId) this.accountOfKey.set(key.id, key.accountId);
+    if (key.revoked) return;
+    this.managedByHash.set(key.hash, key);
+    if (!key.accountId) return;
+    const scope = accountScope(key.owner, key.accountId);
+    let keys = this.keysOfAccount.get(scope);
     if (!keys) {
       keys = new Map();
-      this.keysOfAccount.set(accountId, keys);
+      this.keysOfAccount.set(scope, keys);
     }
-    // Replacing an entry keeps its place, so revoking does not reorder.
     keys.set(key.id, key);
   }
   /** Enables account keys; without it they are refused like unknown keys. */
@@ -342,7 +342,7 @@ export class Auth {
     this.store.db
       .prepare('INSERT INTO api_keys VALUES(?,?,?)')
       .run(key.id, key.owner, JSON.stringify(key));
-    this.managedByHash.set(key.hash, key);
+    this.indexKey(key);
     return {
       id: key.id,
       name,
@@ -356,8 +356,7 @@ export class Auth {
   }
   /** Live keys of one developer-platform account, newest first (no secrets, deleted ones omitted). */
   accountKeys(owner: string, accountId: string): AccountKeyView[] {
-    return [...(this.keysOfAccount.get(accountId)?.values() ?? [])]
-      .filter((key) => key.owner === owner && !key.revoked)
+    return [...(this.keysOfAccount.get(accountScope(owner, accountId))?.values() ?? [])]
       .reverse()
       .map((key) => ({
         id: key.id,
@@ -374,7 +373,7 @@ export class Auth {
     name: string,
     limit: number,
   ): AccountKeyView & { token: string } {
-    if (this.accountKeys(owner, accountId).length >= limit)
+    if ((this.keysOfAccount.get(accountScope(owner, accountId))?.size ?? 0) >= limit)
       throw new Fault('key_limit_reached', `An account may hold at most ${limit} keys.`, 409);
     const token = generateApiKey();
     const key: StoredKey = {
@@ -394,9 +393,7 @@ export class Auth {
     this.store.db
       .prepare('INSERT INTO api_keys VALUES(?,?,?)')
       .run(key.id, key.owner, JSON.stringify(key));
-    this.managedByHash.set(key.hash, key);
-    this.accountOfKey.set(key.id, accountId);
-    this.indexAccountKey(key, accountId);
+    this.indexKey(key);
     return {
       id: key.id,
       name,
@@ -407,20 +404,11 @@ export class Auth {
     };
   }
   revokeAccountKey(owner: string, accountId: string, keyId: string): void {
-    const row = this.store.db
-      .prepare('SELECT payload FROM api_keys WHERE id=? AND owner=?')
-      .get(keyId, owner);
-    const key = row ? (JSON.parse(row.payload as string) as StoredKey) : undefined;
-    if (!key || key.accountId !== accountId)
+    const record = readManagedKey(this.store, owner, keyId);
+    if (!record || record.key.accountId !== accountId)
       throw new Fault('key_not_found', 'API key was not found for this account.', 404);
-    if (key.revoked) return;
-    key.revoked = true;
-    this.store.db
-      .prepare('UPDATE api_keys SET payload=? WHERE id=?')
-      .run(JSON.stringify(key), keyId);
-    this.dropManagedKey(key.hash);
-    this.indexAccountKey(key, accountId);
-    this.store.authorizationChanged(owner);
+    persistKeyRevocation(this.store, record);
+    this.dropManagedKey(record.key);
   }
   updateQuota(p: Principal, keyId: string, quota: KeyQuota | undefined): Record<string, unknown> {
     this.require(p, 'admin');
@@ -457,21 +445,20 @@ export class Auth {
   }
   revoke(p: Principal, keyId: string): void {
     this.require(p, 'admin');
-    const row = this.store.db
-      .prepare('SELECT payload FROM api_keys WHERE id=? AND owner=?')
-      .get(keyId, p.owner);
-    if (!row) throw new Fault('key_not_found', 'Only generated keys can be revoked here.', 404);
-    const key = JSON.parse(row.payload as string) as StoredKey;
-    key.revoked = true;
-    this.store.db
-      .prepare('UPDATE api_keys SET payload=? WHERE id=?')
-      .run(JSON.stringify(key), keyId);
-    this.dropManagedKey(key.hash);
-    this.store.authorizationChanged(key.owner);
+    const record = readManagedKey(this.store, p.owner, keyId);
+    if (!record) throw new Fault('key_not_found', 'Only generated keys can be revoked here.', 404);
+    assertMayManageKey(p, keyId, record.key.agents, record.key.accountId);
+    persistKeyRevocation(this.store, record);
+    this.dropManagedKey(record.key);
   }
-  private dropManagedKey(hash: string): void {
-    this.managedByHash.delete(hash);
-    if (!this.configuredByHash.has(hash)) this.rates.forget(hash);
+  private dropManagedKey({ id, hash, owner, accountId }: StoredKey): void {
+    const dropped = this.managedByHash.get(hash)?.id === id && this.managedByHash.delete(hash);
+    if (!this.managedByHash.has(hash) && !this.configuredByHash.has(hash)) this.rates.forget(hash);
+    const scope = accountId && accountScope(owner, accountId);
+    const keys = scope ? this.keysOfAccount.get(scope) : undefined;
+    const released = keys?.delete(id);
+    if (scope && keys?.size === 0) this.keysOfAccount.delete(scope);
+    if (dropped || released) this.store.authorizationChanged(owner);
   }
   close(): void {
     this.rates.close();

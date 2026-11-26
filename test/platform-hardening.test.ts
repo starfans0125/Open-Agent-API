@@ -69,7 +69,7 @@ test('platform: operator calls need an owner-wide admin key of the platform owne
   }
 });
 
-test('platform: account keys come from an in-memory index (no row parsing, same order)', async () => {
+test('platform: account keys come from an in-memory index (no row parsing, same order)', async (t) => {
   const s = await setup(undefined, { platform: { owner: 'owner', maxKeysPerAccount: 5 } });
   try {
     const auth = s.auth;
@@ -108,10 +108,52 @@ test('platform: account keys come from an in-memory index (no row parsing, same 
     assert.deepEqual(restarted.accountKeys('owner', 'acct_a'), live);
 
     // The key limit counts live keys from the index.
+    const readUsage = auth.keyUsage.bind(auth);
+    t.mock.method(auth, 'keyUsage', (id: string | undefined) => {
+      assert.notEqual(id, second.id, 'capacity check does not load usage of an existing key');
+      return readUsage(id);
+    });
     auth.createAccountKey('owner', 'acct_a', 'third', 2);
     assert.throws(() => auth.createAccountKey('owner', 'acct_a', 'fourth', 2), {
       code: 'key_limit_reached',
     });
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test('retired developer keys keep accounting identity but leave no live index records', async () => {
+  const s = await setup(undefined, { platform: { owner: 'owner' } });
+  try {
+    const account = 'fixture-account';
+    const indexes = (auth: Auth) =>
+      auth as unknown as {
+        keysOfAccount: ReadonlyMap<string, ReadonlyMap<string, unknown>>;
+        accountOfKey: ReadonlyMap<string, string>;
+      };
+    const ids = new Set<string>();
+    for (let i = 0; i < 1024; i++) {
+      const k = s.auth.createAccountKey('owner', account, 'rotate', 1);
+      ids.add(k.id);
+      s.auth.revokeAccountKey('owner', account, k.id);
+    }
+    assert.equal(ids.size, 1024);
+    assert.equal(indexes(s.auth).keysOfAccount.size, 0);
+    const current = s.auth.createAccountKey('owner', account, 'current', 1);
+    const restarted = new Auth(s.store);
+    try {
+      for (const auth of [s.auth, restarted]) {
+        const live = [...indexes(auth).keysOfAccount.values()].flatMap((keys) => [...keys.keys()]);
+        assert.deepEqual(live, [current.id]);
+        assert.deepEqual(
+          auth.accountKeys('owner', account).map((k) => k.id),
+          [current.id],
+        );
+        for (const id of ids) assert.equal(indexes(auth).accountOfKey.get(id), account);
+      }
+    } finally {
+      restarted.close();
+    }
   } finally {
     await s.cleanup();
   }

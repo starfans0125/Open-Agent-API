@@ -1,5 +1,4 @@
 import type { KeyQuota, Principal } from '../core/contracts.js';
-import { isOwnerWide } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
 import { runSqliteWrite } from '../store/sqlite-write.js';
 import type { Store } from '../store/store.js';
@@ -22,8 +21,8 @@ export function prepareKeyQuota(
     if (quota && Object.keys(quota).length) target.quota = quota;
     else delete target.quota;
   };
-  const authorize = (agents: string[]) => {
-    assertMayManageKey(actor, keyId, [{ id: keyId, agents }]);
+  const authorize = (agents: string[], accountId?: string) => {
+    assertMayManageKey(actor, keyId, agents, accountId);
     assertQuotaWithin(actor, quota);
   };
   const row = store
@@ -33,13 +32,7 @@ export function prepareKeyQuota(
     const key = JSON.parse(String(row.payload)) as StoredKey;
     if ((requireActive && key.revoked) || key.owner !== actor.owner || key.id !== keyId)
       throw unavailable();
-    if (key.accountId && !isOwnerWide(actor))
-      throw new Fault(
-        'scope_denied',
-        'Managing developer account keys requires an owner-wide admin key.',
-        403,
-      );
-    authorize(key.agents);
+    authorize(key.agents, key.accountId);
     apply(key);
     return () => {
       const result = runSqliteWrite(

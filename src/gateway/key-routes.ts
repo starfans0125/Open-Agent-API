@@ -8,7 +8,7 @@ import type { Store } from '../store/store.js';
 import type { NodeHub } from '../fabric/network.js';
 import { executionLevels, isOwnerWide, keyQuotaSchema } from '../core/contracts.js';
 import { Fault } from '../core/util.js';
-import { assertMayManageKey, assertQuotaWithin } from './key-guard.js';
+import { assertQuotaWithin } from './key-guard.js';
 import { requestGrant } from './request-grant.js';
 
 /** 审计记录、API 密钥与运行事件回调的管理接口（`/v1/audit`、`/v1/keys`、`/v1/webhooks`）。 */
@@ -105,7 +105,6 @@ export function registerKeyRoutes(
   });
   app.delete('/v1/keys/:id', async (req, reply) => {
     const keyId = (req.params as { id: string }).id;
-    assertMayManageKey(req.principal, keyId, auth.list(req.principal));
     auth.revoke(req.principal, keyId);
     return reply.code(204).send();
   });

@@ -6,18 +6,22 @@ import { permits } from '../fabric/network.js';
 /**
  * Key management by an admin key that is limited to some agents: it may only change keys whose
  * every agent it could grant itself, and never its own key (otherwise it could lift its own quota
- * or revoke the owner's wider keys). Owner-wide admin keys are not limited. Unknown IDs pass
- * through so the caller still gets the usual `key_not_found`.
+ * or revoke the owner's wider keys). Account keys follow platform-wide grants and require an
+ * owner-wide admin rather than the stored agent list.
  */
 export function assertMayManageKey(
   p: Principal,
   keyId: string,
-  keys: readonly Record<string, unknown>[],
+  agents: readonly string[],
+  accountId?: string,
 ): void {
   if (isOwnerWide(p)) return;
-  const target = keys.find((k) => k.id === keyId);
-  if (!target) return;
-  const agents = Array.isArray(target.agents) ? target.agents.map(String) : ['*'];
+  if (accountId)
+    throw new Fault(
+      'scope_denied',
+      'Managing developer account keys requires an owner-wide admin key.',
+      403,
+    );
   if (keyId === p.keyId || agents.some((a) => !permits(p.agents, a)))
     throw new Fault(
       'scope_denied',
