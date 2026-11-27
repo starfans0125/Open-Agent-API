@@ -28,7 +28,9 @@ async function* responseChunks(
     }
   } finally {
     signal.removeEventListener('abort', cancel);
-    await reader.cancel().catch(() => {});
+    // Cancellation closes this reader immediately. A transport (or another tee branch) can
+    // acknowledge it much later; that acknowledgement is not part of the model's result.
+    cancel();
     reader.releaseLock();
   }
 }

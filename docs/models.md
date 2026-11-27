@@ -128,6 +128,8 @@ your workspace address if your models accept streamed tool calls.
 | `byok`, `timeoutMs`, `anthropicVersion` | Unchanged |
 | `anthropicInlineToolChanges` | Anthropic Messages only, off by default. Permit `inline-tools-2026-09-15` for verified tool changes in a native bridge continuation. Not needed just to turn all tools off. See [caller tools](harness.md). |
 
+For an `openai-responses` provider the worker finishes on the first complete, consistent [Responses terminal event](https://developers.openai.com/api/docs/guides/streaming-responses). It does not wait for the HTTP connection to close. An item-level `done`, `[DONE]`, or EOF alone cannot authorize a tool call. An incomplete response with reason `max_output_tokens` preserves partial text and reported usage, never partial tool arguments. Other or unspecified incomplete reasons produce `upstream_incomplete`, not a token-limit claim. Text already streamed must agree with the terminal snapshot. A missing suffix is delivered once; out-of-order parts may wait for the snapshot rather than appearing under the wrong item.
+
 ## `oaa models`
 
 ```bash

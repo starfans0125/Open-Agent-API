@@ -10,10 +10,9 @@ import type {
   ChatChunk,
   GeminiCall,
   GeminiChunk,
-  ResponsesEvent,
-  ResponsesFinal,
-  Wire,
 } from './model-wire.js';
+import { modelFrame, modelObject, modelUsage, tokenCount } from './model-wire.js';
+import { readResponsesTurn } from './responses-turn.js';
 import type { ProviderConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
@@ -60,42 +59,6 @@ export interface ModelDriver {
   ): Promise<ModelResult>;
   /** A driver bound to a caller-supplied key (BYOK); absent when the driver cannot accept one. */
   withApiKey?(apiKey: string): ModelDriver;
-}
-
-function modelFrame<T extends object = Wire>(data: string): T {
-  let value: unknown;
-  try {
-    value = JSON.parse(data);
-  } catch {
-    // Malformed JSON is reported as invalid_model_result below.
-  }
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value as T;
-  throw new Fault('invalid_model_result', 'Provider stream contains an invalid JSON object.', 502);
-}
-
-function modelObject<T extends object = Wire>(value: unknown): T {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new Fault('invalid_model_result', 'Provider returned a malformed protocol object.', 502);
-  return value as T;
-}
-
-function tokenCount(value: unknown): number | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
-    throw new Fault('invalid_model_result', 'Provider returned an invalid token count.', 502);
-  return value;
-}
-
-function modelUsage(
-  input: number | undefined,
-  output: number | undefined,
-  total?: number,
-): ModelResult['usage'] {
-  if (input === undefined || output === undefined) return null;
-  const count = total ?? input + output;
-  if (!Number.isSafeInteger(count) || count < input + output)
-    throw new Fault('invalid_model_result', 'Provider returned inconsistent token counts.', 502);
-  return { input_tokens: input, output_tokens: output, total_tokens: count };
 }
 
 // Responses API 里可以原样（或去掉输出专有字段后）作为下一轮输入重放的条目类型。
@@ -339,66 +302,19 @@ export class OpenAIModel implements ModelDriver {
       signal,
       connected,
     );
-    let final: ResponsesFinal | undefined;
-    for await (const frame of readSseStream(response, signal)) {
-      if (frame.data === '[DONE]') break;
-      if (!frame.data) continue;
-      const event = modelFrame<ResponsesEvent>(frame.data);
-      if (event.type === 'response.output_text.delta') delta(String(event.delta ?? ''));
-      else if (event.type === 'response.completed' || event.type === 'response.incomplete')
-        final = modelObject<ResponsesFinal>(event.response);
-      else if (event.type === 'response.failed')
-        throw new Fault(
-          'upstream_failed',
-          String(event.response?.error?.message ?? 'Upstream response failed.'),
-          502,
-        );
-      else if (event.type === 'error' || frame.event === 'error')
-        throw new Fault(
-          'upstream_failed',
-          String(event.message ?? event.error?.message ?? 'Upstream stream reported an error.'),
-          502,
-        );
-    }
-    if (!final)
-      throw new Fault('upstream_truncated', 'Upstream ended without a terminal response.', 502);
-    if (!Array.isArray(final.output))
-      throw new Fault(
-        'invalid_model_result',
-        'Provider returned a malformed protocol object.',
-        502,
-      );
-    const output = final.output.map((item) => modelObject(item));
-    const calls: ToolCall[] = output
-      .filter((x) => x.type === 'function_call')
-      .map((c) => ({
-        id: String(c.call_id),
-        name: String(c.name),
-        arguments: parseToolArguments(String(c.name), String(c.arguments ?? '')),
-      }));
-    const text = output
-      .filter((x) => x.type === 'message')
-      .flatMap((x) => (Array.isArray(x.content) ? x.content : []))
-      .filter((x) => x?.type === 'output_text')
-      .map((x) => String(x.text ?? ''))
-      .join('');
-    return {
-      text,
-      calls,
-      providerItems: final.output,
-      providerState: captureProviderState(this.config, agent, prefix(), final.output, {
-        text,
-        calls,
-      }),
-      usage: final.usage
-        ? {
-            input_tokens: final.usage.input_tokens,
-            output_tokens: final.usage.output_tokens,
-            total_tokens: final.usage.total_tokens,
-          }
-        : null,
-      finish: final.status === 'incomplete' ? 'length' : calls.length ? 'tool_calls' : 'stop',
-    };
+    const { items, suffix, ...turn } = await readResponsesTurn(response, signal, delta);
+    const result = items
+      ? {
+          ...turn,
+          providerItems: items,
+          providerState: captureProviderState(this.config, agent, prefix(), items, {
+            text: turn.text,
+            calls: turn.calls,
+          }),
+        }
+      : turn;
+    if (suffix) delta(suffix);
+    return result;
   }
   private async callChat(
     agent: AgentDefinition,

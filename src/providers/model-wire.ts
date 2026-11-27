@@ -1,13 +1,47 @@
 import type { Usage } from '../core/contracts.js';
+import { Fault } from '../core/util.js';
 
 /*
- * Provider wire shapes as the stream decoders in models.ts read them. Only "is a JSON object" is
+ * Provider wire shapes as the native stream decoders read them. Only "is a JSON object" is
  * checked up front (modelObject); each field the decoders rely on is checked where it is read.
  */
 export type Wire = Record<string, unknown>;
 
-export type ResponsesEvent = Wire & { response?: { error?: { message?: unknown } }; error?: Wire };
-export type ResponsesFinal = { output?: unknown; usage?: Usage; status?: unknown };
+export function modelFrame<T extends object = Wire>(data: string): T {
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch {
+    // Malformed JSON is reported as invalid_model_result below.
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as T;
+  throw new Fault('invalid_model_result', 'Provider stream contains an invalid JSON object.', 502);
+}
+
+export function modelObject<T extends object = Wire>(value: unknown): T {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Fault('invalid_model_result', 'Provider returned a malformed protocol object.', 502);
+  return value as T;
+}
+
+export function tokenCount(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    throw new Fault('invalid_model_result', 'Provider returned an invalid token count.', 502);
+  return value;
+}
+
+export function modelUsage(
+  input: number | undefined,
+  output: number | undefined,
+  total?: number,
+): Usage | null {
+  if (input === undefined || output === undefined) return null;
+  const count = total ?? input + output;
+  if (!Number.isSafeInteger(count) || count < input + output)
+    throw new Fault('invalid_model_result', 'Provider returned inconsistent token counts.', 502);
+  return { input_tokens: input, output_tokens: output, total_tokens: count };
+}
 
 type ChatToolDelta = {
   index?: unknown;

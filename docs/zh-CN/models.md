@@ -113,6 +113,8 @@ oaa connect openai --key-env OPENAI_API_KEY --model <模型名>
 | `byok`、`timeoutMs`、`anthropicVersion` | 不变 |
 | `anthropicInlineToolChanges` | 仅 Anthropic Messages，默认关闭。允许在原生桥接续接中对已核验的工具变更使用 `inline-tools-2026-09-15`。仅禁用全部工具不需要此选项。见[调用方工具](harness.md)。 |
 
+使用 `openai-responses` 提供方时，worker 收到首个完整且与响应状态一致的 [Responses 终态事件](https://developers.openai.com/api/docs/guides/streaming-responses)就结束本轮，不等 HTTP 连接关闭。单个条目的 `done`、`[DONE]` 或连接断开都不能授权执行工具。若中断原因是 `max_output_tokens`，会保留部分文本与已报告的用量，不执行半截工具调用；其他或未说明的中断原因返回 `upstream_incomplete`，不会误报为 token 用尽。 已经输出的文本必须与终态一致；缺失的后缀只补发一次，乱序到达的文本可留到终态按正确顺序交付。
+
 ## `oaa models`
 
 ```bash

@@ -359,3 +359,59 @@ test('Responses：上游报告失败或没有终态时不算成功', async () =>
     },
   );
 });
+
+test('Responses releases a real HTTP connection at the terminal event, without a trailer or EOF', async () => {
+  const closed = Promise.withResolvers<boolean>();
+  let requests = 0;
+  await withServer(
+    (_req, res) => {
+      requests++;
+      res.once('close', () => closed.resolve(res.writableEnded));
+      sse(
+        res,
+        [
+          { type: 'response.created', response: { id: 'r' } },
+          { type: 'response.output_text.delta', delta: 'ready' },
+          {
+            type: 'response.completed',
+            response: {
+              id: 'r',
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  role: 'assistant',
+                  content: [{ type: 'output_text', text: 'ready' }],
+                },
+              ],
+            },
+          },
+        ],
+        false,
+      );
+    },
+    async (baseUrl) => {
+      // A watchdog fails a regressed driver instead of closing the server to manufacture success.
+      const stop = AbortSignal.timeout(5000),
+        deltas: string[] = [];
+      const answer = await driver(baseUrl, 'openai-responses').call(
+        agent(),
+        [{ role: 'user', content: 'fixture' }],
+        stop,
+        (s) => deltas.push(s),
+      );
+      assert.equal(answer.finish, 'stop');
+      assert.equal(answer.text, 'ready');
+      assert.deepEqual(deltas, ['ready']);
+      const disconnected = await Promise.race([
+        closed.promise,
+        new Promise<never>((_, reject) => {
+          if (stop.aborted) reject(stop.reason);
+          else stop.addEventListener('abort', () => reject(stop.reason), { once: true });
+        }),
+      ]);
+      assert.equal(disconnected, false);
+      assert.equal(requests, 1);
+    },
+  );
+});
