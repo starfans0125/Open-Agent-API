@@ -422,7 +422,11 @@ export async function runModelTurn(
         : decision.fault;
     }
     const message = decision.message;
-    const refused = bridgePolicy?.reject(message.tool_calls, message.bridgeToolOffer);
+    const refused = bridgePolicy?.reject(
+      message,
+      next,
+      () => rt.store.bundle(next.owner, next.agentId, next.digest).agent,
+    );
     if (refused) {
       next.checkpoint.pending = [];
       return refused;

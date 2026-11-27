@@ -1,9 +1,12 @@
-import type { AgentDefinition, Run, ToolCall } from '../core/contracts.js';
+import type { AgentDefinition, Run } from '../core/contracts.js';
+import type { ToolPlanMessage } from './model-context.js';
 import type { BridgeReplayWork, BridgeToolOffer } from '../core/tool-choice.js';
+import { isBridgeReplayProtocol } from '../core/tool-choice.js';
 import { Fault, sha } from '../core/util.js';
 import { selectModelTools } from '../core/work-manifest.js';
 import { buildToolDefs } from '../providers/model-tools.js';
-import { clientToolAlias } from './client-tools.js';
+import { clientToolAlias, withClientBindings } from './client-tools.js';
+import { responsesControlFault } from '../providers/responses-bridge.js';
 
 export const clientModelBoundary = (run: Run) =>
   run.checkpoint.bridge?.boundary === 'client' ||
@@ -40,18 +43,20 @@ export function modelBridgePolicy(
           ? 'caller'
           : 'all',
   };
-  const prior = messages.filter(
-    (m) => m.role === 'assistant' && m.providerState?.protocol === 'anthropic-messages',
-  );
+  const prior = messages.filter((m) => m.role === 'assistant' && m.providerState);
+  const protocol = prior[0]?.providerState?.protocol;
   const known = prior.some((m) => m.bridgeToolOffer?.grant === stamp.grant);
   const changed = prior.some(
     (m) => m.bridgeToolOffer?.grant !== stamp.grant || m.bridgeToolOffer.mode !== stamp.mode,
   );
   const replay: BridgeReplayWork | undefined =
+    isBridgeReplayProtocol(protocol) &&
+    prior.every((m) => m.providerState?.protocol === protocol) &&
     changed &&
     (known || (returned && (toolChoice?.mode === 'none' || toolChoice?.mode === 'required')))
       ? {
           ...stamp,
+          ...(protocol === 'openai-responses' ? { protocol } : {}),
           publishedNames: published,
           // A pre-stamp gateway could only have accepted a single unchanged catalog throughout its history.
           legacy: known
@@ -64,6 +69,7 @@ export function modelBridgePolicy(
   const named = toolChoice?.mode === 'tool' ? clientToolAlias(toolChoice.name) : undefined;
   const disabled = toolChoice?.mode === 'none';
   const clientOnly = clientModelBoundary(run);
+  const offeredNames = [...bound.toolNames];
   const noTools = run.metadata['oaa.tools_disabled'] === 'true' || (disabled && !published.length);
   const active =
     replay || disabled || forced || clientOnly
@@ -76,10 +82,24 @@ export function modelBridgePolicy(
   return {
     stamp,
     replay,
-    reject(calls: ToolCall[], nativeOffer?: BridgeToolOffer): Fault | undefined {
+    reject(
+      message: ToolPlanMessage,
+      confirmed: Run,
+      publishedAgent: () => AgentDefinition,
+    ): Fault | undefined {
+      const { tool_calls: calls, bridgeToolOffer: nativeOffer } = message;
       // Plain custom drivers keep their existing first-turn compatibility contract. The extra
-      // native selection check belongs to the stamped Anthropic path, not every model adapter.
+      // native selection check belongs to verified native bridge plans, not every model adapter.
       const native = nativeOffer?.grant === stamp.grant && nativeOffer.mode === stamp.mode;
+      if (native && message.providerState?.protocol === 'openai-responses') {
+        const invalid = responsesControlFault(message.providerState.items, () => {
+          // Only a declaration-bearing output needs this lookup. Read the confirmed source, not worker-owned objects.
+          if (noTools) return [];
+          const all = withClientBindings(publishedAgent(), [], confirmed.checkpoint.bridge);
+          return buildToolDefs(selectModelTools(all.agent, offeredNames, clientOnly));
+        });
+        if (invalid) return invalid;
+      }
       if (!active && !disabled && !noTools) return;
       if (
         forced &&

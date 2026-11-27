@@ -44,6 +44,11 @@ export const executionCapabilitiesSchema = z
     providerStateProviders: z.array(z.string()).max(100).optional(),
     /** Providers that can verify caller-policy transitions without discarding native state. */
     bridgeReplayProviders: z.array(z.string()).max(100).optional(),
+    /** Protocol-qualified claims only after bridge-tool-replay-v2. Unknown future codecs grant nothing. */
+    bridgeReplayProtocols: z
+      .record(z.string().min(1).max(200), z.string().min(1).max(64))
+      .refine((v) => Object.keys(v).length <= 100)
+      .optional(),
     /**
      * Engines that can bridge caller tools (docs/harness.md): `kernel` and ACP `adapter/<name>`.
      * Sent only after `client-tools-v1` negotiation.

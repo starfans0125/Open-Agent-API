@@ -8,6 +8,7 @@ import type {
   Work,
 } from '../core/contracts.js';
 import { canonical, Fault } from '../core/util.js';
+import { replayWorkProtocol, type BridgeReplayProtocol } from '../core/tool-choice.js';
 
 export type PlacementCode =
   | 'node_draining'
@@ -48,7 +49,7 @@ export type PlacementRequest = {
   /** Scripts must run inside a verified OS sandbox (a `sandbox`-level caller). */
   sandbox?: boolean;
   providerState?: boolean;
-  bridgeReplay?: boolean;
+  bridgeReplay?: BridgeReplayProtocol | boolean;
   /** Caller tools are bridged (docs/harness.md): only workers declaring `clientTools` qualify. */
   clientTools?: boolean;
   /** The work carries images (docs/images.md): `url` when any of them is a URL. */
@@ -166,13 +167,22 @@ export function modelPlacement(
       ),
     );
   if (a.engine === 'kernel') {
-    if (request.bridgeReplay && !advert.execution?.bridgeReplayProviders?.includes(a.provider))
-      reasons.push(
-        reason(
-          'provider_state_unsupported',
-          'Worker does not declare bridge-tool-replay-v1 for this provider.',
-        ),
-      );
+    if (request.bridgeReplay) {
+      const protocol = request.bridgeReplay === true ? 'anthropic-messages' : request.bridgeReplay;
+      const claims = advert.execution?.bridgeReplayProtocols;
+      const supported =
+        claims && Object.hasOwn(claims, a.provider)
+          ? claims[a.provider] === protocol
+          : protocol === 'anthropic-messages' &&
+            advert.execution?.bridgeReplayProviders?.includes(a.provider);
+      if (!supported)
+        reasons.push(
+          reason(
+            'provider_state_unsupported',
+            'Worker does not declare native bridge replay for this provider and protocol.',
+          ),
+        );
+    }
     if (request.providerState && !advert.execution?.providerStateProviders?.includes(a.provider))
       reasons.push(
         reason(
@@ -303,7 +313,7 @@ export function workPlacement(
   node: PlacementNode,
   preferred?: string,
 ): PlacementReason[] {
-  const request = {
+  const request: PlacementRequest = {
     owner: work.context.owner,
     agent: work.kind === 'tool' ? agent : work.agent,
     files: work.context.files,
@@ -311,7 +321,10 @@ export function workPlacement(
     byok: work.kind === 'model' && !!work.credential,
     providerState:
       work.kind === 'model' && work.messages.some((message) => !!message.providerState),
-    bridgeReplay: work.kind === 'model' && !!work.bridgeReplay,
+    bridgeReplay:
+      work.kind === 'model' && work.bridgeReplay
+        ? replayWorkProtocol(work.bridgeReplay)
+        : undefined,
     sandbox: (work.kind === 'tool' || work.kind === 'native') && work.isolation === 'sandbox',
     // Kernel bridging appends synthetic caller bindings after the published tools.
     clientTools:

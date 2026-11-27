@@ -9,6 +9,7 @@ export type Negotiated = {
   sandbox: boolean;
   providerState?: boolean;
   bridgeReplay?: boolean;
+  qualifiedReplay?: boolean;
   clientTools?: boolean;
   imageInput?: boolean;
   modelCatalogs?: boolean;
@@ -23,6 +24,7 @@ export const NO_NEGOTIATION: Negotiated = {
   sandbox: false,
   providerState: false,
   bridgeReplay: false,
+  qualifiedReplay: false,
   clientTools: false,
   imageInput: false,
   modelCatalogs: false,
@@ -43,6 +45,7 @@ export function advertisedExecution(
     sandbox,
     providerStateProviders,
     bridgeReplayProviders,
+    bridgeReplayProtocols,
     clientTools,
     imageInput,
     modelCatalogs,
@@ -63,6 +66,13 @@ export function advertisedExecution(
     ...(negotiated.providerState && providerStateProviders ? { providerStateProviders } : {}),
     ...(negotiated.providerState && negotiated.bridgeReplay && bridgeReplayProviders?.length
       ? { bridgeReplayProviders }
+      : {}),
+    ...(negotiated.providerState &&
+    negotiated.bridgeReplay &&
+    negotiated.qualifiedReplay &&
+    bridgeReplayProtocols &&
+    Object.keys(bridgeReplayProtocols).length
+      ? { bridgeReplayProtocols }
       : {}),
     ...(negotiated.imageInput && imageInput ? { imageInput } : {}),
     ...(negotiated.modelCatalogs && modelCatalogs ? { modelCatalogs } : {}),

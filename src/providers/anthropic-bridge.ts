@@ -1,8 +1,13 @@
 import type { AgentDefinition, ToolCall } from '../core/contracts.js';
 import { chargeJson, JsonByteBudget } from '../core/bounded-json.js';
 import { LIMITS } from '../core/limits.js';
-import type { BridgeOfferMode, BridgeToolOffer } from '../core/tool-choice.js';
-import { Fault, sha } from '../core/util.js';
+import type { BridgeToolOffer } from '../core/tool-choice.js';
+import { Fault } from '../core/util.js';
+import {
+  VerifiedBridgeOffers,
+  offerMismatch as mismatch,
+  type BridgeReplay,
+} from './bridge-offers.js';
 import { anthropicControls, type NativeTurnControls } from './structured-wire.js';
 import { buildToolDefs, type ModelToolDefinition } from './model-tools.js';
 
@@ -17,13 +22,6 @@ export type AnthropicMessage = {
 };
 export const INLINE_TOOLS_BETA = 'inline-tools-2026-09-15';
 type Catalog = AnthropicTool[];
-type Replay = NonNullable<NativeTurnControls['bridgeReplay']>;
-const mismatch = () =>
-  new Fault(
-    'provider_state_mismatch',
-    'The stored tool declaration history cannot be verified for this continuation.',
-    409,
-  );
 
 function sameTool(a: AnthropicTool, b: AnthropicTool) {
   return (
@@ -33,8 +31,6 @@ function sameTool(a: AnthropicTool, b: AnthropicTool) {
       JSON.stringify(a.input_schema) === JSON.stringify(b.input_schema))
   );
 }
-const sameCatalog = (a: Catalog, b: Catalog) =>
-  a.length === b.length && a.every((t, i) => sameTool(t, b[i]!));
 
 // Only transparent client text and function calls can move to a new top-level catalog.
 // Treat signed, extended and future block types as prefix-bound without interpreting them.
@@ -94,29 +90,21 @@ class AnthropicBridgeHistory {
       ),
   );
   private guarded = false;
-  private stamped = false;
-  private legacyMode?: BridgeOfferMode;
+  private readonly offers: VerifiedBridgeOffers<AnthropicTool>;
   usesInline = false;
 
   constructor(
-    private replay: Replay,
-    private catalogs: Record<BridgeOfferMode, Catalog>,
+    replay: BridgeReplay,
+    compile: (defs: ModelToolDefinition[]) => Catalog,
     live: Catalog,
     private inline: boolean,
   ) {
-    // Reuse identical catalogs across ordinary turns without comparing each schema again.
     this.callerNames = new Set(replay.caller.map((t) => t.name));
-    const unique: Catalog[] = [];
-    for (const mode of ['all', 'caller', 'published'] as const) {
-      const previous = unique.find((tools) => sameCatalog(tools, catalogs[mode]));
-      if (previous) catalogs[mode] = previous;
-      else unique.push(catalogs[mode]);
-    }
-    if (!sameCatalog(catalogs[replay.mode], live)) throw mismatch();
+    this.offers = new VerifiedBridgeOffers(replay, live, compile, sameTool);
   }
 
   get tools(): Catalog {
-    return this.base ?? this.catalogs[this.replay.mode];
+    return this.base ?? this.offers.current;
   }
 
   beforeAssistant(
@@ -125,24 +113,10 @@ class AnthropicBridgeHistory {
     system: string,
     messages: AnthropicMessage[],
   ) {
-    let mode: BridgeOfferMode;
-    if (offer) {
-      if (offer.grant !== this.replay.grant || !Object.hasOwn(this.catalogs, offer.mode))
-        throw mismatch();
-      this.stamped = true;
-      mode = offer.mode;
-    } else {
-      // An upgraded run can have an unstamped prefix, never an unverified gap between stamped turns.
-      if (this.stamped) throw mismatch();
-      this.legacyMode ??= this.replay.legacy.find(
-        (candidate) =>
-          checkedPrefix ===
-          sha(JSON.stringify({ system, tools: this.catalogs[candidate], messages })),
-      );
-      if (!this.legacyMode) throw mismatch();
-      mode = this.legacyMode;
-    }
-    this.select(mode, messages);
+    this.select(
+      this.offers.historical(offer, checkedPrefix, (tools) => ({ system, tools, messages })),
+      messages,
+    );
   }
 
   observed(items: Record<string, unknown>[], calls: ToolCall[]) {
@@ -150,10 +124,10 @@ class AnthropicBridgeHistory {
     this.guarded ||= items.some((b) => !plain(b));
   }
   current(messages: AnthropicMessage[], wire: ReturnType<typeof anthropicControls>) {
-    this.select(this.replay.mode, messages);
+    this.select(this.offers.current, messages);
     if (this.tools.length) wire.tools = this.tools;
     else delete wire.tools;
-    if (!this.catalogs[this.replay.mode].length && (this.tools.length || this.usesInline))
+    if (!this.offers.current.length && (this.tools.length || this.usesInline))
       wire.tool_choice = { type: 'none' };
   }
 
@@ -163,8 +137,7 @@ class AnthropicBridgeHistory {
     for (const tool of tools) this.definitions.set(tool.name, tool);
   }
 
-  private select(mode: BridgeOfferMode, messages: AnthropicMessage[]) {
-    const next = this.catalogs[mode];
+  private select(next: Catalog, messages: AnthropicMessage[]) {
     if (!this.base || !this.declared) {
       this.reset(next);
       return;
@@ -225,17 +198,6 @@ export function anthropicRequestTools(
   const wire = anthropicControls(controls, tools),
     live = wire.tools?.length ? tools : [];
   const r = controls?.bridgeReplay;
-  const history =
-    r &&
-    new AnthropicBridgeHistory(
-      r,
-      {
-        all: raw([...r.published, ...r.caller]),
-        caller: raw(r.caller),
-        published: r.published.length ? raw(r.published) : [],
-      },
-      live,
-      inline,
-    );
+  const history = r && new AnthropicBridgeHistory(r, raw, live, inline);
   return { wire, live, history };
 }

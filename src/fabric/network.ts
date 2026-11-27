@@ -18,7 +18,7 @@ import {
   type WorkResult,
 } from '../core/contracts.js';
 import { type Executor } from './worker.js';
-import { BRIDGE_TOOL_REPLAY } from '../core/tool-choice.js';
+import { BRIDGE_TOOL_REPLAY, QUALIFIED_BRIDGE_REPLAY } from '../core/tool-choice.js';
 import { connectWorker, noAnswer } from './worker-connection.js';
 export { connectWorker };
 import {
@@ -792,6 +792,7 @@ export class NodeHub {
             'sandbox-v1',
             'provider-turn-v1',
             BRIDGE_TOOL_REPLAY,
+            QUALIFIED_BRIDGE_REPLAY,
             'client-tools-v1',
             'image-input-v1',
             'model-catalog-v1',

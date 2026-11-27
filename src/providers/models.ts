@@ -1,5 +1,6 @@
 import type { AgentDefinition, ModelMessage, ModelResult, ToolCall } from '../core/contracts.js';
-import { buildToolDefs } from './model-tools.js';
+import type { BridgeReplayProtocol } from '../core/tool-choice.js';
+import { buildToolDefs, parseToolArguments } from './model-tools.js';
 export { graphTool, delegateInputSchema } from './model-tools.js';
 import type {
   AnthropicBlock,
@@ -18,6 +19,12 @@ import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
 import { readSseStream } from './http-stream.js';
 import { GeminiTurn } from './gemini-turn.js';
+import {
+  ResponsesBridgeHistory,
+  responsesTool,
+  checkResponsesToolProjection,
+  responsesControlFault,
+} from './responses-bridge.js';
 import {
   anthropicRequestTools,
   INLINE_TOOLS_BETA,
@@ -38,27 +45,10 @@ import * as structuredWire from './structured-wire.js';
 import type { NativeTurnControls } from './structured-wire.js';
 export type { NativeTurnControls } from './structured-wire.js';
 
-function parseToolArguments(name: string, raw: string): Record<string, unknown> {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return {};
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return { value: parsed };
-  } catch {
-    throw new Fault(
-      'invalid_model_result',
-      `Model returned invalid JSON arguments for tool ${name}.`,
-      502,
-    );
-  }
-}
-
 export interface ModelDriver {
   readonly providerStateVersion?: 1;
   readonly bridgeReplayVersion?: 1;
+  readonly bridgeReplayProtocol?: BridgeReplayProtocol;
   /** Image input of a driver that has no provider config (docs/images.md); unset: `none`. */
   readonly imageInput?: ProviderImageInput;
   call(
@@ -194,6 +184,8 @@ function replayableResponseItems(items: readonly unknown[]): Record<string, unkn
  */
 export class OpenAIModel implements ModelDriver {
   readonly providerStateVersion = 1 as const;
+  readonly bridgeReplayVersion?: 1;
+  readonly bridgeReplayProtocol?: 'openai-responses';
   private readonly apiKey: string;
   constructor(
     readonly config: ProviderConfig,
@@ -205,6 +197,10 @@ export class OpenAIModel implements ModelDriver {
     if (key === undefined)
       throw new Fault('model_not_configured', providerKeyHint(config, name), 503);
     this.apiKey = key;
+    if (config.kind === 'openai-responses') {
+      this.bridgeReplayVersion = 1;
+      this.bridgeReplayProtocol = 'openai-responses';
+    }
   }
   private async open(
     path: string,
@@ -280,13 +276,30 @@ export class OpenAIModel implements ModelDriver {
     controls?: NativeTurnControls,
   ): Promise<ModelResult> {
     const input: Record<string, unknown>[] = [];
-    const tools = toolDefs.map((t) => ({ type: 'function' as const, ...t, strict: false }));
+    const tools = toolDefs.map(responsesTool);
+    const live = controls?.toolChoice?.mode === 'none' ? [] : tools;
+    const history =
+      controls?.bridgeReplay && new ResponsesBridgeHistory(agent, controls.bridgeReplay, live);
+    const prefix = () => ({ input, tools: history?.tools ?? tools });
     for (const m of messages) {
       if (m.role === 'tool')
         input.push({ type: 'function_call_output', call_id: m.tool_call_id!, output: m.content });
       else if (m.providerState || m.providerItems?.length) {
         const items =
-          replayProviderState(this.config, agent, { input, tools }, m) ?? m.providerItems!;
+          replayBoundState(this.config, agent, m, (checked) => {
+            history?.before(m.bridgeToolOffer, checked, input);
+            return prefix();
+          }) ?? m.providerItems!;
+        if (history) {
+          if (m.providerState)
+            history.observed(items as Record<string, unknown>[], m.tool_calls ?? []);
+          else history.legacyItems(items, m.tool_calls ?? []);
+        } else if (m.bridgeToolOffer && m.providerState) {
+          const native = items as Record<string, unknown>[];
+          checkResponsesToolProjection(native, m.tool_calls ?? []);
+          const fault = responsesControlFault(native, () => live);
+          if (fault) throw fault;
+        }
         let replayable: Record<string, unknown>[];
         try {
           replayable = replayableResponseItems(items as unknown[]);
@@ -310,16 +323,18 @@ export class OpenAIModel implements ModelDriver {
           });
       }
     }
+    const wireControls = structuredWire.openAIResponsesControls(controls, tools.length > 0);
+    history?.current(input, wireControls);
     const response = await this.open(
       'responses',
       {
         model: agent.model,
         input,
-        tools,
+        tools: history?.tools ?? tools,
         stream: true,
         store: false,
         max_output_tokens: agent.limits.maxOutputTokens,
-        ...structuredWire.openAIResponsesControls(controls, tools.length > 0),
+        ...wireControls,
       },
       signal,
       connected,
@@ -371,7 +386,7 @@ export class OpenAIModel implements ModelDriver {
       text,
       calls,
       providerItems: final.output,
-      providerState: captureProviderState(this.config, agent, { input, tools }, final.output, {
+      providerState: captureProviderState(this.config, agent, prefix(), final.output, {
         text,
         calls,
       }),

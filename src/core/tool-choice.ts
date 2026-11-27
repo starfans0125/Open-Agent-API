@@ -11,17 +11,40 @@ export type ToolChoicePolicy =
 /** Which portion of a verified bridge catalog was offered; never an execution grant. */
 const bridgeOfferMode = z.enum(['all', 'caller', 'published']);
 export const BRIDGE_TOOL_REPLAY = 'bridge-tool-replay-v1';
+export const QUALIFIED_BRIDGE_REPLAY = 'bridge-tool-replay-v2';
+export type BridgeReplayProtocol = 'anthropic-messages' | 'openai-responses';
+export const isBridgeReplayProtocol = (p: unknown): p is BridgeReplayProtocol =>
+  p === 'anthropic-messages' || p === 'openai-responses';
+
+/** The v1 driver flag without a protocol was introduced for Anthropic Messages only. */
+export function driverReplayProtocol(
+  driver:
+    | {
+        providerStateVersion?: 1;
+        bridgeReplayVersion?: 1;
+        bridgeReplayProtocol?: BridgeReplayProtocol;
+      }
+    | undefined,
+) {
+  return driver?.providerStateVersion === 1 && driver.bridgeReplayVersion === 1
+    ? (driver.bridgeReplayProtocol ?? 'anthropic-messages')
+    : undefined;
+}
 export type BridgeOfferMode = z.infer<typeof bridgeOfferMode>;
 export type BridgeToolOffer = { grant: string; mode: BridgeOfferMode };
 export const bridgeReplayWorkSchema = z
   .object({
     grant: z.string().regex(/^[a-f0-9]{64}$/),
     mode: bridgeOfferMode,
+    /** Omitted on the original Anthropic v1 wire, including when talking to a v1-only worker. */
+    protocol: z.literal('openai-responses').optional(),
     publishedNames: z.array(z.string().min(1).max(128)).max(100),
     legacy: z.array(bridgeOfferMode).max(3),
   })
   .strict();
 export type BridgeReplayWork = z.infer<typeof bridgeReplayWorkSchema>;
+export const replayWorkProtocol = (work: BridgeReplayWork): BridgeReplayProtocol =>
+  work.protocol ?? 'anthropic-messages';
 
 /** Whether the caller requires at least one caller tool call in this turn. */
 export function isForcedToolChoice(

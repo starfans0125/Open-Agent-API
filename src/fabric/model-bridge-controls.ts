@@ -1,5 +1,5 @@
 import type { AgentDefinition, Work } from '../core/contracts.js';
-import { bridgeReplayWorkSchema } from '../core/tool-choice.js';
+import { bridgeReplayWorkSchema, replayWorkProtocol } from '../core/tool-choice.js';
 import { Fault } from '../core/util.js';
 import type { NativeTurnControls } from '../providers/structured-wire.js';
 import { modelToolDefinition } from '../providers/model-tools.js';
@@ -26,6 +26,7 @@ export function modelWorkControls(
   const checked = bridgeReplayWorkSchema.safeParse(work.bridgeReplay);
   if (!checked.success) throw invalid();
   const { grant, mode, legacy, publishedNames } = checked.data;
+  const protocol = replayWorkProtocol(checked.data);
   const names = new Set(publishedNames);
   const published = agent.tools.slice(0, publishedCount).filter((t) => names.has(t.name));
   const caller = agent.tools.slice(publishedCount);
@@ -47,9 +48,8 @@ export function modelWorkControls(
     offered.size !== work.toolNames.length ||
     offered.size !== active.length ||
     !active.every((t) => offered.has(t.name)) ||
-    !work.messages.some(
-      (m) => m.role === 'assistant' && m.providerState?.protocol === 'anthropic-messages',
-    )
+    !work.messages.some((m) => m.role === 'assistant' && m.providerState?.protocol === protocol) ||
+    work.messages.some((m) => m.providerState && m.providerState.protocol !== protocol)
   )
     throw invalid();
   return {

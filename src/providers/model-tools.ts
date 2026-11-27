@@ -1,5 +1,23 @@
 import type { AgentDefinition, ToolBinding } from '../core/contracts.js';
 import { GRAPH_LIMITS } from '../core/limits.js';
+import { Fault } from '../core/util.js';
+
+export function parseToolArguments(name: string, raw: string): Record<string, unknown> {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+      return parsed as Record<string, unknown>;
+    return { value: parsed };
+  } catch {
+    throw new Fault(
+      'invalid_model_result',
+      `Model returned invalid JSON arguments for tool ${name}.`,
+      502,
+    );
+  }
+}
 
 export const graphTool = {
   name: 'execute_graph',

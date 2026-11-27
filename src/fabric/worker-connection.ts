@@ -3,7 +3,7 @@ import { WebSocket } from 'ws';
 import { type WorkerConfig, validateEndpoint } from '../config/config.js';
 import type { Work, WorkEvent } from '../core/contracts.js';
 import { LIMITS } from '../core/limits.js';
-import { BRIDGE_TOOL_REPLAY } from '../core/tool-choice.js';
+import { BRIDGE_TOOL_REPLAY, QUALIFIED_BRIDGE_REPLAY } from '../core/tool-choice.js';
 import {
   Fault,
   boundedJson,
@@ -178,6 +178,8 @@ async function workerConnection(
             negotiated.providerState = metadataUpdates && features.includes('provider-turn-v1');
             negotiated.bridgeReplay =
               negotiated.providerState && features.includes(BRIDGE_TOOL_REPLAY);
+            negotiated.qualifiedReplay =
+              negotiated.bridgeReplay && features.includes(QUALIFIED_BRIDGE_REPLAY);
             negotiated.clientTools = metadataUpdates && features.includes('client-tools-v1');
             negotiated.imageInput = metadataUpdates && features.includes('image-input-v1');
             negotiated.modelCatalogs = metadataUpdates && features.includes('model-catalog-v1');
@@ -354,7 +356,8 @@ async function workerConnection(
                 msg.type === 'execute' &&
                 work.kind === 'model' &&
                 work.bridgeReplay &&
-                !negotiated.bridgeReplay
+                (!negotiated.bridgeReplay ||
+                  (work.bridgeReplay.protocol !== undefined && !negotiated.qualifiedReplay))
               )
                 throw new Fault(
                   'provider_state_unsupported',

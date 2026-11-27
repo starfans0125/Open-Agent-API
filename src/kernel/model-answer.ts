@@ -1,8 +1,9 @@
 import type { ModelResult, Usage } from '../core/contracts.js';
-import type { BridgeToolOffer } from '../core/tool-choice.js';
+import { isBridgeReplayProtocol, type BridgeToolOffer } from '../core/tool-choice.js';
 import { Fault, RunErrorFault } from '../core/util.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import { checkAnthropicToolProjection } from '../providers/anthropic-bridge.js';
+import { checkResponsesToolProjection } from '../providers/responses-bridge.js';
 import type { ModelContextWitness } from '../store/model-turns.js';
 import { prepareToolPlan, type ToolPlanMessage } from './model-context.js';
 
@@ -15,7 +16,7 @@ type Decision =
 function nativeBridgeStamp(state: ModelResult['providerState'], offer?: BridgeToolOffer) {
   if (!offer || !state) return;
   try {
-    if (Object.getOwnPropertyDescriptor(state, 'protocol')?.value === 'anthropic-messages')
+    if (isBridgeReplayProtocol(Object.getOwnPropertyDescriptor(state, 'protocol')?.value))
       return { ...offer };
   } catch {
     /* not a readable envelope */
@@ -91,8 +92,14 @@ export function captureModelAnswer(
       text,
       calls: view.tool_calls,
     });
-    if (view.bridgeToolOffer)
+    if (view.bridgeToolOffer && view.providerState.protocol === 'anthropic-messages')
       checkAnthropicToolProjection(view.providerState.items, view.tool_calls);
+    if (
+      view.bridgeToolOffer &&
+      view.providerState.protocol === 'openai-responses' &&
+      finish !== 'length'
+    )
+      checkResponsesToolProjection(view.providerState.items, view.tool_calls);
   }
   return { ...facts, decision };
 }

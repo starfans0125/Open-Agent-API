@@ -1,6 +1,12 @@
 import path from 'node:path';
 import { AgentModelCatalogs } from './agent-models.js';
 import { selectModelTools, validateModelWork } from '../core/work-manifest.js';
+import {
+  driverReplayProtocol,
+  replayWorkProtocol,
+  isBridgeReplayProtocol,
+  type BridgeReplayProtocol,
+} from '../core/tool-choice.js';
 import { modelWorkControls } from './model-bridge-controls.js';
 import { executeNative, collectNativeArtifacts } from './native-executor.js';
 import { ProjectWorkspaces } from './project-workspaces.js';
@@ -135,6 +141,14 @@ export class WorkerRuntime implements Executor {
     } else this.sandboxChecked = Promise.resolve();
   }
   advertisement(): NodeAdvertisement {
+    const replays: [string, BridgeReplayProtocol][] = [];
+    for (const [name, cfg] of Object.entries(this.config.providers))
+      if (!this.providedDrivers.has(name) && isBridgeReplayProtocol(cfg.kind))
+        replays.push([name, cfg.kind]);
+    for (const name of this.providedDrivers) {
+      const protocol = driverReplayProtocol(this.drivers.get(name));
+      if (protocol) replays.push([name, protocol]);
+    }
     const mcpReady = new Map(
       Object.keys(this.config.mcp).map((name) => [name, mcpConfigured(this.config, name)]),
     );
@@ -216,16 +230,10 @@ export class WorkerRuntime implements Executor {
           ],
         },
         imageInput: img.imageInputAdvert(this.config, this.drivers),
-        bridgeReplayProviders: [
-          ...Object.entries(this.config.providers)
-            .filter(
-              ([name, cfg]) => !this.providedDrivers.has(name) && cfg.kind === 'anthropic-messages',
-            )
-            .map(([name]) => name),
-          ...[...this.providedDrivers].filter(
-            (name) => this.drivers.get(name)?.bridgeReplayVersion === 1,
-          ),
-        ],
+        bridgeReplayProviders: replays
+          .filter(([, p]) => p === 'anthropic-messages')
+          .map(([name]) => name),
+        ...(replays.length ? { bridgeReplayProtocols: Object.fromEntries(replays) } : {}),
         providerStateProviders: [
           ...new Set([
             ...Object.entries(this.config.providers)
@@ -430,7 +438,10 @@ export class WorkerRuntime implements Executor {
       );
       if (!driver)
         throw new Fault('provider_unavailable', 'Model provider is not configured.', 503);
-      if (work.bridgeReplay && driver.bridgeReplayVersion !== 1)
+      if (
+        work.bridgeReplay &&
+        driverReplayProtocol(driver) !== replayWorkProtocol(work.bridgeReplay)
+      )
         throw new Fault(
           'provider_state_unsupported',
           'This driver cannot resume a native caller-tool policy transition.',
