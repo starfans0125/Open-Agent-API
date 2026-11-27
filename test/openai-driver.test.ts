@@ -176,6 +176,43 @@ test('超时只管到收到响应头：迟迟不响应会失败，已经开始�
   );
 });
 
+test('a complete diagnostic prefix releases a real non-OK HTTP response before the server ends it', async () => {
+  const closed = Promise.withResolvers<boolean>();
+  let requests = 0;
+  await withServer(
+    (_req, res) => {
+      requests++;
+      res.once('close', () => closed.resolve(res.writableEnded));
+      res.writeHead(422, { 'content-type': 'text/plain' });
+      res.write('stream_options: private fixture'.padEnd(4096, ' '));
+    },
+    async (baseUrl) => {
+      const stop = AbortSignal.timeout(5000);
+      await assert.rejects(
+        driver(baseUrl, 'openai-responses').call(
+          agent(),
+          [{ role: 'user', content: 'fixture' }],
+          stop,
+          () => {},
+        ),
+        (e: Fault) =>
+          e.code === 'upstream_incompatible' &&
+          e.message.includes('streamUsage') &&
+          !e.message.includes('private fixture'),
+      );
+      const disconnected = await Promise.race([
+        closed.promise,
+        new Promise<never>((_, reject) => {
+          if (stop.aborted) reject(stop.reason);
+          else stop.addEventListener('abort', () => reject(stop.reason), { once: true });
+        }),
+      ]);
+      assert.equal(disconnected, false);
+      assert.equal(requests, 1);
+    },
+  );
+});
+
 test('调用方取消时报 cancelled；流没有结束标记时报 upstream_truncated', async () => {
   await withServer(
     (_req, res) => {

@@ -2,12 +2,20 @@ import { Fault, checkAbort } from '../core/util.js';
 
 type ReadLimits = { maxBytes?: number; limitCode?: string };
 
-async function* responseChunks(
+/** Release an unused body without waiting for the transport or disturbing another reader. */
+export function discardResponseBody(response: Response | undefined): void {
+  const body = response?.body;
+  if (body && !body.locked) void body.cancel().catch(() => {});
+}
+
+/** With allowInBudgetPrefix, a consumer may finish at the limit; reading past it still fails. */
+export async function* responseChunks(
   response: Response,
   signal: AbortSignal,
   { maxBytes = 8 * 1024 * 1024, limitCode = 'upstream_output_limit' }: ReadLimits,
   allowInBudgetPrefix = false,
 ): AsyncGenerator<Uint8Array> {
+  if (signal.aborted) discardResponseBody(response);
   checkAbort(signal);
   if (!response.body) return;
   const reader = response.body.getReader();

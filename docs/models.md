@@ -142,7 +142,8 @@ Lists the configured providers: protocol, endpoint, where the key comes from and
 resolves (as seen by the running gateway when there is one, otherwise by this terminal), whether
 the endpoint answers, its models, and which agents use it. Loopback endpoints are probed
 automatically. Hosted endpoints are only contacted with `--check`, and then only their model-list
-endpoint is requested (no generation, no token cost).
+endpoint is requested (no generation, no token cost). The probe's deadline covers the response
+body as well as the headers; a catalog over 1 MiB is rejected, never returned as a partial list.
 
 ## When a run fails
 
@@ -156,8 +157,10 @@ Errors name the provider, its endpoint and what to change:
 | `upstream_incompatible` | HTTP 400/422 naming a field | the message names the setting: `maxTokensField`, `streamUsage`, `imageInput`, or a model with tool support |
 | `upstream_rate_limited` | HTTP 429 | retry later or check your quota |
 
-The upstream response body is only inspected to classify the failure; it is never copied into the
-message a caller sees.
+Only HTTP 400 and 422 need a diagnostic body. The native provider reader inspects at most
+the first 4 KiB and waits at most two seconds after headers (less if `timeoutMs` is shorter).
+If the body stalls or breaks, it uses the available prefix and the HTTP status. Other failure
+statuses need no body. Raw upstream diagnostics are never copied into the caller's error.
 
 ## Agent Model Catalogs and Orchestration
 

@@ -5,15 +5,38 @@
  */
 import type { ProviderConfig } from '../config/config.js';
 import { Fault } from '../core/util.js';
+import { discardResponseBody, responseChunks } from './http-stream.js';
 
-const read = async (response: Response): Promise<string> => {
-  try {
-    const text = await response.text();
-    return text.slice(0, 4096).toLowerCase();
-  } catch {
+const HINT_BYTES = 4096;
+const HINT_WAIT_MS = 2000;
+
+async function readHint(
+  response: Response,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!response.body || response.bodyUsed || response.body.locked || signal?.aborted) {
+    discardResponseBody(response);
     return '';
   }
-};
+  const timeout = new AbortController();
+  const reading = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  const prefix = new Uint8Array(HINT_BYTES);
+  let used = 0;
+  const timer = setTimeout(() => timeout.abort(), Math.min(HINT_WAIT_MS, timeoutMs));
+  try {
+    for await (const chunk of responseChunks(response, reading, { maxBytes: HINT_BYTES }, true)) {
+      prefix.set(chunk, used);
+      used += chunk.byteLength;
+      if (used === HINT_BYTES) break;
+    }
+  } catch {
+    // Diagnostics are optional. The HTTP status and already received bytes are still known.
+  } finally {
+    clearTimeout(timer);
+  }
+  return new TextDecoder().decode(prefix.subarray(0, used)).toLowerCase();
+}
 
 /** Known request fields that some compatible services reject, and the setting that avoids each. */
 const INCOMPATIBLE: readonly [RegExp, (c: Pick<ProviderConfig, 'maxTokensField'>) => string][] = [
@@ -39,14 +62,18 @@ const INCOMPATIBLE: readonly [RegExp, (c: Pick<ProviderConfig, 'maxTokensField'>
 
 export async function upstreamFault(
   name: string | undefined,
-  config: Pick<ProviderConfig, 'baseUrl' | 'maxTokensField'>,
+  config: Pick<ProviderConfig, 'baseUrl' | 'maxTokensField'> &
+    Partial<Pick<ProviderConfig, 'timeoutMs'>>,
   response: Response,
   model: string,
+  readSignal?: AbortSignal,
 ): Promise<Fault> {
   const who = `Model provider ${name ?? '(unnamed)'} (${config.baseUrl})`;
   const status = response.status;
-  const body = status === 400 || status === 404 || status === 422 ? await read(response) : '';
-  await response.body?.cancel().catch(() => {});
+  let body = '';
+  if (status === 400 || status === 422)
+    body = await readHint(response, config.timeoutMs ?? HINT_WAIT_MS, readSignal);
+  else discardResponseBody(response);
   if (status === 429)
     return new Fault(
       'upstream_rate_limited',

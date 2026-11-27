@@ -188,6 +188,7 @@ export class OpenAIModel implements ModelDriver {
         this.config,
         response,
         (body as { model: string }).model,
+        signal,
       );
     return response;
   }
@@ -452,6 +453,7 @@ export class AnthropicModel implements ModelDriver {
     const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
     const deadline = AbortSignal.timeout(this.config.timeoutMs);
     const combinedSignal = AbortSignal.any([signal, deadline]);
+    let rejectedBeforeDeadline = false;
 
     try {
       const response = await fetch(url, {
@@ -474,7 +476,10 @@ export class AnthropicModel implements ModelDriver {
         }),
       });
 
-      if (!response.ok) throw await upstreamFault(this.name, this.config, response, agent.model);
+      if (!response.ok) {
+        rejectedBeforeDeadline = !deadline.aborted;
+        throw await upstreamFault(this.name, this.config, response, agent.model, combinedSignal);
+      }
 
       let text = '';
       let inputTokens: number | undefined;
@@ -682,7 +687,8 @@ export class AnthropicModel implements ModelDriver {
       };
     } catch (error) {
       if (signal.aborted) throw new Fault('cancelled', 'Model request cancelled.', 409);
-      if (deadline.aborted)
+      // A deadline during optional diagnostics cannot erase an HTTP rejection already observed.
+      if (deadline.aborted && !rejectedBeforeDeadline)
         throw new Fault(
           'upstream_timeout',
           'Anthropic provider exceeded its request deadline.',
@@ -818,6 +824,7 @@ export class GeminiModel implements ModelDriver {
     const url = `${apiRoot}/${modelPath}:streamGenerateContent?alt=sse`;
     const deadline = AbortSignal.timeout(this.config.timeoutMs);
     const combinedSignal = AbortSignal.any([signal, deadline]);
+    let rejectedBeforeDeadline = false;
 
     const wire = structuredWire.geminiControls(controls, tools.length > 0);
     history?.current(wire, controls?.toolChoice);
@@ -843,7 +850,10 @@ export class GeminiModel implements ModelDriver {
         }),
       });
 
-      if (!response.ok) throw await upstreamFault(this.name, this.config, response, agent.model);
+      if (!response.ok) {
+        rejectedBeforeDeadline = !deadline.aborted;
+        throw await upstreamFault(this.name, this.config, response, agent.model, combinedSignal);
+      }
 
       let text = '';
       let finishReason: string | null = null;
@@ -955,7 +965,7 @@ export class GeminiModel implements ModelDriver {
       };
     } catch (error) {
       if (signal.aborted) throw new Fault('cancelled', 'Model request cancelled.', 409);
-      if (deadline.aborted)
+      if (deadline.aborted && !rejectedBeforeDeadline)
         throw new Fault('upstream_timeout', 'Gemini provider exceeded its request deadline.', 504);
       if (error instanceof Fault) throw error;
       throw new Fault('upstream_failed', `Gemini provider request failed: ${String(error)}`, 502);

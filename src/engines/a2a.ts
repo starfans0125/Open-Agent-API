@@ -25,7 +25,7 @@ import {
   type A2ATaskReceipt,
   type A2ATaskObservation,
 } from '../core/a2a-receipt.js';
-import { readResponseText, readSseStream } from '../providers/http-stream.js';
+import { discardResponseBody, readResponseText, readSseStream } from '../providers/http-stream.js';
 import { AGENT_IO_LIMITS, bounded, record, type Emit } from './shared.js';
 import {
   eventOf,
@@ -99,7 +99,7 @@ async function taskSnapshot(
       requestId,
     );
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      discardResponseBody(response);
       return undefined;
     }
     const envelope = matchingA2AReply(
@@ -358,7 +358,7 @@ export async function runA2A(
       sendId,
     );
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      discardResponseBody(response);
       throw new Fault(
         response.status === 401 || response.status === 403
           ? 'adapter_auth_required'
@@ -481,7 +481,7 @@ export async function probeA2A(adapter: A2AAdapterConfig, fetchImpl: FetchLike =
       headers: headers(adapter, 'application/json', adapter.protocolVersion ?? '1.0'),
     }).catch(() => undefined);
     if (!response?.ok) {
-      await response?.body?.cancel().catch(() => {});
+      discardResponseBody(response);
       continue;
     }
     const raw = await readResponseText(response, signal, {

@@ -5,7 +5,9 @@
  * endpoints unless the caller opts in.
  */
 import type { ProviderConfig, WorkerConfig } from '../config/config.js';
+import { Fault } from '../core/util.js';
 import { providerApiKey, providerKeySource } from './provider-key.js';
+import { discardResponseBody, readResponseText } from './http-stream.js';
 
 export type ProviderStatus = {
   name: string;
@@ -73,24 +75,20 @@ export async function probeProvider(
   timeoutMs = 3000,
 ): Promise<ProbeResult> {
   const { url, headers } = listRequest(p, providerApiKey(p, env) ?? '');
+  let deadline: AbortSignal | undefined;
   try {
+    deadline = AbortSignal.timeout(timeoutMs);
     const r = await fetch(url, {
       headers,
       redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: deadline,
     });
     if (!r.ok) {
-      await r.body?.cancel().catch(() => {});
+      discardResponseBody(r);
       return { reachable: true, status: r.status };
     }
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    for await (const chunk of r.body ?? []) {
-      bytes += chunk.length;
-      if (bytes > 1_048_576) return { reachable: false, error: 'model list exceeds 1 MiB' };
-      chunks.push(chunk);
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+    const raw = await readResponseText(r, deadline, { maxBytes: 1_048_576 });
+    const body = JSON.parse(raw) as {
       data?: { id?: unknown }[];
       models?: { name?: unknown }[];
     };
@@ -107,9 +105,14 @@ export async function probeProvider(
     );
     return { reachable: true, status: r.status, models: [...new Set(ids)].slice(0, 200) };
   } catch (error) {
+    if (error instanceof Fault && error.code === 'upstream_output_limit')
+      return { reachable: false, error: 'model list exceeds 1 MiB' };
     return {
       reachable: false,
-      error: (error as Error).name === 'TimeoutError' ? 'timeout' : 'connection failed',
+      error:
+        deadline?.aborted || (error as Error | null | undefined)?.name === 'TimeoutError'
+          ? 'timeout'
+          : 'connection failed',
     };
   }
 }

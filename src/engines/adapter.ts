@@ -12,7 +12,7 @@ import {
 import { Fault, redact } from '../core/util.js';
 import type { NativeResult } from './native.js';
 import type { WorkEvent } from '../core/contracts.js';
-import { readResponseText } from '../providers/http-stream.js';
+import { discardResponseBody, readResponseText } from '../providers/http-stream.js';
 import { AGENT_IO_LIMITS, bounded, safeEmit, type Emit } from './shared.js';
 
 const MAX_STREAM_TEXT = AGENT_IO_LIMITS.textChars;
@@ -107,7 +107,7 @@ export async function runAdapter(
       body: JSON.stringify(request),
     });
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      discardResponseBody(response);
       throw new Fault('adapter_failed', `Adapter returned HTTP ${response.status}.`, 502);
     }
     if (!response.body)
