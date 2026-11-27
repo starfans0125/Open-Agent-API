@@ -353,6 +353,7 @@ const ROWS: Row[] = [
   ['tunnel_timeout', 504, 'client', _, '等待 cloudflared 公网地址超时'],
   ['output_exists', 400, 'client', _, '输出文件或目录已存在'],
   ['download_publish_unavailable', 409, 'client', _, '不能将下载原子提交到指定的新文件名', '从报错给出的暂存位置取回完整文件，不要覆盖已有目标'],
+  ['output_publish_unavailable', 409, 'client', _, '不能将导出文件原子提交到指定的新文件名', '从报错给出的暂存位置取回完整导出，不要覆盖已有目标'],
   ['tool_conflict', 400, 'client', _, '所选工具配置与已有引用或能力重复'],
   ['host_binding', 400, 'client', _, '所选工具属于另一个 worker 节点'],
   ['mcp_descriptor_too_large', 400, 'client', _, '所选工具的元数据超过 200 KiB'],

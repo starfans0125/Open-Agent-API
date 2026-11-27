@@ -17,7 +17,7 @@ import {
   oaaSourceHasComments,
 } from './lang/lang.js';
 import { GatewayClient } from './client/client.js';
-import { saveDownloadedFile } from './client/download-output.js';
+import { saveDownloadedFile, saveGeneratedFile } from './client/file-output.js';
 import { formatReviewedBundle, readReviewedBundle } from './client/reviewed-bundle.js';
 import { connectWorker } from './fabric/network.js';
 import { serveMcp } from './client/mcp.js';
@@ -318,12 +318,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       },
     };
     const output = path.resolve(values.out);
-    await writePrivate(
-      path.dirname(output),
-      path.basename(output),
-      JSON.stringify(config, null, 2) + '\n',
-      true,
-    );
+    await saveGeneratedFile(output, JSON.stringify(config, null, 2) + '\n');
     print({ file: output, installed_globally: false });
     return;
   }
@@ -347,7 +342,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (oaaSourceHasComments(source)) process.stderr.write(`${pick(CLI_TEXT.fmtDropsComments)}\n`);
     if (values.out) {
       const output = path.resolve(values.out);
-      await writePrivate(path.dirname(output), path.basename(output), formatted, true);
+      await saveGeneratedFile(output, formatted);
       print({ file: output, formatted: true });
     } else {
       process.stdout.write(formatted);
@@ -361,7 +356,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const source = decompileToOaaLang(agentDef);
     if (values.out) {
       const output = path.resolve(values.out);
-      await writePrivate(path.dirname(output), path.basename(output), source, true);
+      await saveGeneratedFile(output, source);
       print({ file: output, agent: agentDef.id });
     } else {
       process.stdout.write(source);
@@ -379,7 +374,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (command === 'build') {
       if (!values.out) throw new Fault('arguments', 'build requires --out.');
       const out = path.resolve(values.out);
-      await writePrivate(path.dirname(out), path.basename(out), formatReviewedBundle(bundle), true);
+      await saveGeneratedFile(out, formatReviewedBundle(bundle));
       print({
         file: out,
         agent: bundle.agent.id,

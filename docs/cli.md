@@ -189,6 +189,8 @@ Explicit assets and imported skill files share a maximum of 500 files and 8 MiB 
 
 `build --out` normally writes two-space JSON and a final newline. If indentation alone would take the file over 12 MiB, the CLI writes compact JSON; it omits the final newline only if there is no room. The content and version digest are unchanged. `publish-bundle` can also read older two-space files whose formatting pushed them over 12 MiB. It reads the selected regular file through EOF, requires valid UTF-8 JSON and checks the same bundle limits and digests before sending. Formatting does not increase the gateway allowance.
 
+For `build`, `fmt`, `decompile` and `integration`, `--out` creates a new file only after the complete UTF-8 output has been flushed and closed. Existing files are never replaced. If the filesystem cannot install the new name exclusively, `output_publish_unavailable` reports the complete staged file, not a successful export at the destination. An interrupted process may leave a `.oaa-export-*` directory; subsequent runs do not delete it.
+
 ## Call agents and read results
 
 | Command | What it does | Example |

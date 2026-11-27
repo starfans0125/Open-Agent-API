@@ -295,6 +295,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   tunnel_timeout: ['Timed out waiting for the cloudflared public URL.'],
   output_exists: ['The output file or directory already exists.'],
   download_publish_unavailable: ['The download cannot be published atomically to the requested new name.', 'Retrieve the complete file from the reported staging path without overwriting an existing destination.'],
+  output_publish_unavailable: ['The export cannot be published atomically to the requested new name.', 'Retrieve the complete export from the reported staging path without overwriting an existing destination.'],
   tool_conflict: ['The selected tool configuration duplicates an existing reference or capability.'],
   host_binding: ['The selected tool belongs to another worker node.'],
   mcp_descriptor_too_large: ['The selected tool\'s metadata exceeds 200 KiB.'],

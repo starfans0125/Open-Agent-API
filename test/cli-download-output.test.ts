@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import {
   lstat,
@@ -17,7 +16,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { startOutputCli } from './cli-output-child.js';
 
 const missing = (name: string) => assert.rejects(lstat(name), { code: 'ENOENT' });
 const content = (id: string) => Buffer.from('fixture download: ' + id + '\0\n');
@@ -52,8 +51,7 @@ async function fixture(t: TestContext) {
   );
   const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   function start(kind: 'download' | 'agent', id: string, fault = '', dest = out) {
-    const proc = fork(
-      path.resolve('dist/src/cli.js'),
+    return startOutputCli(
       [
         kind,
         id,
@@ -65,32 +63,10 @@ async function fixture(t: TestContext) {
         url,
         ...(kind === 'agent' ? ['--agent-version', 'pinned'] : []),
       ],
-      {
-        execArgv: fault
-          ? [
-              '--import',
-              pathToFileURL(path.resolve('test/fixtures/download-output-fault.mjs')).href,
-            ]
-          : [],
-        env: {
-          ...process.env,
-          OAA_TEST_DOWNLOAD_DIR: dir,
-          OAA_TEST_DOWNLOAD_OUT: dest,
-          OAA_TEST_DOWNLOAD_FAULT: fault,
-        },
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      },
+      dir,
+      dest,
+      fault,
     );
-    let stdout = '',
-      stderr = '';
-    proc.stdout!.on('data', (chunk) => {
-      stdout += chunk;
-    });
-    proc.stderr!.on('data', (chunk) => {
-      stderr += chunk;
-    });
-    const ended = once(proc, 'close').then(([code]) => ({ code, stdout, stderr }));
-    return { proc, ended };
   }
   return { dir, out, start };
 }
