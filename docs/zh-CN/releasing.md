@@ -58,7 +58,7 @@ OAA_DESKTOP_HOME="$(mktemp -d)" OAA_DESKTOP_PORT=18787 "release/macos/Open Agent
 4. **首次启动对话框**：在全新的 `OAA_DESKTOP_HOME` 目录上第一次启动时，必须出现一次标题为「首次启动：已为你做好这些准备」的面板。它列出 `agent/sample`、这台 Mac 上找到的引擎（没找到就明说没找到），以及去哪里关掉某个引擎；点「查看「执行机器」页」会打开那一页。⌘Q 后用同一个目录再启动一次，它不能再出现。
 5. **语言**：在「系统设置 › 语言与地区」里把中文放第一位，重启应用：菜单、「关于」、状态栏菜单和对话框都是中文；把英文放第一位则都是英文。控制台自己的语言（设置里）不受应用影响。「关于」里显示的是 `package.json` 的版本号。
 
-**做过什么。** 2026-11-14 项目所有者在一台 Apple 芯片的 Mac 上，用隔离方式运行发布模式构建的包，亲手做了一次，确认了：控制台直接是已连接状态、没有连接对话框（第 1 项的一部分）；首次启动面板出现（第 4 项的前半）；刷新（⌘R）后仍然已连接（第 3 项的第一部分）；「关于」里的版本号正确；菜单与对话框跟随系统语言（第 5 项，但只看了所有者当前的系统语言）。2026-11-18 已在同一台 Apple 芯片 Mac 上通过 `npm run desktop:smoke:matrix`（覆盖源码与打包版 `/Applications/Open Agent API.app`）及挂盘 `0.0.70` 发布版 `.dmg` 的完整 `scripts/smoke-release.mjs` 自动化实测补齐：同目录第二次启动不再弹首次引导（第 4 项的其余部分）、崩溃遗留孤儿网关识别与复用、「断开连接」后再 ⌘R 刷新及同目录重开（第 3 项的其余部分）、控制台内 `zh`/`en` 切换重载保持登录、工作台内联审批 + 托盘快捷面板 + Dock 角标，以及 `portHeldByOther`、`portHeldByGateway`、`invalidConfigPort` 三类端口/配置异常提示（第 2 项）。**还没有检查的**：macOS「系统设置 › 语言与地区」切换重启后的系统菜单双语实测（第 5 项的其余部分）；Intel 芯片的包；常规非隔离安装（默认数据目录、端口 8787）除健康检查与控制台打开外的主观交互巡检；OS 原生审批通知弹窗点击跳转；以及 Windows 启动器的双语提示与 Windows/Linux 真机桌面验收（CI 仅含单元测试与 PowerShell 语法检查）。后续发布之前，请把这次改动涉及的检查再跑一遍。
+**做过什么。** 2026-11-14 项目所有者在一台 Apple 芯片的 Mac 上，用隔离方式运行发布模式构建的包，亲手做了一次，确认了：控制台直接是已连接状态、没有连接对话框（第 1 项的一部分）；首次启动面板出现（第 4 项的前半）；刷新（⌘R）后仍然已连接（第 3 项的第一部分）；「关于」里的版本号正确；菜单与对话框跟随系统语言（第 5 项，但只看了所有者当前的系统语言）。2026-11-18 已在同一台 Apple 芯片 Mac 上通过 `npm run desktop:smoke:matrix`（覆盖源码与打包版 `/Applications/Open Agent API.app`）及挂盘 `0.0.70` 发布版 `.dmg` 的完整 `scripts/smoke-release.mjs` 自动化实测补齐：同目录第二次启动不再弹首次引导（第 4 项的其余部分）、崩溃遗留孤儿网关识别与复用、「断开连接」后再 ⌘R 刷新及同目录重开（第 3 项的其余部分）、控制台内 `zh`/`en` 切换重载保持登录、工作台内联审批 + 托盘快捷面板 + Dock 角标，以及 `portHeldByOther`、`portHeldByGateway`、`invalidConfigPort` 三类端口/配置异常提示（第 2 项）。**还没有检查的**：macOS「系统设置 › 语言与地区」切换重启后的系统菜单双语实测（第 5 项的其余部分）；Intel Mac 实机上的人工桌面验收；常规非隔离安装（默认数据目录、端口 8787）除健康检查与控制台打开外的主观交互巡检；OS 原生审批通知弹窗点击跳转；以及 Windows 启动器的双语提示与 Windows/Linux 真机桌面验收（发布运行器会自动启动并检查成品桌面，不能代替上述人工验收）。后续发布之前，请把这次改动涉及的检查再跑一遍。
 
 ## 本机开发打包与发布打包
 
@@ -148,13 +148,13 @@ CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上跑完整的 `npm run 
 
 ## Linux 包、npm 包与 Docker 镜像
 
-- **Linux 包**（`scripts/package-all.mjs linux`，模板在 `scripts/package-linux.mjs`）：`Open-Agent-API-<版本>-linux-<x64|arm64>.tar.gz`，解开是 `Open-Agent-API-linux-<arch>/`：`oaa`（POSIX sh 启动脚本，跟随符号链接，优先用 `runtime/bin/node`）、`app/`、`runtime/`（官方 Node）、`install.sh`、`README-LINUX.txt`。没有桌面外壳。`scripts/install.sh` 是给 `curl | sh` 用的安装脚本（下载、校验 `SHA256SUMS`、解压到 `~/.local/share/open-agent-api`、在 `~/.local/bin/oaa` 放符号链接；`--version`、`--prefix`、`--uninstall`），主体全在函数里且最后一行是 `{ main "$@"; }`，下载被截断时 shell 因语法不完整而不执行任何东西（测试在每个换行处和最后一行的每个前缀处截断来验证）。随包的与发布页上的那份由 `scripts/stamp-install.mjs` 盖上版本号，只安装自己所属的版本；源码里没盖章的副本会改去解析最新发布的标签。
+- **Linux 包**（`scripts/package-all.mjs linux`，模板在 `scripts/package-linux.mjs`）：`Open-Agent-API-<版本>-linux-<x64|arm64>.tar.gz`，解开是 `Open-Agent-API-linux-<arch>/`：`oaa`（POSIX sh 启动脚本，跟随符号链接，优先用 `runtime/bin/node`）、`app/`、`runtime/`（官方 Node）、`install.sh`、`README-LINUX.txt`。`open-agent-api-desktop` 启动 `desktop/` 中随包附带的 Electron 程序。`scripts/install.sh` 是给 `curl | sh` 用的安装脚本（下载、校验 `SHA256SUMS`、解压到 `~/.local/share/open-agent-api`、在 `~/.local/bin/oaa` 放符号链接；`--version`、`--prefix`、`--uninstall`），主体全在函数里且最后一行是 `{ main "$@"; }`，下载被截断时 shell 因语法不完整而不执行任何东西（测试在每个换行处和最后一行的每个前缀处截断来验证）。随包的与发布页上的那份由 `scripts/stamp-install.mjs` 盖上版本号，只安装自己所属的版本；源码里没盖章的副本会改去解析最新发布的标签。
 - **npm 包**：`npm pack` 产出 `open-agent-api-<版本>.tgz`（`package.json` 保持 `private: true`，不会误发到 npm 官方源，是否发布由所有者决定），`prepack` 先清掉并重新编译 `dist/`。`release.yml` 的 `npm-package` 作业打包、用 `npm install -g --prefix` 装到临时目录、跑同一个烟雾测试，再用 `npx --package <tgz> oaa --help` 验证依赖被提升到包旁边时也能启动；tgz 作为发布产物上传并写进 `SHA256SUMS`。用户安装：`npm install -g <发布页上 tgz 的地址>`。
 - **Docker 镜像**：`Dockerfile`（多阶段、`node:24-slim`、非 root 的 `node` 用户、`/data` 数据卷、`HEALTHCHECK` 打 `/healthz`、生产依赖里没有专有 SDK）、`.dockerignore`、`docker-compose.yml`（端口只映射到宿主机回环 `127.0.0.1:8787`）、`scripts/docker-entrypoint.mjs`（容器内网关监听 `0.0.0.0`，因为端口映射需要；`allowedHosts` 的默认值只含回环名，所以从宿主机访问 `http://127.0.0.1:8787` 的 Host 校验通过，对外暴露只由 compose 的回环映射限制；首次启动初始化数据目录、发布离线示例智能体、写调用方密钥文件并只打印文件位置）。`.github/workflows/docker.yml`：`release: published` 或手动触发时推 `linux/amd64` + `linux/arm64`；`push` 与 `pull_request` 只构建 amd64 并跑容器烟雾测试（首次启动、密钥文件、API 调用、日志里没有密钥、Host 校验、重启幂等、`docker stop` 退出码 0），烟雾测试通过后才推送。
 
 ## 第一次在 GitHub 上跑 Release 时盯什么
 
-发布工作流在 GitHub 上只为 v0.0.64 运行过：macOS arm64、macOS x64 与 Windows x64（Windows 的 zip 解压到含空格与中文的路径，经 `oaa.cmd` 运行），并创建了草稿 Release。带有 Linux x64 与 arm64 作业、`npm-package` 作业、以及给 `install.sh` 盖版本号并把新增文件写入 `SHA256SUMS` 那一步的版本**还没有**运行过，第一次发布包含它们的版本就是第一次运行。Linux 包与 `install.sh` 只在开发机上做过等价的演练（macOS 上用 stub 的 node 解出 Linux 包跑烟雾测试），离线测试覆盖了 `install.sh` 与包的结构。推标签后，按下面的顺序看日志，哪一步红了就对着修：
+只有 Mac 也可以发布，无需在本机安装 Windows 或 Linux。[v0.0.73 发布记录](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45842577793)显示五个桌面包都在目标系统和架构上构建，并启动了包内桌面、CLI 和网关；两种 Linux 架构都实际运行了 `install.sh`，npm 压缩包也做了试装。[正式版下载页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.73)含校验和。这是运行器上的自动化验收，不是消费版 Windows 的人工桌面验收。新版本须看该版本自己的作业：
 
 | 步骤 | 失败时日志的样子 | 原因与处理 |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上跑完整的 `npm run 
 
 ### Docker 首跑观察清单
 
-Docker 路线没法在开发机上构建（那里没有 Docker）；`docker.yml` 在每次 push 与 pull request 时构建 amd64 镜像并跑容器烟雾测试，2026-11-14 在 GitHub 的 Ubuntu 运行器上通过。只在发布 Release 时才运行的步骤（QEMU 下的 arm64 构建、推送到 ghcr）还没有运行过。`Docker` 工作流如果失败，按这个顺序看它的日志：
+在 push 和 pull request 上，`docker.yml` 构建 amd64 镜像并做容器烟雾测试，不推送。[v0.0.73 发布镜像作业](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45848870225)还构建了 linux/amd64 和 linux/arm64 镜像并推送到 GHCR；容器运行烟雾测试覆盖的是 amd64，不是 arm64。Docker 作业失败时，按下面的顺序看日志：
 
 | 步骤 | 失败时日志的样子 | 原因与处理 |
 | --- | --- | --- |
