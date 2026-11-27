@@ -130,6 +130,8 @@ your workspace address if your models accept streamed tool calls.
 
 For an `openai-responses` provider the worker finishes on the first complete, consistent [Responses terminal event](https://developers.openai.com/api/docs/guides/streaming-responses). It does not wait for the HTTP connection to close. An item-level `done`, `[DONE]`, or EOF alone cannot authorize a tool call. An incomplete response with reason `max_output_tokens` preserves partial text and reported usage, never partial tool arguments. Other or unspecified incomplete reasons produce `upstream_incomplete`, not a token-limit claim. Text already streamed must agree with the terminal snapshot. A missing suffix is delivered once; out-of-order parts may wait for the snapshot rather than appearing under the wrong item.
 
+For an `openai-chat` provider only choice index 0 can supply text or tools. Function fragments must identify one slot and a complete batch must finish with `tool_calls`; a natural stop cannot authorize a pending call. Truncation retains text, not partial arguments. A requested [usage trailer](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) accounts for the upstream request as a whole. After the primary finish, the worker waits at most two seconds (less if `timeoutMs` is shorter) for it. A missing receipt leaves usage unknown; this deadline does not shorten generation.
+
 ## `oaa models`
 
 ```bash

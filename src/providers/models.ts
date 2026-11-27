@@ -1,18 +1,17 @@
 import type { AgentDefinition, ModelMessage, ModelResult, ToolCall } from '../core/contracts.js';
 import type { BridgeReplayProtocol } from '../core/tool-choice.js';
-import { buildToolDefs, parseToolArguments } from './model-tools.js';
+import { buildToolDefs } from './model-tools.js';
 export { graphTool, delegateInputSchema } from './model-tools.js';
 import type {
   AnthropicBlock,
   AnthropicDelta,
   AnthropicEvent,
-  ChatChoice,
-  ChatChunk,
   GeminiCall,
   GeminiChunk,
 } from './model-wire.js';
 import { modelFrame, modelObject, modelUsage, tokenCount } from './model-wire.js';
 import { readResponsesTurn } from './responses-turn.js';
+import { readChatTurn } from './chat-turn.js';
 import type { ProviderConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
@@ -358,56 +357,13 @@ export class OpenAIModel implements ModelDriver {
       signal,
       connected,
     );
-    let text = '';
-    let usage: ModelResult['usage'] = null;
-    let finish: string | null = null;
-    const parts = new Map<number, { id: string; name: string; args: string }>();
-    for await (const frame of readSseStream(response, signal)) {
-      if (frame.data === '[DONE]') break;
-      if (!frame.data) continue;
-      const chunk = modelFrame<ChatChunk>(frame.data);
-      // 兼容服务会把错误塞在流里：没有状态码可报，与连接失败同样处理。
-      if (chunk.error)
-        throw new Fault('upstream_failed', 'Model provider returned HTTP unknown.', 502);
-      if (chunk.usage)
-        usage = {
-          input_tokens: chunk.usage.prompt_tokens,
-          output_tokens: chunk.usage.completion_tokens,
-          total_tokens: chunk.usage.total_tokens,
-        };
-      const c: ChatChoice | undefined = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
-      if (!c) continue;
-      const piece = c.delta?.content;
-      if (typeof piece === 'string' && piece) {
-        text += piece;
-        delta(piece);
-      }
-      for (const call of c.delta?.tool_calls ?? []) {
-        const index = Number(call.index ?? 0);
-        const p = parts.get(index) ?? { id: '', name: '', args: '' };
-        if (call.id) p.id = call.id;
-        if (call.function?.name) p.name += call.function.name;
-        p.args += call.function?.arguments ?? '';
-        if (p.args.length > 1_048_576)
-          throw new Fault('tool_arguments_too_large', 'Model tool arguments exceed limit.', 502);
-        parts.set(index, p);
-      }
-      if (c.finish_reason) finish = c.finish_reason;
-    }
-    if (!finish)
-      throw new Fault('upstream_truncated', 'Upstream ended without finish_reason.', 502);
-    if (!['stop', 'tool_calls', 'length'].includes(finish))
-      throw new Fault('upstream_incomplete', `Upstream finish reason: ${finish}`, 502);
-    return {
-      text,
-      usage,
-      calls: [...parts.values()].map((p) => ({
-        id: p.id,
-        name: p.name,
-        arguments: parseToolArguments(p.name, p.args),
-      })),
-      finish: finish as ModelResult['finish'],
-    };
+    return readChatTurn(
+      response,
+      signal,
+      delta,
+      this.config.streamUsage !== false,
+      this.config.timeoutMs,
+    );
   }
 }
 

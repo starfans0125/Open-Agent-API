@@ -4,6 +4,15 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.74 (2026-11-27)
+
+- The kernel verifies the conversation it is about to send, and refuses tool plans that cannot fit even their minimum replies. Already issued tools can still return results.
+- Anthropic Messages, OpenAI Responses and Gemini can resume caller-tool runs across verified permission changes. Workers retain the original signed or opaque history and confirmed tool returns. An unsupported change interrupts the run instead of repeating a tool.
+- Large native responses are checked before saving or replaying them. Gemini stops retaining parts that cannot fit; Anthropic citations keep their original order without copying earlier citations on each update.
+- Responses finishes at the validated terminal event without waiting for the socket to close. A missing text suffix is delivered once, and token-limit truncation never turns partial function arguments into a tool call.
+- Chat Completions isolates the primary choice and matches parallel tool fragments by slot. Token truncation retains reported text and usage; losing an optional usage trailer leaves the count unknown rather than repeating the request.
+- Windows rechecks an inconclusive key-file permission observation without issuing another key or relaxing file protection. The desktop UI and bundled EverythingACP 0.4.0 are unchanged; the separately versioned MCPB is not replaced.
+
 ## 0.0.73 (2026-11-26)
 
 - The kernel rejects tool replies that cannot fit the model conversation before saving the batch. Completed steps keep their records. An oversized normalized result is no longer retried as plain text, and a failed batch never appends only some replies.

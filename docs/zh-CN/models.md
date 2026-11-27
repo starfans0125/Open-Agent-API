@@ -115,6 +115,8 @@ oaa connect openai --key-env OPENAI_API_KEY --model <模型名>
 
 使用 `openai-responses` 提供方时，worker 收到首个完整且与响应状态一致的 [Responses 终态事件](https://developers.openai.com/api/docs/guides/streaming-responses)就结束本轮，不等 HTTP 连接关闭。单个条目的 `done`、`[DONE]` 或连接断开都不能授权执行工具。若中断原因是 `max_output_tokens`，会保留部分文本与已报告的用量，不执行半截工具调用；其他或未说明的中断原因返回 `upstream_incomplete`，不会误报为 token 用尽。 已经输出的文本必须与终态一致；缺失的后缀只补发一次，乱序到达的文本可留到终态按正确顺序交付。
 
+使用 `openai-chat` 提供方时，只有索引 0 的候选可以产生文本或工具。函数分片必须能归属到唯一位置，完整批次以 `tool_calls` 结束才可执行；自然结束不能授权尚未确认的调用。截断时保留文本，不执行半截参数。请求的[用量尾帧](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)记录整个上游请求的用量。主候选结束后最多等两秒（`timeoutMs` 更短则按其设置）；没有回执就记为未知，这个期限不影响模型生成。
+
 ## `oaa models`
 
 ```bash

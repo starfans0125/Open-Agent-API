@@ -43,20 +43,6 @@ export function modelUsage(
   return { input_tokens: input, output_tokens: output, total_tokens: count };
 }
 
-type ChatToolDelta = {
-  index?: unknown;
-  id?: string;
-  function?: { name?: string; arguments?: string };
-};
-export type ChatChoice = {
-  delta?: { content?: unknown; tool_calls?: ChatToolDelta[] };
-  finish_reason?: string | null;
-};
-export type ChatChunk = Wire & {
-  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-  choices?: unknown;
-};
-
 export type AnthropicEvent = Wire & {
   type?: string;
   index: number;
