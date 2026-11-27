@@ -38,7 +38,7 @@ export function assertPublishableMetadata(value: unknown): void {
   const credential =
     /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|password|secret)$/i;
   const visit = (node: unknown, credentialField = false, depth = 0): void => {
-    if (depth > 80)
+    if (depth > BUNDLE_LIMITS.metadataDepth)
       throw new Fault(
         'metadata_too_deep',
         'Capability metadata exceeds the supported nesting depth.',

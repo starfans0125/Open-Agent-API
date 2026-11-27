@@ -187,6 +187,8 @@ With `--skill DIR`, the name, description, packaged entry and its SHA-256 come f
 
 Explicit assets and imported skill files share a maximum of 500 files and 8 MiB of decoded content. The builder stops opening assets as soon as it confirms either limit would be exceeded. At exactly 8 MiB, empty files still fit if file slots remain. The complete compact JSON bundle, including metadata and base64, has a separate 12 MiB limit.
 
+`build --out` normally writes two-space JSON and a final newline. If indentation alone would take the file over 12 MiB, the CLI writes compact JSON; it omits the final newline only if there is no room. The content and version digest are unchanged. `publish-bundle` can also read older two-space files whose formatting pushed them over 12 MiB. It reads the selected regular file through EOF, requires valid UTF-8 JSON and checks the same bundle limits and digests before sending. Formatting does not increase the gateway allowance.
+
 ## Call agents and read results
 
 | Command | What it does | Example |

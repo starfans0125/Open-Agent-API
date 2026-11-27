@@ -115,9 +115,9 @@ export function snapshotJsonBounded(value: unknown, limit: number, exceeded: () 
   return snapshot.value;
 }
 
-/** Measure the native JSON shape without building another copy of its string payloads. */
-export function chargeJson(value: unknown, budget: JsonByteBudget): void {
-  encode(value, budget, true);
+/** Measure compact or two-space native JSON without building another copy of its string payloads. */
+export function chargeJson(value: unknown, budget: JsonByteBudget, indent: 0 | 2 = 0): void {
+  encode(value, budget, true, undefined, indent);
 }
 
 function encode(
@@ -125,23 +125,32 @@ function encode(
   budget: JsonByteBudget,
   measureOnly: boolean,
   snapshot?: Snapshot,
+  indent: 0 | 2 = 0,
 ): string | undefined {
   const emitted = new WeakSet<object>();
+  const depths = indent ? new WeakMap<object, number>() : undefined;
   let root = true;
   // The replacer charges the native serializer before it emits each property or element.
-  return JSON.stringify(value, function (this: object, key, member: unknown) {
+  function checkedMember(this: object, key: string, member: unknown) {
     const parentIsArray = Array.isArray(this);
     const omitted =
       member === undefined || typeof member === 'symbol' || typeof member === 'function';
     const isRoot = root;
     root = false;
     if (omitted && !parentIsArray) return member;
+    const depth = depths && !isRoot ? depths.get(this)! + 1 : 0;
     if (!isRoot) {
-      if (emitted.has(this)) budget.charge(1);
+      const first = !emitted.has(this);
+      if (!first) budget.charge(1);
+      if (indent) {
+        budget.charge(1 + indent * depth);
+        // The first emitted child also commits its parent's closing newline and indent.
+        if (first) budget.charge(1 + indent * (depth - 1));
+      }
       emitted.add(this);
       if (!parentIsArray) {
         chargeQuoted(key, budget);
-        budget.charge(1);
+        budget.charge(indent ? 2 : 1);
       }
     }
     if (member !== null && typeof member === 'object' && isRawJSON?.(member)) {
@@ -161,6 +170,7 @@ function encode(
     else if (scalar && typeof scalar === 'object') {
       budget.charge(2);
       emitted.delete(scalar); // A reused object has its own comma count each time it is visited.
+      depths?.set(scalar, depth);
     } else if (typeof scalar === 'number')
       budget.charge(Number.isFinite(scalar) ? String(scalar).length : 4);
     else if (scalar === null || typeof scalar === 'boolean')
@@ -168,5 +178,6 @@ function encode(
     // The native serializer rejects bigint. Return the converted scalar so hooks never run twice.
     if (snapshot) retain(snapshot, this, key, isRoot, scalar);
     return measureOnly && typeof scalar === 'string' ? 0 : scalar;
-  });
+  }
+  return JSON.stringify(value, checkedMember);
 }

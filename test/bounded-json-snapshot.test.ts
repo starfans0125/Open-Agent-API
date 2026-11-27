@@ -1,8 +1,49 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { snapshotJsonBounded } from '../src/core/bounded-json.js';
+import { chargeJson, JsonByteBudget, snapshotJsonBounded } from '../src/core/bounded-json.js';
 
 const overflow = () => new RangeError('fixture byte limit');
+
+test('the exact native pretty budget includes only emitted children and their indentation', () => {
+  const shared = { empty: { skip: undefined }, list: [1, undefined, []] };
+  const raw = (JSON as JSON & { rawJSON(text: string): unknown }).rawJSON;
+  for (const value of [
+    false,
+    '',
+    {},
+    [],
+    { missing: undefined },
+    [null, , shared],
+    {
+      skip: undefined,
+      second: shared,
+      deep: [{ copy: shared }],
+      unicode: 'cafe\u0301\u7b14\n"\ud800',
+    },
+    { boxed: new String('text'), number: raw('1e20'), date: new Date(0) },
+  ]) {
+    const expected = JSON.stringify(value, null, 2),
+      size = Buffer.byteLength(expected);
+    const budget = new JsonByteBudget(size, overflow);
+    chargeJson(value, budget, 2);
+    assert.equal(budget.remainingBytes, 0);
+    assert.throws(() => chargeJson(value, new JsonByteBudget(size - 1, overflow), 2), RangeError);
+  }
+  let seen = 0;
+  const dynamic = {
+    toJSON() {
+      seen++;
+      return { one: [{ n: 1 }] };
+    },
+  };
+  const dynamicBudget = new JsonByteBudget(
+    Buffer.byteLength(JSON.stringify({ one: [{ n: 1 }] }, null, 2)),
+    overflow,
+  );
+  chargeJson(dynamic, dynamicBudget, 2);
+  assert.equal(dynamicBudget.remainingBytes, 0);
+  assert.equal(seen, 1);
+});
 
 test('bounded snapshots match native JSON storage for plain, boxed and raw values, including the exact byte limit', () => {
   const raw = (JSON as JSON & { rawJSON: (value: string) => unknown }).rawJSON;

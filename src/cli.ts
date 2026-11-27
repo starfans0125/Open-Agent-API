@@ -9,7 +9,7 @@ import { agentSchema } from './core/contracts.js';
 import { initialize, loadConfig, loadWorkerConfig } from './config/config.js';
 import { adapterEnginePattern, isNativeEngine } from './config/agent-presets.js';
 import { createGateway } from './gateway/server.js';
-import { buildBundle, builtin, makeBundle, validateBundle } from './lang/bundle.js';
+import { buildBundle, builtin, makeBundle } from './lang/bundle.js';
 import {
   decompileToOaaLang,
   diagnoseOaaLang,
@@ -18,6 +18,7 @@ import {
 } from './lang/lang.js';
 import { GatewayClient } from './client/client.js';
 import { saveDownloadedFile } from './client/download-output.js';
+import { formatReviewedBundle, readReviewedBundle } from './client/reviewed-bundle.js';
 import { connectWorker } from './fabric/network.js';
 import { serveMcp } from './client/mcp.js';
 import { runMcpRelay } from './client/mcp-relay.js';
@@ -378,12 +379,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (command === 'build') {
       if (!values.out) throw new Fault('arguments', 'build requires --out.');
       const out = path.resolve(values.out);
-      await writePrivate(
-        path.dirname(out),
-        path.basename(out),
-        JSON.stringify(bundle, null, 2) + '\n',
-        true,
-      );
+      await writePrivate(path.dirname(out), path.basename(out), formatReviewedBundle(bundle), true);
       print({
         file: out,
         agent: bundle.agent.id,
@@ -502,13 +498,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
         'publish-bundle accepts one reviewed bundle without additional skill or tool-binding inputs.',
       );
     const selected = path.resolve(positionals[1]);
-    const bundle = validateBundle(
-      JSON.parse(
-        (
-          await readBounded(path.dirname(selected), path.basename(selected), 12 * 1024 * 1024)
-        ).toString('utf8'),
-      ),
-    );
+    const bundle = await readReviewedBundle(selected);
     print(await client.request('POST', '/v1/agents/publish', bundle));
     return;
   }

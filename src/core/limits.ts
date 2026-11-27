@@ -15,6 +15,7 @@ export const BUNDLE_LIMITS = {
   files: 500,
   decodedBytes: 8 * 1024 * 1024,
   serializedBytes: 12 * 1024 * 1024,
+  metadataDepth: 80,
 } as const;
 
 export const LIMITS = {

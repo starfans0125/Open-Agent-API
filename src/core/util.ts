@@ -5,7 +5,7 @@ import { restrictToOwner } from './win-acl.js';
 import { windowsUnsafeSegment } from './win-path.js';
 import { readLocalFileBytes, type FileSizeErrorFactory } from './local-file-bytes.js';
 import { constants, accessSync, statSync } from 'node:fs';
-import { mkdir, lstat, realpath, readFile, open } from 'node:fs/promises';
+import { mkdir, lstat, realpath, readFile, open, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { bi, pick, type LocalText } from './locale.js';
 
@@ -253,6 +253,23 @@ export async function writePrivate(
   // Mode bits mean nothing on Windows; narrow the ACL to the current user (best effort).
   if (process.platform === 'win32') await restrictToOwner(target);
 }
+/** The consumer must inspect the opened file; do not reopen a name to switch read strategies. */
+export async function withLocalReadHandle<T>(
+  root: string,
+  name: string,
+  consume: (file: FileHandle) => Promise<T>,
+): Promise<T> {
+  const target = await checkedPath(root, name, 'read-file');
+  const handle = await open(
+    target,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    return await consume(handle);
+  } finally {
+    await handle.close();
+  }
+}
 export async function readBounded(
   root: string,
   name: string,
@@ -261,18 +278,11 @@ export async function readBounded(
 ): Promise<Buffer> {
   if (!Number.isSafeInteger(max) || max < 0)
     throw new Fault('invalid_file', 'File byte limit must be a non-negative safe integer.', 400);
-  const target = await checkedPath(root, name, 'read-file');
-  const handle = await open(
-    target,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const bytes = await readLocalFileBytes(handle, max, sizeError);
+  return withLocalReadHandle(root, name, async (file) => {
+    const bytes = await readLocalFileBytes(file, max, sizeError);
     if (bytes === undefined) throw invalidFile();
     return bytes;
-  } finally {
-    await handle.close();
-  }
+  });
 }
 export async function secret(ref: {
   token?: string;
