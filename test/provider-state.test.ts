@@ -6,7 +6,7 @@ import { sha } from '../src/core/util.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
 import { createGateway } from '../src/gateway/server.js';
 import { builtin, makeBundle } from '../src/lang/bundle.js';
-import { GeminiModel } from '../src/providers/models.js';
+import { AnthropicModel, GeminiModel, type ModelDriver } from '../src/providers/models.js';
 import {
   captureProviderState,
   replayProviderState,
@@ -195,6 +195,12 @@ for (const [protocol, item] of [
     },
   );
 
+function gatewayWithDriver(t: TestContext, driver: ModelDriver) {
+  const local = Object.assign(new FixtureModel(), { providerStateVersion: 1 as const });
+  t.mock.method(local, 'call', driver.call.bind(driver));
+  return setup(local, { approvalTimeoutMs: 300_000 });
+}
+
 async function geminiGateway(t: TestContext, original: Record<string, unknown>[]) {
   const config = providerSchema.parse({
     kind: 'gemini-generate',
@@ -213,10 +219,7 @@ async function geminiGateway(t: TestContext, original: Record<string, unknown>[]
       headers: { 'content-type': 'text/event-stream' },
     });
   });
-  const driver = new GeminiModel(config, 'fixture');
-  const local = Object.assign(new FixtureModel(), { providerStateVersion: 1 as const });
-  t.mock.method(local, 'call', driver.call.bind(driver));
-  const s = await setup(local, { approvalTimeoutMs: 300_000 });
+  const s = await gatewayWithDriver(t, new GeminiModel(config, 'fixture'));
   return { s, config, bodies };
 }
 
@@ -246,11 +249,12 @@ test('an oversized native turn cannot park, persist a proposal, or dispatch its 
   assert.ok(!run.checkpoint.messages.some((m) => m.providerState || m.tool_calls?.length));
 });
 
-test('a parked caller tool reopens from SQLite and sends the original native parts on its next request', async (t) => {
-  const original = [
-    { thoughtSignature: 'fixture-opaque', functionCall: { id: 'c', name: 'inspect', args: {} } },
-  ];
-  const { s, config, bodies } = await geminiGateway(t, original);
+async function reopenCallerTool(
+  t: TestContext,
+  s: Awaited<ReturnType<typeof setup>>,
+  makeDriver: () => ModelDriver,
+  original: Record<string, unknown>[],
+) {
   let reopened: Awaited<ReturnType<typeof createGateway>> | undefined;
   t.after(async () => {
     await reopened?.app.close();
@@ -281,11 +285,7 @@ test('a parked caller tool reopens from SQLite and sends the original native par
   await s.app.close();
   reopened = await createGateway(
     s.config,
-    new WorkerRuntime(
-      s.runtime.config,
-      new Map(),
-      new Map([['fixture', new GeminiModel(config, 'fixture')]]),
-    ),
+    new WorkerRuntime(s.runtime.config, new Map(), new Map([['fixture', makeDriver()]])),
   );
   const g = reopened;
   await g.app.ready();
@@ -303,10 +303,106 @@ test('a parked caller tool reopens from SQLite and sends the original native par
   const run = g.store.run(id);
   assert.equal(run.status, 'completed', run.error?.code);
   assert.equal(run.output.at(-1)?.text, 'received');
+  assert.deepEqual(
+    g.store.steps(id).map((step) => step.status),
+    ['completed'],
+  );
+}
+
+test('a parked caller tool reopens from SQLite and sends the original native parts on its next request', async (t) => {
+  const original = [
+    { thoughtSignature: 'fixture-opaque', functionCall: { id: 'c', name: 'inspect', args: {} } },
+  ];
+  const { s, config, bodies } = await geminiGateway(t, original);
+  await reopenCallerTool(t, s, () => new GeminiModel(config, 'fixture'), original);
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies[1]!.contents.find((m) => m.role === 'model')?.parts, original);
   assert.deepEqual(bodies[1]!.contents.at(-1)?.parts, [
     { functionResponse: { id: 'c', name: 'inspect', response: { result: 'ok' } } },
   ]);
-  assert.equal(g.store.steps(id).length, 1);
+});
+
+test('Anthropic citation order and block ownership survive a parked tool and SQLite restart', async (t) => {
+  const config = providerSchema.parse({
+    kind: 'anthropic-messages',
+    baseUrl: 'https://fixture.invalid',
+    apiKeyEnv: 'UNUSED',
+  });
+  const driver = () => new AnthropicModel(config, 'fixture');
+  const citation = (document_index: number, cited_text: string) => ({
+    type: 'char_location',
+    document_index,
+    cited_text,
+    start_char_index: 0,
+    end_char_index: 1,
+  });
+  const seed = citation(0, 'seed'),
+    left = citation(1, 'left quote'),
+    right = citation(2, 'right quote');
+  const thinking = {
+    type: 'thinking',
+    thinking: 'private fixture',
+    signature: 'fixture-signature',
+  };
+  const plain = { type: 'text', text: 'plain' };
+  const tool = { type: 'tool_use', id: 'c', name: 'inspect', input: {} };
+  const open = (index: number, content_block: Record<string, unknown>) => ({
+    type: 'content_block_start',
+    index,
+    content_block,
+  });
+  const close = (index: number) => ({ type: 'content_block_stop', index });
+  const cite = (index: number, value: Record<string, unknown>) => ({
+    type: 'content_block_delta',
+    index,
+    delta: { type: 'citations_delta', citation: value },
+  });
+  const first = [
+    open(0, thinking),
+    close(0),
+    open(1, { type: 'text', text: 'left', citations: [seed] }),
+    open(2, { type: 'text', text: 'right', citations: null }),
+    cite(2, right),
+    cite(1, left),
+    cite(1, left),
+    close(2),
+    close(1),
+    open(3, plain),
+    close(3),
+    open(4, tool),
+    close(4),
+  ];
+  const original = [
+    thinking,
+    { type: 'text', text: 'left', citations: [seed, left, left] },
+    { type: 'text', text: 'right', citations: [right] },
+    plain,
+    tool,
+  ];
+  const bodies: { messages: { role: string; content: Record<string, unknown>[] }[] }[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit) => {
+    assert.equal(new URL(String(input)).hostname, 'fixture.invalid');
+    bodies.push(JSON.parse(String(init.body)));
+    const parked = bodies.length === 1;
+    const events = [
+      { type: 'message_start', message: { usage: { input_tokens: 5, output_tokens: 0 } } },
+      ...(parked ? first : [open(0, { type: 'text', text: 'received' }), close(0)]),
+      {
+        type: 'message_delta',
+        delta: { stop_reason: parked ? 'tool_use' : 'end_turn' },
+        usage: { output_tokens: 2 },
+      },
+      { type: 'message_stop' },
+    ];
+    return new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''), {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  });
+  const s = await gatewayWithDriver(t, driver());
+  await reopenCallerTool(t, s, driver, original);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1]!.messages.find((m) => m.role === 'assistant')?.content, original);
+  assert.deepEqual(bodies[1]!.messages.at(-1)?.content, [
+    { type: 'tool_result', tool_use_id: 'c', content: 'ok' },
+  ]);
 });

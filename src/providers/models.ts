@@ -805,9 +805,12 @@ export class AnthropicModel implements ModelDriver {
           } else if (d.type === 'citations_delta') {
             if (block!.type !== 'text') invalid('citation does not belong to a text block.');
             const citation = modelObject(d.citation);
-            const citations = block!.content.citations ?? [];
-            if (!Array.isArray(citations)) invalid('citations must be an array.');
-            block!.content.citations = [...citations, structuredClone(citation)];
+            const content = block!.content;
+            const citations = Object.hasOwn(content, 'citations') ? content.citations : undefined;
+            // The block owns its list and the citation comes from this turn's decoded frame.
+            if (citations == null) content.citations = [citation];
+            else if (Array.isArray(citations)) citations.push(citation);
+            else invalid('citations must be an array.');
           } else {
             throw new Fault(
               'provider_state_unsupported',

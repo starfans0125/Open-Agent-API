@@ -20,6 +20,11 @@ const textDelta = {
 };
 const blockStop = { type: 'content_block_stop', index: 0 };
 const stop = { type: 'message_stop' };
+const cite = (citation: unknown, index = 0) => ({
+  type: 'content_block_delta',
+  index,
+  delta: { type: 'citations_delta', citation },
+});
 const reason = (value: string) => ({
   type: 'message_delta',
   delta: { stop_reason: value },
@@ -129,6 +134,50 @@ test('Anthropic stop_reason without message_stop is a truncated stream', async (
       .result,
     isFault('upstream_truncated'),
   );
+});
+
+test('Anthropic rejects malformed or misaddressed citation deltas before returning a result', async (t) => {
+  for (const events of [
+    [textStart, cite(null)],
+    [textStart, cite([])],
+    [textStart, cite({}, 1)],
+    [textStart, blockStop, cite({})],
+    [{ ...textStart, content_block: { type: 'thinking', thinking: '' } }, cite({})],
+    [{ ...textStart, content_block: { type: 'text', text: '', citations: {} } }, cite({})],
+  ])
+    await assert.rejects(
+      call(t, 'anthropic-messages', [start, ...events, blockStop, reason('max_tokens'), stop])
+        .result,
+      { code: 'invalid_model_result', status: 502 },
+    );
+});
+
+test('oversized Anthropic citations cannot be replayed, but do not turn truncation into a size error', async (t) => {
+  const blocks = [
+    start,
+    textStart,
+    textDelta,
+    cite({ type: 'char_location', cited_text: 'x'.repeat(2_000_000) }),
+    blockStop,
+  ];
+  await assert.rejects(
+    call(t, 'anthropic-messages', [...blocks, reason('end_turn'), stop], true, {
+      timeoutMs: 30_000,
+    }).result,
+    { code: 'provider_state_too_large', status: 413 },
+  );
+  const truncated = await call(
+    t,
+    'anthropic-messages',
+    [...blocks, reason('max_tokens'), stop],
+    true,
+    { timeoutMs: 30_000 },
+  ).result;
+  assert.equal(truncated.finish, 'length');
+  assert.equal(truncated.text, 'partial');
+  assert.deepEqual(truncated.calls, []);
+  assert.equal(truncated.usage?.total_tokens, 15);
+  assert.equal(truncated.providerState, undefined);
 });
 
 for (const finish of ['refusal', 'pause_turn', 'future_reason'])
@@ -511,4 +560,42 @@ test('Anthropic cannot silently drop malformed deltas or coerce primitive tool a
     ]).result,
     isFault('invalid_model_result'),
   );
+});
+
+test('Anthropic appends citation deltas without repeatedly copying the existing citation list', async (t) => {
+  // Citations belong to one text block: the 4,096-item native block limit is not a citation limit.
+  const citations = Array.from({ length: 4097 }, (_, i) => ({
+    type: 'char_location',
+    document_index: 0,
+    start_char_index: i,
+    end_char_index: i + 1,
+    cited_text: 'citation-prefix-fixture-' + i,
+  }));
+  const events = [
+    start,
+    textStart,
+    textDelta,
+    ...citations.map((c) => cite(c)),
+    blockStop,
+    reason('end_turn'),
+    stop,
+  ];
+  const iterator = Array.prototype[Symbol.iterator];
+  let prefixVisits = 0;
+  let result: Awaited<ReturnType<AnthropicModel['call']>>;
+  try {
+    // Count this fixture's prefix visits in the isolated test process, not elapsed time.
+    Array.prototype[Symbol.iterator] = function (this: { cited_text?: string }[]) {
+      if (this.length < citations.length && this[0]?.cited_text === citations[0]!.cited_text)
+        prefixVisits += this.length;
+      return iterator.call(this);
+    };
+    result = await call(t, 'anthropic-messages', events, true, { timeoutMs: 30_000 }).result;
+  } finally {
+    Array.prototype[Symbol.iterator] = iterator;
+  }
+  assert.ok(prefixVisits <= citations.length, 'prior citation entries revisited: ' + prefixVisits);
+  assert.equal(result.finish, 'stop');
+  assert.equal(result.text, 'partial');
+  assert.deepEqual(result.providerState?.items, [{ type: 'text', text: 'partial', citations }]);
 });
