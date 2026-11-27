@@ -161,6 +161,8 @@ MCP 的任务工作流是 `oaa_upload_text`（可选）、`oaa_preview_route`、
 
 输出文本有无损游标；大的结果不再把响应 ID 或产物引用藏在被截断的 JSON 预览后面。产物链接是带鉴权的 `oaa://files/{id}` 资源。MCP 资源读取限制在 4 MiB，以保证 base64 帧有界；更大的文件使用带鉴权的 HTTP 或 `oaa download`（上限仍是现有的 8 MiB 文件限制）。访问仍然需要文件权限和来源智能体的授权。资源 URL 里没有令牌。
 
+网关客户端在每次读取时复制当前分片。文件、技能资源和 JSON 只有在正文结束、实际字节数通过限额检查后才会交付；较小或缺失的 `Content-Length` 不能放宽上限。已确认超限返回 `gateway_response_too_large`；2xx 正文中断返回 `invalid_gateway_response`，不算下载成功。错误正文中途断开时保留已收到的 HTTP 状态，不采信半份文档里的错误详情，也不重新发送请求。
+
 CLI 调用方不用控制台也能完成同样的工作流：`oaa upload SELECTED_FILE`、`oaa invoke ... --idempotency-key KEY`、`oaa wait RESPONSE_ID`、`oaa output RESPONSE_ID`、`oaa artifacts RESPONSE_ID`、`oaa download FILE_ID --out NEW_FILE`。使用 `--url` 与 `--token-file`，或 `OAA_GATEWAY_URL` / `OAA_TOKEN_FILE`。下载从不覆盖已有文件。
 
 发布一个原生智能体，除了 MCP 入口，还需要一个已启用的 worker 适配器。仅仅读取一个 MCP 服务器，并不会导出调用方的进程、私有插件或桌面登录状态。

@@ -302,7 +302,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   gateway_response_too_large: ['The gateway response exceeds the client read limit.'],
   gateway_timeout: ['The gateway request ended before confirmation; an accepted task may still be running.', 'Submit again with the same Idempotency-Key.'],
   invalid_gateway_path: ['The request path leaves the configured gateway origin.'],
-  invalid_gateway_response: ['The gateway returned invalid JSON.'],
+  invalid_gateway_response: ['The gateway response is incomplete or contains invalid JSON.'],
   request_cancelled: ['The caller cancelled the gateway request.'],
   token_required: ['No API key file was given.', 'Add --token-file: admin commands use .oaa/admin.token from oaa init; calls use a key file from oaa key create.'],
   gateway_unreachable: ['Cannot reach the gateway.', 'Start it first (oaa serve --detach; from a source checkout, npm run oaa -- serve --detach), or point --url at a running gateway.'],

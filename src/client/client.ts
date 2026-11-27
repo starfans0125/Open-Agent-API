@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { processLocale } from '../core/locale.js';
-import { Fault } from '../core/util.js';
+import { Fault, checkAbort, deadlineTimer } from '../core/util.js';
 import { validateEndpoint } from '../config/config.js';
 import { MAX_SKILL_EXPORT_FILE_BYTES } from '../core/skill-files.js';
+import { readGatewayBytes, type GatewayBody } from './response-bytes.js';
 export type RequestOptions = {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -110,10 +111,32 @@ export class GatewayClient {
         'invalid_idempotency_key',
         'Use 1-200 printable ASCII characters without spaces.',
       );
-    const deadline = AbortSignal.timeout(options.timeoutMs ?? 35_000);
-    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    if (!Number.isSafeInteger(limit) || limit < 0)
+      throw new Fault(
+        'invalid_request',
+        'Response byte limit must be a non-negative safe integer.',
+        400,
+      );
+    const timeoutMs = options.timeoutMs ?? 35_000;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647)
+      throw new Fault(
+        'invalid_request',
+        'Gateway timeout must be a non-negative integer within the timer range.',
+        400,
+      );
+    const callerSignal = options.signal;
+    const deadline = deadlineTimer(timeoutMs);
+    let signal: AbortSignal;
     try {
-      const response = await fetch(target, {
+      signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+    } catch (error) {
+      deadline.clear();
+      throw error;
+    }
+    let response: Response, bytes: GatewayBody;
+    try {
+      checkAbort(signal);
+      response = await fetch(target, {
         method,
         redirect: 'error',
         signal,
@@ -126,63 +149,52 @@ export class GatewayClient {
         },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-      const maximum = response.ok ? limit : 65536;
-      if (Number(response.headers.get('content-length')) > maximum) {
-        await response.body?.cancel();
-        throw new Fault(
-          'gateway_response_too_large',
-          'Gateway response exceeds its bounded reader.',
-          502,
-        );
-      }
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      const reader = response.body?.getReader();
-      try {
-        if (reader)
-          while (true) {
-            const next = await reader.read();
-            if (next.done) break;
-            size += next.value.length;
-            if (size > maximum)
-              throw new Fault(
-                'gateway_response_too_large',
-                'Gateway response exceeds its bounded reader.',
-                502,
-              );
-            chunks.push(next.value);
-          }
-      } finally {
-        await reader?.cancel().catch(() => {});
-      }
-      const bytes = Buffer.concat(chunks);
-      if (!response.ok) {
-        let error: { code?: unknown; message?: unknown } | undefined;
-        try {
-          error = JSON.parse(bytes.toString('utf8'))?.error;
-        } catch {
-          // Non-JSON error body: report the HTTP status instead.
-        }
-        throw new Fault(
-          typeof error?.code === 'string' ? error.code.slice(0, 100) : 'gateway_error',
-          typeof error?.message === 'string'
-            ? error.message.slice(0, 2000)
-            : `Gateway returned HTTP ${response.status}`,
-          response.status,
-        );
-      }
-      return { bytes };
+      bytes = await readGatewayBytes(response, signal, response.ok ? limit : 65536);
     } catch (error) {
-      if (signal.aborted)
+      if (signal.aborted) {
+        const timedOut = deadline.signal.aborted && signal.reason === deadline.signal.reason;
         throw new Fault(
-          options.signal?.aborted ? 'request_cancelled' : 'gateway_timeout',
+          timedOut ? 'gateway_timeout' : 'request_cancelled',
           'Gateway request ended before confirmation. An accepted task may still be running; retry submissions with the same idempotency key.',
-          options.signal?.aborted ? 499 : 504,
+          timedOut ? 504 : 499,
         );
+      }
       // fetch 连不上（端口没人监听、地址写错）时只抛 TypeError('fetch failed')：换成能告诉新人下一步的码。
       if (error instanceof TypeError)
         throw new Fault('gateway_unreachable', `Cannot reach the gateway at ${this.url}.`, 503);
       throw error;
+    } finally {
+      deadline.clear();
     }
+    // Disposal cannot revoke a limit or a complete response already observed.
+    if (bytes === 'too_large')
+      throw new Fault(
+        'gateway_response_too_large',
+        'Gateway response exceeds its bounded reader.',
+        502,
+      );
+    if (!response.ok) {
+      let error: { code?: unknown; message?: unknown } | undefined;
+      if (bytes !== 'incomplete')
+        try {
+          error = JSON.parse(bytes.toString('utf8'))?.error;
+        } catch {
+          /* Only a complete JSON error supplies details. */
+        }
+      throw new Fault(
+        typeof error?.code === 'string' ? error.code.slice(0, 100) : 'gateway_error',
+        typeof error?.message === 'string'
+          ? error.message.slice(0, 2000)
+          : `Gateway returned HTTP ${response.status}`,
+        response.status,
+      );
+    }
+    if (bytes === 'incomplete')
+      throw new Fault(
+        'invalid_gateway_response',
+        'Gateway response ended before confirmation. An accepted task may still be running; retry submissions with the same idempotency key.',
+        502,
+      );
+    return { bytes };
   }
 }

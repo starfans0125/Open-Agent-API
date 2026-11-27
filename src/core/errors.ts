@@ -360,7 +360,7 @@ const ROWS: Row[] = [
   ['gateway_response_too_large', 502, 'client', _, '网关响应超过客户端读取上限'],
   ['gateway_timeout', 504, 'client', R, '网关请求在确认前结束，已接受的任务可能仍在运行', '用同一个 Idempotency-Key 重新提交'],
   ['invalid_gateway_path', 400, 'client', _, '请求路径离开了配置的网关源'],
-  ['invalid_gateway_response', 502, 'client', _, '网关返回了无效的 JSON'],
+  ['invalid_gateway_response', 502, 'client', _, '网关响应不完整或 JSON 格式无效'],
   ['request_cancelled', 499, 'client', _, '调用方取消了网关请求'],
   ['token_required', 400, 'client', _, '未提供 API 密钥文件', '加 --token-file：管理命令用 oaa init 生成的 .oaa/admin.token，调用用 oaa key create 生成的密钥文件'],
   ['gateway_unreachable', 503, 'client', R, '连不上网关', '先启动网关（oaa serve --detach，源码目录里是 npm run oaa -- serve --detach），或用 --url 指向正在运行的网关'],

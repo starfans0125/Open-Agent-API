@@ -154,6 +154,8 @@ CLI equivalents are `oaa agents --limit 20`, `oaa agent AGENT --section routes -
 
 Output text has lossless cursors; large results no longer hide response IDs or artifact references behind a truncated JSON preview. Artifact links are authenticated `oaa://files/{id}` resources. MCP resource reads are limited to 4 MiB to keep base64 frames bounded; larger files use authenticated HTTP or `oaa download` (up to the existing 8 MiB file limit). Access still requires file scope and the originating agent grant. There are no tokens in resource URLs.
 
+The gateway client copies each response chunk when it reads it. Files, skill resources and JSON are returned only after the body ends and the actual bytes fit the limit. A smaller or missing `Content-Length` does not authorize a larger body. A confirmed overflow is `gateway_response_too_large`; an interrupted 2xx body is `invalid_gateway_response`, not a successful download. If an error body breaks, the client keeps the HTTP status but does not report details from a partial document or resend the request.
+
 CLI callers can complete the same workflow without the console: `oaa upload SELECTED_FILE`, `oaa invoke ... --idempotency-key KEY`, `oaa wait RESPONSE_ID`, `oaa output RESPONSE_ID`, `oaa artifacts RESPONSE_ID`, and `oaa download FILE_ID --out NEW_FILE`. Use `--url` and `--token-file` or `OAA_GATEWAY_URL` / `OAA_TOKEN_FILE`. Downloads never overwrite an existing file.
 
 Publishing a native agent requires an enabled worker adapter as well as the MCP entry. Merely reading an MCP server does not export the caller's process, private plugins, or desktop login state.

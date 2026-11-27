@@ -1,12 +1,8 @@
 import { Fault, checkAbort } from '../core/util.js';
+import { acquireResponseReader } from '../core/response-reader.js';
+export { discardResponseBody } from '../core/response-reader.js';
 
 type ReadLimits = { maxBytes?: number; limitCode?: string };
-
-/** Release an unused body without waiting for the transport or disturbing another reader. */
-export function discardResponseBody(response: Response | undefined): void {
-  const body = response?.body;
-  if (body && !body.locked) void body.cancel().catch(() => {});
-}
 
 /** With allowInBudgetPrefix, a consumer may finish at the limit; reading past it still fails. */
 export async function* responseChunks(
@@ -15,19 +11,13 @@ export async function* responseChunks(
   { maxBytes = 8 * 1024 * 1024, limitCode = 'upstream_output_limit' }: ReadLimits,
   allowInBudgetPrefix = false,
 ): AsyncGenerator<Uint8Array> {
-  if (signal.aborted) discardResponseBody(response);
-  checkAbort(signal);
-  if (!response.body) return;
-  const reader = response.body.getReader();
+  const owned = acquireResponseReader(response, signal);
+  if (!owned) return;
   let remaining = maxBytes;
-  const cancel = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener('abort', cancel, { once: true });
   try {
     checkAbort(signal);
     while (true) {
-      let next = await reader.read();
+      let next = await owned.reader.read();
       checkAbort(signal);
       if (next.done) break;
       if (next.value.byteLength > remaining) {
@@ -50,11 +40,7 @@ export async function* responseChunks(
       yield next.value;
     }
   } finally {
-    signal.removeEventListener('abort', cancel);
-    // Cancellation closes this reader immediately. A transport (or another tee branch) can
-    // acknowledge it much later; that acknowledgement is not part of the model's result.
-    cancel();
-    reader.releaseLock();
+    owned.release();
   }
 }
 
