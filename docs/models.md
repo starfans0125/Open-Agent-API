@@ -126,6 +126,7 @@ your workspace address if your models accept streamed tool calls.
 | `imageInput` | `none`, `inline` or `url` ([images.md](images.md)) |
 | `preset` | New. The preset the entry came from (informational) |
 | `byok`, `timeoutMs`, `anthropicVersion` | Unchanged |
+| `anthropicInlineToolChanges` | Anthropic Messages only, off by default. Permit `inline-tools-2026-09-15` for verified tool changes in a native bridge continuation. Not needed just to turn all tools off. See [caller tools](harness.md). |
 
 ## `oaa models`
 

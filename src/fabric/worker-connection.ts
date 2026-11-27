@@ -3,6 +3,7 @@ import { WebSocket } from 'ws';
 import { type WorkerConfig, validateEndpoint } from '../config/config.js';
 import type { Work, WorkEvent } from '../core/contracts.js';
 import { LIMITS } from '../core/limits.js';
+import { BRIDGE_TOOL_REPLAY } from '../core/tool-choice.js';
 import {
   Fault,
   boundedJson,
@@ -175,6 +176,8 @@ async function workerConnection(
             negotiated.byok = metadataUpdates && features.includes('byok-v1');
             negotiated.sandbox = metadataUpdates && features.includes('sandbox-v1');
             negotiated.providerState = metadataUpdates && features.includes('provider-turn-v1');
+            negotiated.bridgeReplay =
+              negotiated.providerState && features.includes(BRIDGE_TOOL_REPLAY);
             negotiated.clientTools = metadataUpdates && features.includes('client-tools-v1');
             negotiated.imageInput = metadataUpdates && features.includes('image-input-v1');
             negotiated.modelCatalogs = metadataUpdates && features.includes('model-catalog-v1');
@@ -347,6 +350,17 @@ async function workerConnection(
                   503,
                 );
               let work = msg.payload as Work;
+              if (
+                msg.type === 'execute' &&
+                work.kind === 'model' &&
+                work.bridgeReplay &&
+                !negotiated.bridgeReplay
+              )
+                throw new Fault(
+                  'provider_state_unsupported',
+                  'Gateway did not negotiate native bridge replay.',
+                  503,
+                );
               if (
                 msg.type === 'execute' &&
                 work.kind === 'native' &&

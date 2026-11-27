@@ -111,6 +111,7 @@ oaa connect openai --key-env OPENAI_API_KEY --model <模型名>
 | `imageInput` | `none`、`inline` 或 `url`（见 [images.md](images.md)） |
 | `preset` | 新增。条目来自哪个预设（仅作说明） |
 | `byok`、`timeoutMs`、`anthropicVersion` | 不变 |
+| `anthropicInlineToolChanges` | 仅 Anthropic Messages，默认关闭。允许在原生桥接续接中对已核验的工具变更使用 `inline-tools-2026-09-15`。仅禁用全部工具不需要此选项。见[调用方工具](harness.md)。 |
 
 ## `oaa models`
 

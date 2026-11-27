@@ -168,6 +168,16 @@ export function replayProviderState(
   prefix: unknown,
   message: ModelMessage,
 ): Record<string, unknown>[] | undefined {
+  return replayBoundState(config, agent, message, () => prefix);
+}
+
+/** Build the historical request only after the native result, protocol and target have been checked. */
+export function replayBoundState(
+  config: ProviderConfig,
+  agent: AgentDefinition,
+  message: ModelMessage,
+  prefixFor: (checkedDigest: string) => unknown,
+): Record<string, unknown>[] | undefined {
   if (!message.providerState) return undefined;
   const state = validateProviderState(message.providerState, {
     text: message.content,
@@ -177,7 +187,7 @@ export function replayProviderState(
     message.role !== 'assistant' ||
     state.protocol !== config.kind ||
     state.target !== target(config, agent) ||
-    state.prefix !== digest(prefix)
+    state.prefix !== digest(prefixFor(state.prefix))
   )
     throw new Fault(
       'provider_state_mismatch',

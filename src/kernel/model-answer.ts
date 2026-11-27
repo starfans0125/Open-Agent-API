@@ -1,6 +1,8 @@
 import type { ModelResult, Usage } from '../core/contracts.js';
+import type { BridgeToolOffer } from '../core/tool-choice.js';
 import { Fault, RunErrorFault } from '../core/util.js';
 import { validateProviderState } from '../providers/provider-state.js';
+import { checkAnthropicToolProjection } from '../providers/anthropic-bridge.js';
 import type { ModelContextWitness } from '../store/model-turns.js';
 import { prepareToolPlan, type ToolPlanMessage } from './model-context.js';
 
@@ -9,23 +11,38 @@ type Decision =
   | { kind: 'refused'; fault: Fault }
   | { kind: 'accepted'; message: ToolPlanMessage };
 
+// Stamp only the worker's data-valued native envelope; validation below owns malformed input errors.
+function nativeBridgeStamp(state: ModelResult['providerState'], offer?: BridgeToolOffer) {
+  if (!offer || !state) return;
+  try {
+    if (Object.getOwnPropertyDescriptor(state, 'protocol')?.value === 'anthropic-messages')
+      return { ...offer };
+  } catch {
+    /* not a readable envelope */
+  }
+  return undefined;
+}
+
 /** Detach the plan while the returned model result is in hand, before output or checkpoint writes can wait. */
 export function captureModelAnswer(
   answer: ModelResult,
   admitted: ModelContextWitness,
   system: string,
   minimumSystem: () => string,
+  offer?: BridgeToolOffer,
 ): { text: string; calls: number; usage: Usage | null; decision: Decision } {
   if (!answer || typeof answer.text !== 'string' || !Array.isArray(answer.calls))
     throw new Fault('invalid_model_result', 'Worker returned an invalid model result.', 502);
   const { text, calls, providerState, finish } = answer;
+  const bridgeToolOffer = nativeBridgeStamp(providerState, offer);
   const facts = { text, calls: calls.length, usage: answer.usage ? { ...answer.usage } : null };
   const message: ToolPlanMessage = {
     role: 'assistant',
     content: text,
-    tool_calls: calls,
+    tool_calls: calls.length ? calls : [],
     providerItems: providerState ? undefined : answer.providerItems,
     ...(providerState ? { providerState } : {}),
+    ...(bridgeToolOffer ? { bridgeToolOffer } : {}),
   };
   let decision: Decision;
   if (finish === 'length') {
@@ -74,6 +91,8 @@ export function captureModelAnswer(
       text,
       calls: view.tool_calls,
     });
+    if (view.bridgeToolOffer)
+      checkAnthropicToolProjection(view.providerState.items, view.tool_calls);
   }
   return { ...facts, decision };
 }

@@ -395,7 +395,7 @@ export async function runOrchestration(
         delete run.checkpoint.nativeState;
         delete run.checkpoint.modelInstructions;
         run.checkpoint.messages = run.checkpoint.messages.map(
-          ({ providerState: _s, providerItems: _p, ...m }) => m,
+          ({ providerState: _s, providerItems: _p, bridgeToolOffer: _offer, ...m }) => m,
         );
       }
       if (bundle.agent.engine === 'kernel') {

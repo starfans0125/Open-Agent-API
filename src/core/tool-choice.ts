@@ -8,6 +8,21 @@ export const toolChoicePolicySchema = z.discriminatedUnion('mode', [
 export type ToolChoicePolicy =
   { mode: 'auto' | 'none' | 'required' } | { mode: 'tool'; name: string };
 
+/** Which portion of a verified bridge catalog was offered; never an execution grant. */
+const bridgeOfferMode = z.enum(['all', 'caller', 'published']);
+export const BRIDGE_TOOL_REPLAY = 'bridge-tool-replay-v1';
+export type BridgeOfferMode = z.infer<typeof bridgeOfferMode>;
+export type BridgeToolOffer = { grant: string; mode: BridgeOfferMode };
+export const bridgeReplayWorkSchema = z
+  .object({
+    grant: z.string().regex(/^[a-f0-9]{64}$/),
+    mode: bridgeOfferMode,
+    publishedNames: z.array(z.string().min(1).max(128)).max(100),
+    legacy: z.array(bridgeOfferMode).max(3),
+  })
+  .strict();
+export type BridgeReplayWork = z.infer<typeof bridgeReplayWorkSchema>;
+
 /** Whether the caller requires at least one caller tool call in this turn. */
 export function isForcedToolChoice(
   policy: ToolChoicePolicy | undefined,

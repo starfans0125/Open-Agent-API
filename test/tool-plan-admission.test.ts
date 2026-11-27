@@ -428,6 +428,55 @@ test('new provider state pins the actual prompt, even before it has a stored che
   assert.equal(refused.fault.code, 'context_limit');
 });
 
+test('the private bridge offer is part of the admitted plan and a stopped answer cannot gain calls later', () => {
+  const stamp = { mode: 'caller' as const, grant: 'c'.repeat(64) };
+  const system = 'fixture',
+    calls = [{ id: 'one', name: 'inspect', arguments: {} }],
+    text = 'ready';
+  const providerState = {
+    format: 'oaa.provider-turn.v1' as const,
+    protocol: 'anthropic-messages' as const,
+    target: 'a'.repeat(64),
+    prefix: 'b'.repeat(64),
+    projection: sha(JSON.stringify({ text, calls })),
+    items: [{ type: 'tool_use', id: 'one', name: 'inspect', input: {} }],
+  };
+  const answer: ModelResult = { text, calls, providerState, finish: 'tool_calls', usage: null };
+  const prefix = [
+    { role: 'system' as const, content: system },
+    { role: 'user' as const, content: '' },
+  ];
+  const bytes = Buffer.byteLength(
+    JSON.stringify([
+      ...prefix,
+      {
+        role: 'assistant',
+        content: text,
+        tool_calls: calls,
+        providerState,
+        bridgeToolOffer: stamp,
+      },
+      { role: 'tool', tool_call_id: 'one', content: '' },
+    ]),
+  );
+  prefix[1]!.content = 'x'.repeat(LIMITS.contextBytes - bytes);
+  const take = () =>
+    captureModelAnswer(answer, modelContextWitness(prefix), system, () => system, stamp).decision;
+  assert.equal(take().kind, 'accepted');
+  prefix[1]!.content += 'x';
+  const refused = take();
+  assert.equal(refused.kind, 'refused');
+  assert.equal(refused.fault.code, 'context_limit');
+  providerState.items[0]!.id = 'another';
+  assert.throws(take, { code: 'invalid_provider_state' });
+  const stopped: ModelResult = { text: 'done', calls: [], usage: null, finish: 'stop' };
+  const captured = captureModelAnswer(stopped, modelContextWitness([]), '', () => '', stamp);
+  stopped.calls.push(calls[0]!);
+  assert.equal(captured.calls, 0);
+  assert.equal(captured.decision.kind, 'accepted');
+  assert.deepEqual(captured.decision.message.tool_calls, []);
+});
+
 test('an accepted plan detaches worker-owned arguments without evaluating their getters twice', () => {
   let reads = 0;
   const args = {

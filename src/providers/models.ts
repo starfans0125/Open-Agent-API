@@ -1,5 +1,6 @@
 import type { AgentDefinition, ModelMessage, ModelResult, ToolCall } from '../core/contracts.js';
-import { GRAPH_LIMITS } from '../core/limits.js';
+import { buildToolDefs } from './model-tools.js';
+export { graphTool, delegateInputSchema } from './model-tools.js';
 import type {
   AnthropicBlock,
   AnthropicDelta,
@@ -17,6 +18,11 @@ import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
 import { readSseStream } from './http-stream.js';
 import { GeminiTurn } from './gemini-turn.js';
+import {
+  anthropicRequestTools,
+  INLINE_TOOLS_BETA,
+  type AnthropicMessage,
+} from './anthropic-bridge.js';
 import { providerApiKey, providerKeyHint } from './provider-key.js';
 export { providerApiKey } from './provider-key.js';
 import { upstreamFault } from './upstream-errors.js';
@@ -25,6 +31,7 @@ import type { ProviderImageInput } from './image-wire.js';
 import {
   captureProviderState,
   checkProviderStateProtocol,
+  replayBoundState,
   replayProviderState,
 } from './provider-state.js';
 import * as structuredWire from './structured-wire.js';
@@ -49,81 +56,9 @@ function parseToolArguments(name: string, raw: string): Record<string, unknown> 
   }
 }
 
-export const graphTool = {
-  name: 'execute_graph',
-  description:
-    'Execute an explicit dependency graph of registered tools (OAA-VM v2). Independent read operations run concurrently. Supports {"$ref":"stepId#/field","$default":val}, {"$template":"{{stepId#/field}}"}, {"$expr":"stepId#/n > 0"}, virtual zero-RPC tool "$transform", whole-step "when", bounded parallel map "foreach" ({"$ref":"s1#/items","as":"row","max_items":16,"where":{"$expr":"row.enabled"}}), and read-only "fallback". Optional foreach.where selects items before dispatch, retaining their source indices. Optional "output" projects the result after the graph finishes. Omit output to return the full step-result map. Never use tools outside the registered tool list.',
-  parameters: {
-    type: 'object',
-    properties: {
-      output: {
-        description: 'Optional final value or reference projection; does not prune steps.',
-      },
-      steps: {
-        type: 'array',
-        minItems: 1,
-        maxItems: GRAPH_LIMITS.adHocSteps,
-        items: {
-          type: 'object',
-          properties: {
-            id: { type: 'string' },
-            tool: { type: 'string' },
-            arguments: { type: 'object' },
-            depends_on: { type: 'array', items: { type: 'string' } },
-            when: {},
-            retry: {
-              type: 'object',
-              description:
-                'Retry a failed read or idempotent tool call. attempts = extra tries (1-3).',
-              properties: {
-                attempts: { type: 'integer', minimum: 1, maximum: 3 },
-                backoff_ms: { type: 'integer', minimum: 0, maximum: 5000 },
-              },
-              required: ['attempts'],
-              additionalProperties: false,
-            },
-            timeout_ms: {
-              type: 'integer',
-              minimum: 100,
-              maximum: 600000,
-              description: 'Per-attempt time limit for a read or idempotent tool call.',
-            },
-            foreach: {
-              type: 'object',
-              properties: {
-                $ref: { type: 'string' },
-                as: { type: 'string' },
-                max_items: { type: 'integer', minimum: 1, maximum: GRAPH_LIMITS.foreachItems },
-                where: {
-                  description:
-                    'Optional per-item predicate in the loop scope; max_items still applies to the original array.',
-                },
-              },
-              required: ['$ref'],
-              additionalProperties: false,
-            },
-            fallback: {
-              type: 'object',
-              properties: {
-                tool: { type: 'string' },
-                arguments: { type: 'object' },
-                value: {},
-              },
-              additionalProperties: false,
-            },
-          },
-          required: ['id', 'tool', 'arguments'],
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ['steps'],
-    additionalProperties: false,
-  },
-};
-
 export interface ModelDriver {
   readonly providerStateVersion?: 1;
+  readonly bridgeReplayVersion?: 1;
   /** Image input of a driver that has no provider config (docs/images.md); unset: `none`. */
   readonly imageInput?: ProviderImageInput;
   call(
@@ -171,60 +106,6 @@ function modelUsage(
   if (!Number.isSafeInteger(count) || count < input + output)
     throw new Fault('invalid_model_result', 'Provider returned inconsistent token counts.', 502);
   return { input_tokens: input, output_tokens: output, total_tokens: count };
-}
-
-export const delegateInputSchema = {
-  type: 'object',
-  properties: {
-    task: {
-      type: 'string',
-      minLength: 1,
-      maxLength: 100_000,
-      description: 'Task instructions for the delegated sub-agent.',
-    },
-    model: {
-      type: 'string',
-      maxLength: 200,
-      description: 'Optional route or semantic profile override.',
-    },
-  },
-  required: ['task'],
-  additionalProperties: false,
-};
-
-function buildToolDefs(agent: AgentDefinition) {
-  const availableNames = new Set<string>([
-    ...agent.tools.map((t) => t.name),
-    ...(agent.delegates ?? []).map((d) => d.name),
-  ]);
-  const toolDefs = agent.tools.map((t) => ({
-    name: t.name,
-    description: t.capability.description,
-    parameters: t.capability.inputSchema,
-  }));
-  for (const d of agent.delegates ?? []) {
-    toolDefs.push({
-      name: d.name,
-      description: d.description || `Delegate sub-task to agent ${d.agent}`,
-      parameters: delegateInputSchema,
-    });
-  }
-  for (const wf of agent.workflows ?? []) {
-    const stepToolsAvailable = wf.steps.every((s) => {
-      const toolName = String((s as { tool?: unknown }).tool ?? '');
-      return toolName === '$transform' || availableNames.has(toolName);
-    });
-    if (stepToolsAvailable) {
-      toolDefs.push({
-        name: wf.name,
-        description: wf.description || `Execute compiled workflow macro ${wf.name}`,
-        parameters: wf.inputSchema,
-      });
-      availableNames.add(wf.name);
-    }
-  }
-  if (agent.allowGraph && toolDefs.length) toolDefs.push(graphTool);
-  return toolDefs;
 }
 
 // Responses API 里可以原样（或去掉输出专有字段后）作为下一轮输入重放的条目类型。
@@ -601,6 +482,7 @@ export class OpenAIModel implements ModelDriver {
 
 export class AnthropicModel implements ModelDriver {
   readonly providerStateVersion = 1 as const;
+  readonly bridgeReplayVersion = 1 as const;
   private readonly apiKey: string;
   constructor(
     readonly config: ProviderConfig,
@@ -621,22 +503,20 @@ export class AnthropicModel implements ModelDriver {
     delta: (text: string) => void,
     controls?: NativeTurnControls,
   ): Promise<ModelResult> {
-    const toolDefs = buildToolDefs(agent);
     checkAbort(signal);
     checkProviderStateProtocol(this.config, messages);
 
     const systemParts = messages
       .filter((m) => m.role === 'system' && m.content)
       .map((m) => m.content);
-    const claudeMessages: { role: 'user' | 'assistant'; content: Record<string, unknown>[] }[] = [];
-    const rawTools = toolDefs.map((t) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.parameters,
-    }));
-    const wire = structuredWire.anthropicControls(controls, rawTools);
-    const tools = wire.tools ?? [];
-    const prefix = () => ({ system: systemParts.join('\n\n'), tools, messages: claudeMessages });
+    const claudeMessages: AnthropicMessage[] = [];
+    const { wire, live, history } = anthropicRequestTools(
+      agent,
+      controls,
+      this.config.anthropicInlineToolChanges === true,
+    );
+    const system = systemParts.join('\n\n');
+    const prefix = () => ({ system, tools: history?.tools ?? live, messages: claudeMessages });
 
     const pushMerged = (role: 'user' | 'assistant', blocks: Record<string, unknown>[]) => {
       if (!blocks.length) return;
@@ -660,8 +540,12 @@ export class AnthropicModel implements ModelDriver {
           },
         ]);
       } else if (m.role === 'assistant') {
-        const preserved = replayProviderState(this.config, agent, prefix(), m);
+        const preserved = replayBoundState(this.config, agent, m, (checked) => {
+          history?.beforeAssistant(m.bridgeToolOffer, checked, system, claudeMessages);
+          return prefix();
+        });
         if (preserved) {
+          history?.observed(preserved, m.tool_calls ?? []);
           pushMerged('assistant', preserved);
           continue;
         }
@@ -676,6 +560,7 @@ export class AnthropicModel implements ModelDriver {
       }
     }
 
+    history?.current(claudeMessages, wire);
     const base = this.config.baseUrl.replace(/\/+$/, '');
     const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
     const deadline = AbortSignal.timeout(this.config.timeoutMs);
@@ -690,6 +575,7 @@ export class AnthropicModel implements ModelDriver {
           'content-type': 'application/json',
           ...(this.apiKey ? { 'x-api-key': this.apiKey } : {}),
           'anthropic-version': this.config.anthropicVersion ?? '2023-06-01',
+          ...(history?.usesInline ? { 'anthropic-beta': INLINE_TOOLS_BETA } : {}),
         },
         body: JSON.stringify({
           model: agent.model,

@@ -41,6 +41,8 @@ export const providerSchema = z
       .enum(['max_tokens', 'max_completion_tokens'])
       .default('max_completion_tokens'),
     anthropicVersion: z.string().min(1).max(64).optional(),
+    /** Opt in only for endpoints/models supporting Anthropic's inline-tools-2026-09-15 beta. */
+    anthropicInlineToolChanges: z.boolean().optional(),
     /**
      * Image input (docs/images.md): `none`, `inline` (base64 bytes) or `url` (bytes and https
      * URLs the provider fetches itself). Unset: by kind (providerImageInput).

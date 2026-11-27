@@ -7,7 +7,7 @@ import type {
   ToolBinding,
   Work,
 } from '../core/contracts.js';
-import { canonical } from '../core/util.js';
+import { canonical, Fault } from '../core/util.js';
 
 export type PlacementCode =
   | 'node_draining'
@@ -48,6 +48,7 @@ export type PlacementRequest = {
   /** Scripts must run inside a verified OS sandbox (a `sandbox`-level caller). */
   sandbox?: boolean;
   providerState?: boolean;
+  bridgeReplay?: boolean;
   /** Caller tools are bridged (docs/harness.md): only workers declaring `clientTools` qualify. */
   clientTools?: boolean;
   /** The work carries images (docs/images.md): `url` when any of them is a URL. */
@@ -165,6 +166,13 @@ export function modelPlacement(
       ),
     );
   if (a.engine === 'kernel') {
+    if (request.bridgeReplay && !advert.execution?.bridgeReplayProviders?.includes(a.provider))
+      reasons.push(
+        reason(
+          'provider_state_unsupported',
+          'Worker does not declare bridge-tool-replay-v1 for this provider.',
+        ),
+      );
     if (request.providerState && !advert.execution?.providerStateProviders?.includes(a.provider))
       reasons.push(
         reason(
@@ -303,6 +311,7 @@ export function workPlacement(
     byok: work.kind === 'model' && !!work.credential,
     providerState:
       work.kind === 'model' && work.messages.some((message) => !!message.providerState),
+    bridgeReplay: work.kind === 'model' && !!work.bridgeReplay,
     sandbox: (work.kind === 'tool' || work.kind === 'native') && work.isolation === 'sandbox',
     // Kernel bridging appends synthetic caller bindings after the published tools.
     clientTools:
@@ -324,6 +333,25 @@ export function workPlacement(
   return work.kind === 'tool'
     ? toolPlacement(request, node, work.binding)
     : modelPlacement(request, node, work.kind === 'model' ? work.toolNames : undefined);
+}
+export function unplacedFault(draining: boolean, legacyBridge: boolean) {
+  if (draining)
+    return new Fault(
+      'node_draining',
+      'An otherwise eligible node is draining. Restore capacity before explicitly resuming this checkpoint.',
+      503,
+    );
+  if (legacyBridge)
+    return new Fault(
+      'provider_state_unsupported',
+      'Upgrade an eligible worker for native caller-tool replay, then resume the original run.',
+      503,
+    );
+  return new Fault(
+    'capability_unavailable',
+    'No authorized online node satisfies the model, capability, and data-placement requirements.',
+    503,
+  );
 }
 function workImageDemand(work: Work): ImageMode | undefined {
   if (work.kind === 'native') return work.context.images?.length ? 'inline' : undefined;

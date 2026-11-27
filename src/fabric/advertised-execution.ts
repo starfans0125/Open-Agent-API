@@ -8,6 +8,7 @@ export type Negotiated = {
   byok: boolean;
   sandbox: boolean;
   providerState?: boolean;
+  bridgeReplay?: boolean;
   clientTools?: boolean;
   imageInput?: boolean;
   modelCatalogs?: boolean;
@@ -21,6 +22,7 @@ export const NO_NEGOTIATION: Negotiated = {
   byok: false,
   sandbox: false,
   providerState: false,
+  bridgeReplay: false,
   clientTools: false,
   imageInput: false,
   modelCatalogs: false,
@@ -40,6 +42,7 @@ export function advertisedExecution(
     byokProviders,
     sandbox,
     providerStateProviders,
+    bridgeReplayProviders,
     clientTools,
     imageInput,
     modelCatalogs,
@@ -58,6 +61,9 @@ export function advertisedExecution(
     ...(negotiated.byok && byokProviders ? { byokProviders } : {}),
     ...(negotiated.sandbox && sandbox ? { sandbox } : {}),
     ...(negotiated.providerState && providerStateProviders ? { providerStateProviders } : {}),
+    ...(negotiated.providerState && negotiated.bridgeReplay && bridgeReplayProviders?.length
+      ? { bridgeReplayProviders }
+      : {}),
     ...(negotiated.imageInput && imageInput ? { imageInput } : {}),
     ...(negotiated.modelCatalogs && modelCatalogs ? { modelCatalogs } : {}),
     ...(negotiated.agentPolicy && agentPolicyVersion ? { agentPolicyVersion } : {}),

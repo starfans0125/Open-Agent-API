@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { AgentModelCatalogs } from './agent-models.js';
-import { validateModelWork } from '../core/work-manifest.js';
+import { selectModelTools, validateModelWork } from '../core/work-manifest.js';
+import { modelWorkControls } from './model-bridge-controls.js';
 import { executeNative, collectNativeArtifacts } from './native-executor.js';
 import { ProjectWorkspaces } from './project-workspaces.js';
 import { mkdir, readdir } from 'node:fs/promises';
@@ -215,6 +216,16 @@ export class WorkerRuntime implements Executor {
           ],
         },
         imageInput: img.imageInputAdvert(this.config, this.drivers),
+        bridgeReplayProviders: [
+          ...Object.entries(this.config.providers)
+            .filter(
+              ([name, cfg]) => !this.providedDrivers.has(name) && cfg.kind === 'anthropic-messages',
+            )
+            .map(([name]) => name),
+          ...[...this.providedDrivers].filter(
+            (name) => this.drivers.get(name)?.bridgeReplayVersion === 1,
+          ),
+        ],
         providerStateProviders: [
           ...new Set([
             ...Object.entries(this.config.providers)
@@ -412,17 +423,19 @@ export class WorkerRuntime implements Executor {
       // 调用方请求的输出上限只能调低已发布的上限（Work.maxOutputTokens）。
       const cap = Math.min(Number(work.maxOutputTokens ?? Infinity), agent.limits.maxOutputTokens);
       const maxOutputTokens = cap > 0 ? cap : agent.limits.maxOutputTokens;
-      const effectiveAgent = { ...agent, limits: { ...agent.limits, maxOutputTokens } };
-      if (work.toolBoundary === 'client') {
-        effectiveAgent.allowGraph = false;
-        effectiveAgent.workflows = [];
-        effectiveAgent.delegates = [];
-        effectiveAgent.skills = [];
-      }
-      if (work.toolNames)
-        effectiveAgent.tools = agent.tools.filter((t) => work.toolNames!.includes(t.name));
+      const effectiveAgent = selectModelTools(
+        { ...agent, limits: { ...agent.limits, maxOutputTokens } },
+        work.toolNames,
+        work.toolBoundary === 'client',
+      );
       if (!driver)
         throw new Fault('provider_unavailable', 'Model provider is not configured.', 503);
+      if (work.bridgeReplay && driver.bridgeReplayVersion !== 1)
+        throw new Fault(
+          'provider_state_unsupported',
+          'This driver cannot resume a native caller-tool policy transition.',
+          503,
+        );
       if (
         work.messages.some((message) => !!message.providerState) &&
         driver.providerStateVersion !== 1
@@ -448,7 +461,8 @@ export class WorkerRuntime implements Executor {
               error instanceof Error ? error : new Fault('event_failed', String(error), 500);
             turn.abort(refused);
           });
-        const extra = work.controls ? ([work.controls] as const) : [];
+        const controls = modelWorkControls(work, agent, bundle.agent.tools.length);
+        const extra = controls ? ([controls] as const) : [];
         const result = await driver.call(effectiveAgent, messages, turn.signal, onDelta, ...extra);
         if (refused) throw refused;
         if (result.providerState)

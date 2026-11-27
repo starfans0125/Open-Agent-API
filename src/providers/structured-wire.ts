@@ -1,10 +1,20 @@
 import type { ProviderConfig } from '../config/config.js';
 import type { OutputContract } from '../core/contracts.js';
-import { isForcedToolChoice, type ToolChoicePolicy } from '../core/tool-choice.js';
+import type { ModelToolDefinition } from './model-tools.js';
+import {
+  isForcedToolChoice,
+  type BridgeReplayWork,
+  type ToolChoicePolicy,
+} from '../core/tool-choice.js';
 
 export type NativeTurnControls = {
   outputContract?: OutputContract;
   toolChoice?: ToolChoicePolicy;
+  /** Worker-local reconstruction from the installed manifest and this bridge's caller bindings. */
+  bridgeReplay?: Pick<BridgeReplayWork, 'grant' | 'mode' | 'legacy'> & {
+    published: ModelToolDefinition[];
+    caller: ModelToolDefinition[];
+  };
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>

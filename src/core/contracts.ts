@@ -4,7 +4,7 @@ import { modelPolicySchema, modelRouteSchema, isRoutingModeId } from './model-ca
 import { MAX_AGENT_MODELS } from './model-catalog.js';
 import { agentAccessSchema, type ConnectionDefaults, type ToolBoundary } from './agent-access.js';
 import { orchestrationSchema, type OrchestrationState, type ModelMark } from './orchestration.js';
-import type { ToolChoicePolicy } from './tool-choice.js';
+import type { BridgeReplayWork, BridgeToolOffer, ToolChoicePolicy } from './tool-choice.js';
 import type { TraceContext } from './trace-context.js';
 import type { SuspensionCheckpoint } from './suspension.js';
 import { skillDeclarationSchema } from './skill-files.js';
@@ -252,6 +252,8 @@ export type ModelMessage = {
   tool_call_id?: string;
   providerItems?: unknown[];
   providerState?: ProviderTurnState;
+  /** Gateway observation of the tool policy that produced this native assistant message. */
+  bridgeToolOffer?: BridgeToolOffer;
 };
 export type Usage = { input_tokens: number; output_tokens: number; total_tokens: number };
 export const zeroUsage = (): Usage => ({ input_tokens: 0, output_tokens: 0, total_tokens: 0 });
@@ -547,6 +549,8 @@ export type Work =
       credential?: { apiKey: string };
       /** Per-turn native structured-output and `tool_choice` pushdown controls. */
       controls?: { outputContract?: OutputContract; toolChoice?: ToolChoicePolicy };
+      /** Historical declarations for a confirmed bridge continuation. toolNames still controls the live offer. */
+      bridgeReplay?: BridgeReplayWork;
     }
   | {
       kind: 'tool';

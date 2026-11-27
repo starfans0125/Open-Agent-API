@@ -110,7 +110,7 @@ Base URL 写错是 404 最常见的原因。网关现在忽略末尾斜杠与重
 
 * 能接管工具的智能体（内核智能体、Codex、Claude Code、Antigravity ACP 或 ACP 适配器智能体）拿到它们：它的调用以 `tool_calls` / `function_call` / `tool_use` / `functionCall` 交回，运行从你回传的结果接着做，响应带 `X-OAA-Client-Tools: bridge`。编码代理和智能体框架（Cline、Roo Code、Continue、Zed、OpenAI Agents SDK、LangChain、Vercel AI SDK 等）需要的正是这个，用普通的 Base URL，不用任何请求头。
 * 接管不了的智能体（DSH、A2A、HTTP 适配器）照旧。OpenAI 默认端点返回 `400 unsupported_parameter`（`error.param` 是 `tools`；信息给出原因和三条出路：Base URL 用 `http://<主机>:8787/v1/compat`、`X-OAA-Compat: true`、`X-OAA-Client-Tools: managed`）；兼容端点、Claude 与 Gemini 让智能体用自己的工具完成（`X-OAA-Client-Tools: ignored`）。
-* 工具选择策略（OpenAI 的 `tool_choice` `auto` / `none` / `required` / 具名函数、Claude 的 `tool_choice`、Gemini 的 `toolConfig.functionCallingConfig`）已正式生效：`none` 本轮不暴露调用方工具；强制调用对内核模型驱动原生下推（续接轮自动收敛回 `auto`），对桥接外部智能体实施提示约束加最多 1 轮续接纠正（未满足时报 `422 tool_choice_unmet`，在 `managed` 或不支持桥接的目标上报 `400 client_tools_unsupported`）。
+* 工具选择策略（OpenAI 的 `tool_choice` `auto` / `none` / `required` / 具名函数、Claude 的 `tool_choice`、Gemini 的 `toolConfig.functionCallingConfig`）已正式生效：`none` 本轮禁止调用调用方工具（Anthropic 续接可能仍需重放[历史声明](harness.md)）；强制调用对内核模型驱动原生下推（续接轮自动收敛回 `auto`），对桥接外部智能体实施提示约束加最多 1 轮续接纠正（未满足时报 `422 tool_choice_unmet`，在 `managed` 或不支持桥接的目标上报 `400 client_tools_unsupported`）。
 * `X-OAA-Client-Tools: managed | bridge | reject | auto`（或 `metadata["oaa.client_tools"]`）显式选择，永远不被覆盖；网关设置 `clientTools.default` 改变「什么都没选」的请求得到什么。
 
 ## 结构化输出

@@ -23,6 +23,7 @@ import { Fault, checkAbort, faultOf, id } from '../core/util.js';
 import type { ModelPermit } from '../store/model-turns.js';
 import type { EventInput } from '../store/output.js';
 import { captureModelAnswer } from './model-answer.js';
+import { clientModelBoundary, modelBridgePolicy } from './model-bridge-policy.js';
 import { addUsage } from './run-state.js';
 import { outputTokenCap } from './invocation.js';
 import { LIMITS } from '../core/limits.js';
@@ -123,6 +124,7 @@ export async function runModelTurn(
   let routeEvent: EventInput | undefined;
   let requestInstructions: string;
   let pinnedAtHandoff: boolean;
+  let bridgePolicy: ReturnType<typeof modelBridgePolicy>;
   let work: Awaited<ReturnType<NodeHub['execute']>>;
   for (let routeAttempt = 0; ; routeAttempt++) {
     const availability = rt.hub.availability(
@@ -151,11 +153,7 @@ export async function runModelTurn(
         'Required execution capabilities are no longer available. Inspect node placement before resuming.',
         503,
       );
-    const offeredTools =
-      run.metadata['oaa.tool_boundary'] === 'client' ||
-      run.metadata['oaa.tools_disabled'] === 'true'
-        ? []
-        : availability.toolNames;
+    const offeredTools = clientModelBoundary(run) ? [] : availability.toolNames;
     // Model-turn boundaries ride in checkpoints that are written anyway (no extra events).
     mark = {
       receipt: id('attempt'),
@@ -211,16 +209,30 @@ export async function runModelTurn(
           (s) =>
             s.status === 'completed' && run.checkpoint.bridge!.tools.some((t) => t.name === s.name),
         );
+    const toolsOff =
+      !!run.checkpoint.bridge?.tools.length && run.metadata['oaa.tools_disabled'] === 'true';
     const forceFirstCallerTurn =
-      isForcedToolChoice(rawChoice) && !callerToolCompleted && run.checkpoint.turn === 0;
-    const bridgeForTurn = rawChoice?.mode === 'none' ? undefined : run.checkpoint.bridge;
+      !toolsOff &&
+      isForcedToolChoice(rawChoice) &&
+      !callerToolCompleted &&
+      run.checkpoint.turn === 0;
+    const bridgeForTurn =
+      toolsOff || rawChoice?.mode === 'none' ? undefined : run.checkpoint.bridge;
     const offeredForTurn =
       forceFirstCallerTurn && rawChoice.mode === 'required' && bridgeForTurn?.tools.length
         ? []
         : offeredTools;
     const bound = clientTools.withClientBindings(agent, offeredForTurn, bridgeForTurn);
+    bridgePolicy = modelBridgePolicy(
+      run,
+      offeredTools,
+      forceFirstCallerTurn,
+      callerToolCompleted,
+      bound,
+    );
     let effectiveToolChoice: ToolChoicePolicy | undefined;
-    if (forceFirstCallerTurn) {
+    if (toolsOff) effectiveToolChoice = { mode: 'none' };
+    else if (forceFirstCallerTurn) {
       effectiveToolChoice =
         rawChoice.mode === 'tool'
           ? { mode: 'tool', name: clientTools.clientToolAlias(rawChoice.name) }
@@ -265,10 +277,16 @@ export async function runModelTurn(
       const request: Extract<Work, { kind: 'model' }> = {
         kind: 'model',
         ...bound,
-        ...(run.metadata['oaa.tool_boundary'] === 'client' ||
-        run.metadata['oaa.tools_disabled'] === 'true'
-          ? { toolBoundary: 'client' as const }
+        ...(bridgePolicy?.replay
+          ? {
+              bridgeReplay: bridgePolicy.replay,
+              // Keep disabled caller declarations available for verifying the old prefix, not in toolNames.
+              agent: bridgeForTurn
+                ? bound.agent
+                : clientTools.withClientBindings(agent, offeredTools, run.checkpoint.bridge).agent,
+            }
           : {}),
+        ...(clientModelBoundary(run) ? { toolBoundary: 'client' as const } : {}),
         ...(outputCap < agent.limits.maxOutputTokens ? { maxOutputTokens: outputCap } : {}),
         ...(controls ? { controls } : {}),
         messages,
@@ -366,6 +384,7 @@ export async function runModelTurn(
     requestInstructions,
     () =>
       pinnedAtHandoff ? requestInstructions : baseModelInstructions(bundle.agent.instructions),
+    bridgePolicy?.stamp,
   );
   // 流式路径攒下的增量按流式的错误语义落盘；整段补发的文本保持原有的直接报错语义。
   if (!session.writer.open && answer.text) {
@@ -403,6 +422,11 @@ export async function runModelTurn(
         : decision.fault;
     }
     const message = decision.message;
+    const refused = bridgePolicy?.reject(message.tool_calls, message.bridgeToolOffer);
+    if (refused) {
+      next.checkpoint.pending = [];
+      return refused;
+    }
     next.checkpoint.messages.push(message);
     if (message.providerState) next.checkpoint.modelInstructions ??= requestInstructions;
     next.checkpoint.pending = message.tool_calls;

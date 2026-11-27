@@ -442,7 +442,9 @@ worker 最多保留 128 份已解析的热清单，按精简后的 JSON 大小�
 
 模型的 `Work` 可以带一个可选的 `maxOutputTokens`（调用方的输出上限，始终低于已发布的 `limits.maxOutputTokens`）；worker 对模型调用采用两者中较小的一个，忽略它的旧版 worker 使用已发布的上限。智能体定义本身与已发布的保持一致。
 
-`welcome.features` 现在是 `execution-capabilities-v1`、`byok-v1`、`sandbox-v1`、`provider-turn-v1`、`client-tools-v1`、`image-input-v1`、`trace-context-v1`、`conversion-profiles-v1`（此外 `/health` 还声明 `prometheus-metrics-v1` 对应 `GET /metrics`，以及 `trace-context-v1` 对应 W3C `traceparent` / `tracestate` 全链路透传）。有了 `trace-context-v1`，worker 会接收 `WorkContext.trace` 与 `WorkContext.subject`（向旧 worker 派发时自动剥离）；有了 `conversion-profiles-v1`，worker 会上报 `execution.adapterProfiles`，使仅存在于远程节点的自定义 `adapter/<name>` 在网关侧呈现真实 `ConversionProfile` 画像。有了 `image-input-v1`，worker 会上报 `execution.imageInput = { providers: {<名字>: "none"|"inline"|"url"}, native: {<引擎>: "native"|"agent-declared"|"workspace-file"} }`；带图片的运行只放到声明覆盖了它的提供方或引擎的 worker 上（放置原因 `image_input_unsupported`），所以旧 worker 永远收不到这种运行（[images.md](images.md)）。有了 `client-tools-v1`，worker 会上报 `execution.clientTools = { native: ["kernel", "codex", "claude", "adapter/<acp name>", …] }`：它能桥接调用方工具的引擎（见 harness.md）。桥接运行只会放到声明了该运行引擎的 worker 上（否则放置原因是 `client_tools_unsupported`）；没有这样的 worker 时，提交返回 `client_tools_bridge_unsupported`（400）。只有这些 worker 会收到 `Work.native.clientTools` 并发送 `client_tool` 事件（`data: { name, arguments, relay_call_id }`），网关像对待审批那样用 `{ output }` 或 `{ error }` 答复它。旧 worker 与旧网关继续工作；旧 worker 只是永远收不到桥接的工作。每次更新都按与最初登记相同的节点身份和凭据授权来校验。空闲的对端在心跳过期后也会失去它的登记。
+`welcome.features` 现在是 `execution-capabilities-v1`、`byok-v1`、`sandbox-v1`、`provider-turn-v1`、`bridge-tool-replay-v1`、`client-tools-v1`、`image-input-v1`、`trace-context-v1`、`conversion-profiles-v1`（此外 `/health` 还声明 `prometheus-metrics-v1` 对应 `GET /metrics`，以及 `trace-context-v1` 对应 W3C `traceparent` / `tracestate` 全链路透传）。有了 `trace-context-v1`，worker 会接收 `WorkContext.trace` 与 `WorkContext.subject`（向旧 worker 派发时自动剥离）；有了 `conversion-profiles-v1`，worker 会上报 `execution.adapterProfiles`，使仅存在于远程节点的自定义 `adapter/<name>` 在网关侧呈现真实 `ConversionProfile` 画像。有了 `image-input-v1`，worker 会上报 `execution.imageInput = { providers: {<名字>: "none"|"inline"|"url"}, native: {<引擎>: "native"|"agent-declared"|"workspace-file"} }`；带图片的运行只放到声明覆盖了它的提供方或引擎的 worker 上（放置原因 `image_input_unsupported`），所以旧 worker 永远收不到这种运行（[images.md](images.md)）。有了 `client-tools-v1`，worker 会上报 `execution.clientTools = { native: ["kernel", "codex", "claude", "adapter/<acp name>", …] }`：它能桥接调用方工具的引擎（见 harness.md）。桥接运行只会放到声明了该运行引擎的 worker 上（否则放置原因是 `client_tools_unsupported`）；没有这样的 worker 时，提交返回 `client_tools_bridge_unsupported`（400）。只有这些 worker 会收到 `Work.native.clientTools` 并发送 `client_tool` 事件（`data: { name, arguments, relay_call_id }`），网关像对待审批那样用 `{ output }` 或 `{ error }` 答复它。旧 worker 与旧网关继续工作；旧 worker 只是永远收不到桥接的工作。每次更新都按与最初登记相同的节点身份和凭据授权来校验。空闲的对端在心跳过期后也会失去它的登记。
+
+协商 `bridge-tool-replay-v1` 后，worker 可上报 `execution.bridgeReplayProviders`。涉及历史声明切换的请求只交给为该提供方声明此能力且符合放置条件的节点。旧节点仍可处理普通轮次；需要升级时，已确认的调用方结果留在原运行。
 
 原生执行要求节点凭据除了智能体别名之外，还授予 `native/<engine>`（或 `*`）。`oaa expose` 只授予它所选的原生执行器。通用适配器使用 `native/adapter/<name>`。已启用的原生可执行文件只检查本机是否可用，不会启动它们；声明的模型映射仍不能证明账号/模型的兼容性。
 
@@ -778,7 +780,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `client_tool_conflict` | 400 | 桥接的调用方工具与已发布的工具、工作流、委托、`execute_graph` 或另一个调用方工具重名（比较的是内部别名） |
 | `client_tools_too_many` | 400 | 已发布工具加调用方工具超过 100 个 |
 | `invalid_client_tool` | 400 | 调用方工具的名字不符合 `^[a-zA-Z0-9_-]{1,64}$`、格式不对，或参数 schema 无法编译 |
-| `tool_choice_unmet` | 422 | 桥接模式下请求强制了 `tool_choice`（`required`、`any` 或指定函数名），但外部智能体在纠正轮之后仍未调用所要求的调用方工具 |
+| `tool_choice_unmet` | 422 | Anthropic 原生桥接首轮返回的工具计划不符合调用方的强制选择，或桥接外部智能体在纠正轮后仍未满足该选择 |
 | `output_schema_unsupported` | 400 | 请求的输出 schema（`response_format`、`text.format`、`responseSchema`、`output_config.format`）里有网关无法如实校验的内容：`$async`、文档外的 `$ref`、没人实现的 `format`、很长或会指数回溯的正则、超过 40 层的嵌套；请改写 schema |
 | `invalid_json` | 400 | 请求体不是合法 JSON，或声明了 JSON 却为空 |
 | `payload_too_large` | 413 | 请求体或数据超过大小上限 |
@@ -988,7 +990,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `invalid_provider_state` | 502 | 提供方原生轮次状态（Provider Turn State）缺失、畸形、校验失败、与归一化结果不匹配，或底层 SDK 无法安全重放；表明状态损坏或被篡改，调用方应开始新会话 |
 | `provider_state_mismatch` | 409 | 续接会话时提供方协议、端点、模型、工具或对话前缀改变，或尝试跨不兼容协议重放原生状态；调用方需恢复原始配置或新建会话 |
 | `provider_state_too_large` | 413 | 提供方单轮原生状态的 UTF-8 JSON 超过 2,000,000 字节。重放使用的是通过检查的那份快照。请精简该轮输出或工具数据，或新建会话。 |
-| `provider_state_unsupported` | 502/503 | worker 节点或驱动不支持保留该提供方的原生轮次状态、网关未协商原生状态能力，或流式输出包含无法安全保留的状态增量；调用方需路由至支持的节点或新建会话 |
+| `provider_state_unsupported` | 502/503 | worker 节点或驱动不支持保留该提供方的原生轮次状态、网关未协商原生状态能力，或流式输出包含无法安全保留的状态增量，或缺少所需的桥接重放或原生工具变更能力；调用方需路由至支持的节点或新建会话 |
 
 ### 原生智能体与适配器（含 ACP）
 

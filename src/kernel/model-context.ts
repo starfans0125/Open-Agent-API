@@ -189,6 +189,8 @@ export function prepareToolPlan(
     chargeQuoted(minimumSystem, bytes);
   }
   bytes.charge(1);
+  const grant = assistant.bridgeToolOffer?.grant,
+    offerMode = assistant.bridgeToolOffer?.mode;
   const identities: Pick<ToolCall, 'id' | 'name'>[] = [];
   for (const { id, name } of assistant.tool_calls) {
     chargeReply(bytes, id, '');
@@ -207,6 +209,8 @@ export function prepareToolPlan(
     stable?.role !== 'assistant' ||
     stable.content !== assistant.content ||
     Boolean(stable.providerState) !== Boolean(assistant.providerState) ||
+    stable.bridgeToolOffer?.grant !== grant ||
+    stable.bridgeToolOffer?.mode !== offerMode ||
     !Array.isArray(stable.tool_calls) ||
     stable.tool_calls.length !== identities.length ||
     !stable.tool_calls.every(

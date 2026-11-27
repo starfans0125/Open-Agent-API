@@ -18,6 +18,7 @@ import {
   type WorkResult,
 } from '../core/contracts.js';
 import { type Executor } from './worker.js';
+import { BRIDGE_TOOL_REPLAY } from '../core/tool-choice.js';
 import { connectWorker, noAnswer } from './worker-connection.js';
 export { connectWorker };
 import {
@@ -25,6 +26,7 @@ import {
   modelPlacement,
   permitsA2ATaskLookup,
   toolPlacement,
+  unplacedFault,
   workPlacement,
   workTarget,
   type PlacementReason,
@@ -789,6 +791,7 @@ export class NodeHub {
             'byok-v1',
             'sandbox-v1',
             'provider-turn-v1',
+            BRIDGE_TOOL_REPLAY,
             'client-tools-v1',
             'image-input-v1',
             'model-catalog-v1',
@@ -1026,6 +1029,12 @@ export class NodeHub {
       ).length === 0
     );
   }
+  /** Placement diagnosis only: never send the request without its replay requirement. */
+  private missingBridgeReplay(job: Job, nodes: NodeState[]): boolean {
+    if (job.work.kind !== 'model' || !job.work.bridgeReplay) return false;
+    const ordinary = { ...job, work: { ...job.work, bridgeReplay: undefined } };
+    return nodes.some((n) => this.eligible(ordinary, n));
+  }
   execute(
     work: Work,
     bundle: AgentBundle,
@@ -1085,13 +1094,7 @@ export class NodeHub {
         this.queue = this.queue.filter((j) => j !== job);
         job.signal.removeEventListener('abort', job.abort);
         job.reject(
-          new Fault(
-            draining ? 'node_draining' : 'capability_unavailable',
-            draining
-              ? 'An otherwise eligible node is draining. Restore capacity before explicitly resuming this checkpoint.'
-              : 'No authorized online node satisfies the model, capability, and data-placement requirements.',
-            503,
-          ),
+          unplacedFault(draining, this.missingBridgeReplay(job, [...this.nodes.values()])),
         );
         continue;
       }
@@ -1233,12 +1236,14 @@ export class NodeHub {
       if (registered) await registered;
       // A wait or a reentrant start observer may have cancelled, replaced or drained this node.
       check();
-      if (!this.eligible(job, node))
+      if (!this.eligible(job, node)) {
+        if (this.missingBridgeReplay(job, [node])) throw unplacedFault(false, true);
         throw new Fault(
           'capability_unavailable',
           'The selected worker no longer satisfies this dispatch.',
           503,
         );
+      }
       if (job.requireStartReceipt && !proofs.length)
         throw new Fault('invalid_step_checkpoint', 'No confirmed start receipt was supplied.', 409);
       for (const proof of [...proofs]) requireSynchronousProof(proof());

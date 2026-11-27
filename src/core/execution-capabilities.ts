@@ -42,6 +42,8 @@ export const executionCapabilitiesSchema = z
     byokProviders: z.array(z.string()).max(100).optional(),
     /** Providers preserving native turn state; sent only after provider-turn-v1 negotiation. */
     providerStateProviders: z.array(z.string()).max(100).optional(),
+    /** Providers that can verify caller-policy transitions without discarding native state. */
+    bridgeReplayProviders: z.array(z.string()).max(100).optional(),
     /**
      * Engines that can bridge caller tools (docs/harness.md): `kernel` and ACP `adapter/<name>`.
      * Sent only after `client-tools-v1` negotiation.

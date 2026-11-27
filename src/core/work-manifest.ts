@@ -1,6 +1,20 @@
-import { agentSchema, type AgentBundle, type Work } from './contracts.js';
+import { agentSchema, type AgentBundle, type AgentDefinition, type Work } from './contracts.js';
 import type { ModelCatalog } from './model-catalog.js';
 import { canonical, Fault } from './util.js';
+
+/** The same live offer is used for model projection and for admitting its fresh tool plan. */
+export function selectModelTools(
+  agent: AgentDefinition,
+  names: string[] | undefined,
+  clientOnly: boolean,
+): AgentDefinition {
+  const selected = names && new Set(names);
+  return {
+    ...agent,
+    ...(selected ? { tools: agent.tools.filter((t) => selected.has(t.name)) } : {}),
+    ...(clientOnly ? { allowGraph: false, workflows: [], delegates: [], skills: [] } : {}),
+  };
+}
 
 /** A discovered model may extend a route pool, never any other published authority. */
 export function validateModelWork(

@@ -48,7 +48,7 @@ OAA 内核（准入、身份、持久化、审批、事件）
 
 请求声明了工具、又没有选模式，就得到 `auto`（网关配置 `clientTools.default` 可以把这个缺省改成 `managed`、`bridge` 或 `reject`；请求头里显式写的 `auto` 优先于配置）。规则如下，提交时智能体已经知道：
 
-1. 智能体能接管工具（内核智能体，或有在线执行机器为它声明了 `client-tools-v1` 的 Codex、Claude Code、Antigravity ACP 或 ACP 适配器智能体），且工具都是普通函数、名字与智能体自己的不重名：请求按 `bridge` 处理（`tool_choice: "none"` 本轮不暴露调用方工具；强制 `tool_choice` 对内核智能体原生下推至上游模型驱动，对桥接外部智能体注入必调约束并在未命中时执行最多 1 轮会话续接纠正，仍未调用则报 422 `tool_choice_unmet`）。响应带 `X-OAA-Client-Tools: bridge`；智能体的调用以 `tool_calls` / `function_call` / `tool_use` / `functionCall` 交回。
+1. 智能体能接管工具（内核智能体，或有在线执行机器为它声明了 `client-tools-v1` 的 Codex、Claude Code、Antigravity ACP 或 ACP 适配器智能体），且工具都是普通函数、名字与智能体自己的不重名：请求按 `bridge` 处理（`tool_choice: "none"` 本轮禁止调用调用方工具；强制 `tool_choice` 对内核智能体原生下推至上游模型驱动，对桥接外部智能体注入必调约束并在未命中时执行最多 1 轮会话续接纠正，仍未调用则报 422 `tool_choice_unmet`）。响应带 `X-OAA-Client-Tools: bridge`；智能体的调用以 `tool_calls` / `function_call` / `tool_use` / `functionCall` 交回。
 2. 其它情况得到该入口原来的行为。若请求强制了 `tool_choice`（`required` / `any` 或具名函数）而目标无法桥接（或选了 `managed`），提交直接返回 400 `client_tools_unsupported`。否则 OpenAI 默认端点（不带 `X-OAA-Compat` 的 `/v1/chat/completions`、`/v1/responses`）返回 400 `unsupported_parameter`（`error.param` 是 `tools`）：信息说明这个智能体接管不了你的工具、原因是什么（不支持桥接的引擎、没有为调用方工具声明支持的执行机器、名字重名、工具不是函数），并写明三条出路：Base URL 用 `<origin>/v1/compat`、`X-OAA-Compat: true`、`X-OAA-Client-Tools: managed`。兼容端点、Claude Messages 与 Gemini 照旧按 `managed`（智能体用自己的工具完成；`X-OAA-Client-Tools: ignored`）。
 
 旧接入继续保留上述自动选择规则。DSH、A2A 和 HTTP 原生／适配器入口仍仅托管；Codex、Claude Code、ACP 适配器及按能力检查的 Antigravity ACP 路径均支持 `bridge`。选择 auto 不会增加审批权限，新发布与密钥策略按前文优先约束。
@@ -165,6 +165,8 @@ Responses（`/v1/compat/responses`）与 Gemini（`tools[].functionDeclarations`
 - 最终检查计入本条路由实际使用的系统提示。如果放不下，已完成的工具步骤照常保留，但不会新增模型尝试记录，也不会派发。交给执行节点的对话仍须与已通过检查的对话相符；用于核对的字节数和摘要不会写入公开运行事件。
 - 模型新提出工具计划时，还必须放得下这条助手消息，以及**每个调用带原 ID 的一条空回复**。连这个下限都超出时，内核不会运行工具、发起审批或将调用交给客户端。已发生的模型轮次、已上报用量和已产生的输出仍保留；拒绝的参数不会存为待执行工作。计划放得下，不代表实际返回的大结果一定放得下。已经受理的调用（包括升级后恢复的调用）仍按原流程接收结果；不再调用工具的最终答案无需预留下一轮。
 - 只有包含新结果的有效回传才能把原运行改为 `tool_choice: "none"`。无效批次和只读重试都不会更改选项或输出位置。存储暂时不能确认回传时，请按原运行 ID 检查，不要重新执行调用方工具。
+- Anthropic Messages 续接时，历史工具声明不等于本轮执行许可。若本轮已无可执行工具，worker 只向原提供方重发已核验的声明，并显式发送 `tool_choice: {"type":"none"}`；从未声明这些工具的新请求不会获得它们。内核会先检查整批新计划，再创建步骤或调用方待办；已经受理的结果不撤销。
+- 首轮强制调用结束后，符合条件的已发布工具可以恢复。普通文本和标准 `tool_use` 块按原请求前缀核验，内容原样重放。若历史含签名或其他不透明内容，又需要单独增减工具，**仅在端点与模型支持时**开启 `anthropicInlineToolChanges`。worker 将工具变更加在结果之后；未开启时以 `provider_state_unsupported` 中断，不改写历史。恢复支持后继续原运行，不要重做调用方工具。[Anthropic 官方说明](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions)区分了临时禁用工具和修改工具声明。
 - 流式（`stream: true`）：停车时依次发出角色帧（之前没发过时，`content: null`）、每个调用一帧 `tool_calls` 增量（`index` 从 0 起）、`finish_reason: "tool_calls"` 收尾帧、（请求了 `include_usage` 时）用量帧与 `[DONE]`；续接后的流从上次之后开始，不重放之前的文本。
 - 模型给出的参数不符合调用方的 schema 时，这次调用不会交给调用方，而是把 `{"error":"invalid_arguments","detail":...}` 作为工具结果交回模型，让它改了再调。这与已发布工具的参数错误（`invalid_tool_arguments`，运行直接失败）不同：调用方的 schema 不受发布者控制。
 - 名字：须匹配 `^[a-zA-Z0-9_-]{1,64}$`；内部别名把 `-` 换成 `_`，首字符不是字母时加 `t_`，对外一律用原名。与已发布的工具、工作流、委托、`execute_graph` 或另一个调用方工具冲突报 `client_tool_conflict`；已发布工具加调用方工具超过 100 个报 `client_tools_too_many`；schema 无法编译报 `invalid_client_tool`。这些都在任何执行之前检查。调用方工具不能出现在 `execute_graph` 与工作流里。
