@@ -14,15 +14,18 @@ async function collect<T>(source: AsyncIterable<T>): Promise<T[]> {
   for await (const item of source) items.push(item);
   return items;
 }
-function response(text: string, size = 1, close = true) {
-  const bytes = Buffer.from(text);
+// An array specifies byte offsets at which the transport splits the same wire body.
+function response(text: string | Uint8Array, size: number | readonly number[] = 1, close = true) {
+  const bytes = typeof text === 'string' ? Buffer.from(text) : text;
   let offset = 0,
+    part = 0,
     cancelled = false;
   const body = new ReadableStream<Uint8Array>({
     pull(controller) {
       if (offset < bytes.length) {
-        controller.enqueue(bytes.subarray(offset, offset + size));
-        offset += size;
+        const end = typeof size === 'number' ? offset + size : (size[part++] ?? bytes.length);
+        controller.enqueue(bytes.subarray(offset, end));
+        offset = end;
       } else if (close) controller.close();
     },
     cancel() {
@@ -70,6 +73,203 @@ test('the optional SSE byte count comes from decoded data, not a field on the wi
   );
   assert.equal(Object.hasOwn(plain!, 'dataBytes'), false);
   assert.deepEqual(measured, { ...plain, dataBytes: Buffer.byteLength('\u6c34\n\u{1f680}') });
+});
+
+const rejectedLimit = (code: string) => (e: unknown) =>
+  e instanceof Fault && e.code === code && e.status === 502;
+test('the default 2 MiB SSE data boundary does not move when the delimiter arrives separately', async () => {
+  const limit = 2 * 1024 * 1024;
+  for (const extra of [0, 1]) {
+    const line = 'data: ' + 'a'.repeat(limit + extra),
+      wire = line + '\r\n\r\n';
+    for (const cuts of [[], [line.length], [line.length + 2]]) {
+      const input = response(wire, cuts);
+      const result = collect(readSseStream(input.response, signal(), { includeDataBytes: true }));
+      if (extra) await assert.rejects(result, rejectedLimit('upstream_output_limit'));
+      else {
+        const [event] = await result;
+        assert.equal(event?.data.length, limit);
+        assert.equal(event.dataBytes, limit);
+      }
+      assert.equal(input.body.locked, false);
+    }
+  }
+});
+
+test('SSE counts UTF-8 field values and only the LF between data fields, at every split', async () => {
+  const data = ' 界🙂\n\n\tend\n',
+    bytes = Buffer.byteLength(data);
+  for (const nl of ['\n', '\r', '\r\n']) {
+    const wire = Buffer.from(
+      '\ufeff' +
+        [
+          'data:  界🙂',
+          ': ping',
+          'data',
+          'retry: 10',
+          'data:\tend',
+          'data:',
+          'event: done',
+          'id: old',
+          'id: bad\0id',
+          '',
+          'data',
+          '',
+          '',
+        ].join(nl),
+    );
+    for (const cuts of [1, [], ...Array.from({ length: wire.length - 1 }, (_, i) => [i + 1])]) {
+      assert.deepEqual(
+        await collect(
+          readSseStream(response(wire, cuts).response, signal(), {
+            maxEventBytes: bytes,
+            includeDataBytes: true,
+          }),
+        ),
+        [
+          { id: 'old', event: 'done', data, dataBytes: bytes },
+          { event: 'message', data: '', dataBytes: 0 },
+        ],
+      );
+      await assert.rejects(
+        collect(
+          readSseStream(response(wire, cuts).response, signal(), {
+            maxEventBytes: bytes - 1,
+            limitCode: 'adapter_output_limit',
+          }),
+        ),
+        rejectedLimit('adapter_output_limit'),
+      );
+    }
+  }
+});
+
+test('SSE admits one empty data field at zero bytes, not the LF separating two empty fields', async () => {
+  for (const cuts of [1, []]) {
+    const read = (s: string, maxEventBytes: number) =>
+      collect(readSseStream(response(s, cuts).response, signal(), { maxEventBytes }));
+    assert.deepEqual(await read('data: \r\r', 0), [{ event: 'message', data: '' }]);
+    assert.deepEqual(await read('data\ndata:\n\n', 1), [{ event: 'message', data: '\n' }]);
+    await assert.rejects(read('data\ndata:\n\n', 0), rejectedLimit('upstream_output_limit'));
+  }
+});
+
+test('metadata has its own bound and does not steal space from a full data value', async () => {
+  const n = 16,
+    data = 'x'.repeat(n),
+    id = 'i'.repeat(n),
+    event = 'e'.repeat(n);
+  const wire = [
+    'data:' + data,
+    'datax: none',
+    ': keep',
+    'event: ' + event,
+    'id:' + id,
+    '',
+    '',
+  ].join('\n');
+  for (const cuts of [1, []]) {
+    assert.deepEqual(
+      await collect(readSseStream(response(wire, cuts).response, signal(), { maxEventBytes: n })),
+      [{ id, event, data }],
+    );
+    for (const line of [
+      'id:' + id + 'x',
+      'event: ' + event + 'x',
+      ': ' + 'c'.repeat(n + 1),
+      'z'.repeat(n + 1),
+    ]) {
+      await assert.rejects(
+        collect(
+          readSseStream(response(line + '\ndata:x\n\n', cuts).response, signal(), {
+            maxEventBytes: n,
+          }),
+        ),
+        rejectedLimit('upstream_output_limit'),
+      );
+    }
+  }
+});
+
+test('SSE meters the decoded replacement bytes and strips exactly one leading BOM', async () => {
+  const wire = Buffer.concat([
+    Buffer.from('\ufeff\ufeffdata:x\ndata: '),
+    Buffer.from([0xc3, 0x28]),
+    Buffer.from('\n\n'),
+  ]);
+  for (const cuts of [1, [], [wire.length - 2]]) {
+    const opts = { maxEventBytes: 4, includeDataBytes: true };
+    // A second BOM is part of the field name, not another stream preamble.
+    assert.deepEqual(
+      await collect(
+        readSseStream(response(wire, cuts).response, signal(), { ...opts, maxEventBytes: 32 }),
+      ),
+      [{ event: 'message', data: '\ufffd(', dataBytes: 4 }],
+    );
+    const malformed = Buffer.concat([
+      Buffer.from('data:'),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from('\n\n'),
+    ]);
+    assert.deepEqual(
+      await collect(readSseStream(response(malformed, cuts).response, signal(), opts)),
+      [{ event: 'message', data: '\ufffd(', dataBytes: 4 }],
+    );
+    await assert.rejects(
+      collect(readSseStream(response(malformed, cuts).response, signal(), { maxEventBytes: 3 })),
+      rejectedLimit('upstream_output_limit'),
+    );
+  }
+});
+
+test('a known oversized unfinished UTF-8 field stops reading without waiting for a delimiter', async () => {
+  const source = response('data: ' + '界'.repeat(6), 1, false),
+    stop = new AbortController();
+  let observed: unknown;
+  const task = collect(readSseStream(source.response, stop.signal, { maxEventBytes: 16 })).catch(
+    (e) => {
+      observed = e;
+    },
+  );
+  try {
+    await tick();
+    assert.ok(rejectedLimit('upstream_output_limit')(observed));
+    assert.equal(source.cancelled(), true);
+  } finally {
+    stop.abort();
+    await task;
+  }
+  assert.equal(source.body.locked, false);
+});
+
+test('a complete SSE prefix is delivered before a later event or wire limit regardless of coalescing', async () => {
+  const first = 'data: ready\n\n',
+    wire = first + 'data: ' + 'x'.repeat(64) + '\n\n';
+  for (const cuts of [1, [], [first.length]]) {
+    for (const opts of [{ maxEventBytes: 8 }, { maxBytes: first.length }]) {
+      for (const early of [true, false]) {
+        const source = response(wire, cuts, false);
+        const reader = readSseStream(source.response, signal(), {
+          ...opts,
+          limitCode: 'adapter_output_limit',
+        });
+        try {
+          assert.deepEqual((await reader.next()).value, { event: 'message', data: 'ready' });
+          if (!early) await assert.rejects(reader.next(), rejectedLimit('adapter_output_limit'));
+        } finally {
+          await reader.return(undefined);
+        }
+        assert.equal(source.cancelled(), true);
+        assert.equal(source.body.locked, false);
+      }
+    }
+    await assert.rejects(
+      collect(
+        readSseStream(response(first, cuts).response, signal(), { maxBytes: first.length - 1 }),
+      ),
+      rejectedLimit('upstream_output_limit'),
+    );
+  }
 });
 
 test('EOF never dispatches an unfinished terminal frame, even with a final newline', async () => {
@@ -130,6 +330,22 @@ test('consumer early return cancels the response instead of retaining its connec
   assert.equal(source.body.locked, false);
 });
 
+test('cancellation after a complete event wins over unread overflow in the same read', async () => {
+  const stop = new AbortController(),
+    wire = 'data: ok\n\n' + 'data: ' + 'x'.repeat(60) + '\n\n';
+  const source = response(wire, [], false);
+  const reader = readSseStream(source.response, stop.signal, { maxBytes: 10, maxEventBytes: 8 });
+  try {
+    assert.equal((await reader.next()).value?.data, 'ok');
+    stop.abort();
+    await assert.rejects(reader.next(), { code: 'cancelled' });
+  } finally {
+    await reader.return(undefined);
+  }
+  assert.equal(source.cancelled(), true);
+  assert.equal(source.body.locked, false);
+});
+
 test('a bare-CR terminal event dispatches without waiting for EOF or another chunk', async () => {
   const source = response('data: ready\r\r', 100, false);
   const stream = readSseStream(source.response, signal());
@@ -144,16 +360,18 @@ test('a bare-CR terminal event dispatches without waiting for EOF or another chu
 });
 
 test('non-streaming response limits count UTF-8 bytes before collecting the complete body', async () => {
-  const source = response('界'.repeat(30), 1, false);
-  await assert.rejects(
-    readResponseText(source.response, signal(), {
-      maxBytes: 64,
-      limitCode: 'adapter_output_limit',
-    }),
-    (error) => error instanceof Fault && error.code === 'adapter_output_limit',
-  );
-  assert.equal(source.cancelled(), true);
-  assert.equal(source.body.locked, false);
+  for (const size of [1, 1024]) {
+    const source = response('界'.repeat(30), size, false);
+    await assert.rejects(
+      readResponseText(source.response, signal(), {
+        maxBytes: 64,
+        limitCode: 'adapter_output_limit',
+      }),
+      rejectedLimit('adapter_output_limit'),
+    );
+    assert.equal(source.cancelled(), true);
+    assert.equal(source.body.locked, false);
+  }
   assert.equal(await readResponseText(response('保留 utf8', 1).response, signal()), '保留 utf8');
 });
 
@@ -205,6 +423,40 @@ test('A2A waits for output persistence before returning completion', async () =>
   }
   assert.equal((await task).text, 'answer');
   assert.equal(source.cancelled(), true);
+});
+
+test('A2A accepts an exact-limit terminal event on an open stream, but an extra byte cannot confirm the task', async () => {
+  const limit = 2 * 1024 * 1024;
+  for (const extra of [0, 1]) {
+    let requests = 0,
+      closed: () => boolean = () => false;
+    const fetch: FetchLike = async (url, init) => {
+      assert.equal(new URL(String(url)).hostname, 'fixture.invalid');
+      const { id, method } = JSON.parse(String(init?.body));
+      assert.match(method, /^(?:SendStreamingMessage|message\/stream)$/);
+      requests++;
+      const send = (result: unknown) => JSON.stringify({ jsonrpc: '2.0', id, result });
+      const artifact = send({
+        artifactUpdate: { taskId: 't', artifact: { parts: [{ text: 'answer' }] } },
+      });
+      const done = send({
+        statusUpdate: { taskId: 't', status: { state: 'TASK_STATE_COMPLETED' } },
+      }).padEnd(limit + extra, ' ');
+      const wire = 'data: ' + artifact + '\n\ndata: ' + done;
+      const source = response(wire + '\r\r', [Buffer.byteLength(wire)], false);
+      closed = source.cancelled;
+      return source.response;
+    };
+    const task = runA2A(a2aAgent, a2aConfig, 'fixture', signal(), async () => {}, undefined, fetch);
+    if (extra)
+      await assert.rejects(
+        task,
+        (e: unknown) => e instanceof Fault && e.code === 'adapter_output_limit' && e.uncertain,
+      );
+    else assert.equal((await task).text, 'answer');
+    assert.equal(requests, 1);
+    assert.equal(closed(), true);
+  }
 });
 
 test('A2A never swallows output persistence failures or trusts an unterminated final frame', async () => {

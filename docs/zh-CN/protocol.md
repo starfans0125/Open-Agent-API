@@ -982,7 +982,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `upstream_incompatible` | 502 | 兼容服务不接受请求里的某个字段（如 max_completion_tokens、stream_options、工具或图片） |
 | `upstream_incomplete` | 502 | 上游以非正常原因结束 |
 | `upstream_truncated` | 502 | 上游未给出终止响应就结束 |
-| `upstream_output_limit` | 502 | 上游 HTTP 响应累计超过 8 MiB，或 SSE 事件超过 2 MiB；停止读取并释放连接 |
+| `upstream_output_limit` | 502 | 上游 HTTP 响应体的原始字节超过 8 MiB，或 [SSE 数据](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)按解码后的 UTF-8 计超过 2 MiB。只计多条 data 字段之间的 LF，不计字段前缀和结束空行；元数据字段和忽略行另行限长。后续超限不妨碍先交付限额内已完整的事件。 |
 | `upstream_timeout` | 504 | Anthropic/Gemini 请求超过配置的提供方截止时间，不等同于用户取消 |
 | `invalid_model_result` | 502 | worker 返回了无效的模型结果 |
 | `invalid_provider_key` | 400 | `X-OAA-Provider-Key` 格式不对（只允许 1–4096 个可见 ASCII 字符），或这个头出现了多次 |
@@ -1013,7 +1013,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `adapter_timeout` | 504 | ACP 握手阶段超时 |
 | `adapter_failed` | 502 | HTTP / A2A 适配器返回错误状态或 JSON-RPC 错误；A2A 握手检查找不到 agent card |
 | `adapter_incomplete` | 502 | 适配器报告未完成（A2A 任务 `failed`/`rejected`）；适配器提供的错误文本会脱敏 |
-| `adapter_output_limit` | 502 | 适配器输出超过 2 MiB（A2A 响应/流超过 8 MiB） |
+| `adapter_output_limit` | 502 | 适配器输出超过 2 MiB。A2A 的 HTTP 响应体上限为 8 MiB，SSE 事件与提供方读取器使用相同限额。 |
 | `approval_failed` | 500 | 审批桥内部错误 |
 | `event_failed` | 500 | 事件写入失败 |
 | `process_failed` | 502 | 受管子进程非零退出 |

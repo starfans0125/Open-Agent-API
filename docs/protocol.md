@@ -958,7 +958,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `upstream_incompatible` | 502 | A compatible service refused a request field (such as max_completion_tokens, stream_options, tools or images) |
 | `upstream_incomplete` | 502 | The upstream model ended for an abnormal reason |
 | `upstream_truncated` | 502 | The upstream response ended without a final message |
-| `upstream_output_limit` | 502 | The upstream HTTP response exceeded 8 MiB in total, or an SSE event exceeded 2 MiB; reading stopped and the connection was released |
+| `upstream_output_limit` | 502 | The upstream HTTP body exceeded 8 MiB on the wire, or [SSE data](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation) exceeded 2 MiB of decoded UTF-8. Only the LF between data fields counts, not the field prefix or terminating blank line. Metadata fields and ignored lines are bounded separately. A complete in-budget event can be consumed before a later overflow. |
 | `upstream_timeout` | 504 | The Anthropic/Gemini request exceeded the configured provider deadline; this is not a user cancellation |
 | `invalid_model_result` | 502 | The worker returned an invalid model result |
 | `invalid_provider_key` | 400 | `X-OAA-Provider-Key` is malformed (only 1-4096 visible ASCII characters are allowed), or the header appeared more than once |
@@ -989,7 +989,7 @@ Error codes and response shapes do not depend on language; only the text of `mes
 | `adapter_timeout` | 504 | The ACP handshake timed out |
 | `adapter_failed` | 502 | The HTTP / A2A adapter returned an error status or a JSON-RPC error; the A2A handshake check could not find an agent card |
 | `adapter_incomplete` | 502 | The adapter reported the task as incomplete (an A2A task `failed` / `rejected`); the error text provided by the adapter is redacted |
-| `adapter_output_limit` | 502 | The adapter output exceeded 2 MiB (8 MiB for an A2A response or stream) |
+| `adapter_output_limit` | 502 | The adapter output exceeded 2 MiB. A2A allows 8 MiB in the HTTP body and uses the same SSE event limits as the provider reader. |
 | `approval_failed` | 500 | Internal error in the approval bridge |
 | `event_failed` | 500 | Writing an event failed |
 | `process_failed` | 502 | A managed child process exited with a non-zero code |
