@@ -26,6 +26,7 @@ type Read = (
   length: number,
   position: number | null,
 ) => Promise<{ bytesRead: number; buffer: Buffer }>;
+let notedRoundedIdentity = false;
 async function regular(t: TestContext, content: Buffer | string) {
   const dir = await mkdtemp(path.join(tmpdir(), 'oaa-bounded-file-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -44,9 +45,23 @@ async function regular(t: TestContext, content: Buffer | string) {
       'stat',
       async function (this: FileHandle, ...args: Parameters<typeof stat>) {
         const result = await stat.apply(this, args);
-        if (!opened && result && BigInt(result.dev) === id.dev && BigInt(result.ino) === id.ino) {
-          opened = this;
-          await onSize?.();
+        if (!opened && result) {
+          // A numeric inode may already have lost bits. Match like-for-like observations
+          // before scheduling the writer, without changing the stat returned to the reader.
+          const identity = await stat.call(this, { bigint: true });
+          if (identity?.dev === id.dev && identity.ino === id.ino) {
+            if (
+              !notedRoundedIdentity &&
+              (BigInt(result.ino) !== id.ino || BigInt(result.dev) !== id.dev)
+            ) {
+              notedRoundedIdentity = true;
+              t.diagnostic(
+                'The numeric stat did not preserve this fixture file ID; matched the exact ID.',
+              );
+            }
+            opened = this;
+            await onSize?.();
+          }
         }
         return result;
       },
@@ -68,7 +83,9 @@ async function regular(t: TestContext, content: Buffer | string) {
 
 const tooLarge = { code: 'invalid_file', status: 413 };
 const exact = (actual: Buffer, expected: Buffer | string) => {
-  assert.deepEqual(actual, Buffer.from(expected));
+  const wanted = typeof expected === 'string' ? Buffer.from(expected) : expected;
+  assert.equal(actual.length, wanted.length);
+  assert.ok(actual.equals(wanted), 'returned file bytes differ');
   assert.equal(actual.byteOffset, 0);
   assert.equal(actual.buffer.byteLength, actual.length);
 };
