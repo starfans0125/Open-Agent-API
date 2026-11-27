@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { GRAPH_LIMITS, PROVIDER_STATE_LIMITS } from './limits.js';
+import { BUNDLE_LIMITS, GRAPH_LIMITS, PROVIDER_STATE_LIMITS } from './limits.js';
 import { modelPolicySchema, modelRouteSchema, isRoutingModeId } from './model-catalog.js';
 import { MAX_AGENT_MODELS } from './model-catalog.js';
 import { agentAccessSchema, type ConnectionDefaults, type ToolBoundary } from './agent-access.js';
@@ -224,7 +224,7 @@ export const bundleSchema = z
           })
           .strict(),
       )
-      .max(500),
+      .max(BUNDLE_LIMITS.files),
     digest: z.string().regex(/^[a-f0-9]{64}$/),
   })
   .strict();

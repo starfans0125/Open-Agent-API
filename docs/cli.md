@@ -185,6 +185,8 @@ evidence in [evidence.md](evidence.md)), which keeps its own command line.
 
 With `--skill DIR`, the name, description, packaged entry and its SHA-256 come from one read of the root `SKILL.md` (up to 200,000 bytes). If the entry is missing or no longer a regular file when the directory is listed, the build fails. Other files are read separately: finish multi-file edits before building, then use `publish-bundle` to publish the bytes you reviewed.
 
+Explicit assets and imported skill files share a maximum of 500 files and 8 MiB of decoded content. The builder stops opening assets as soon as it confirms either limit would be exceeded. At exactly 8 MiB, empty files still fit if file slots remain. The complete compact JSON bundle, including metadata and base64, has a separate 12 MiB limit.
+
 ## Call agents and read results
 
 | Command | What it does | Example |

@@ -9,6 +9,13 @@ export const ACTION_PREVIEW_BYTES = 8000;
 export const TOOL_RESULT_JSON_BYTES = 1_048_576;
 /** Native replay state for one provider turn, including its JSON envelope. */
 export const PROVIDER_STATE_LIMITS = { bytes: 2_000_000, items: 4096 } as const;
+/** The default for one local file is independent of the budget for a whole bundle. */
+export const DEFAULT_LOCAL_FILE_BYTES = 8 * 1024 * 1024;
+export const BUNDLE_LIMITS = {
+  files: 500,
+  decodedBytes: 8 * 1024 * 1024,
+  serializedBytes: 12 * 1024 * 1024,
+} as const;
 
 export const LIMITS = {
   /** 每个 owner 同时未完成的请求数（kernel：超出报 concurrency_limit）。 */

@@ -5,11 +5,21 @@ import { LIMITS } from './limits.js';
 const READ_WINDOW = 1024 * 1024;
 const MAX_INITIAL_HINT = 8 * READ_WINDOW;
 
+export type FileSizeErrorFactory = (bytesAtLeast: number) => Error | undefined;
+
+function refuseSize(observed: number, budget: number, sizeError?: FileSizeErrorFactory): undefined {
+  const error = observed > budget ? sizeError?.(observed) : undefined;
+  if (error) throw error;
+  return undefined;
+}
+
 /** Return bytes only at EOF. A non-regular file, inadmissible size or the first byte over
- * budget refuses the whole read. The caller owns and closes the descriptor. */
+ * budget refuses the whole read. Only a confirmed byte overflow can select a different
+ * size error. The caller owns and closes the descriptor. */
 export async function readLocalFileBytes(
   file: FileHandle,
   budget: number,
+  sizeError?: FileSizeErrorFactory,
 ): Promise<Buffer | undefined> {
   const maximum = Math.min(budget, bufferLimits.MAX_LENGTH);
   const stat = await file.stat(),
@@ -19,10 +29,10 @@ export async function readLocalFileBytes(
     !Number.isSafeInteger(budget) ||
     budget < 0 ||
     !Number.isSafeInteger(size) ||
-    size < 0 ||
-    size > maximum
+    size < 0
   )
     return undefined;
+  if (size > maximum) return refuseSize(size, budget, sizeError);
   let block = Buffer.allocUnsafeSlow(size <= MAX_INITIAL_HINT ? size : 64 * 1024);
   let largeHint = size > MAX_INITIAL_HINT && size <= LIMITS.maxArtifactExportBytes ? size : 0;
   let full: Buffer[] | undefined;
@@ -46,7 +56,7 @@ export async function readLocalFileBytes(
 
     // Reaching the reported size, even zero or the exact limit, is not EOF.
     if (!(await file.read(probe, 0, 1, null)).bytesRead) break;
-    if (total === maximum) return undefined;
+    if (total === maximum) return refuseSize(total + 1, budget, sizeError);
     const hint = largeHint;
     largeHint = 0;
     if (hint && (await file.stat()).size === hint) {

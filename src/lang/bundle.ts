@@ -10,6 +10,8 @@ import {
 } from '../core/contracts.js';
 import { canonical, Fault, readBounded, relativeName, sha, writePrivate } from '../core/util.js';
 import { JsonSchemas } from '../core/schemas.js';
+import { BUNDLE_LIMITS, DEFAULT_LOCAL_FILE_BYTES } from '../core/limits.js';
+import { chargeJson, JsonByteBudget } from '../core/bounded-json.js';
 import { SKILL_ENTRY_FILE } from '../core/skill-files.js';
 import { compileOaaLang } from './lang.js';
 import { validateWorkflows } from './graph.js';
@@ -19,6 +21,9 @@ import { builtin, builtinNames, type BuiltinToolName } from '../core/builtins.js
 export { builtin } from '../core/builtins.js';
 
 const schemas = new JsonSchemas();
+const decodedLimit = () => new Fault('bundle_too_large', 'Decoded bundle exceeds 8 MiB.', 413);
+const serializedLimit = () => new Fault('bundle_too_large', 'Bundle exceeds 12 MiB.', 413);
+const fileCountLimit = () => new Fault('bundle_too_large', 'Too many selected files.');
 
 const forbiddenName =
   /(^|\/)(?:\.env(?:\..*)?|\.git|node_modules|auth\.json|credentials[^/]*|[^/]*\.(?:pem|key|p12|pfx)|id_rsa|id_ed25519)(\/|$)/i;
@@ -66,24 +71,29 @@ export function assertPublishableMetadata(value: unknown): void {
 export function validateBundle(raw: unknown): AgentBundle {
   const bundle = bundleSchema.parse(raw);
   assertPublishableMetadata(bundle.agent);
-  if (Buffer.byteLength(JSON.stringify(bundle)) > 12 * 1024 * 1024)
-    throw new Fault('bundle_too_large', 'Bundle exceeds 12 MiB.', 413);
+  chargeJson(bundle, new JsonByteBudget(BUNDLE_LIMITS.serializedBytes, serializedLimit));
   const paths = new Set<string>();
-  let bytes = 0;
+  let remaining = BUNDLE_LIMITS.decodedBytes;
   for (const file of bundle.files) {
     relativeName(file.path);
     if (forbiddenName.test(file.path) || paths.has(file.path))
       throw new Fault('unsafe_bundle', `Forbidden or duplicate bundle path: ${file.path}`);
     paths.add(file.path);
-    const contents = Buffer.from(file.content, 'base64');
-    if (contents.toString('base64') !== file.content || sha(contents) !== file.sha256)
+    // One four-character group proves overflow at the boundary. A prefix alone can
+    // refuse a file, never certify its encoding, checksum or content.
+    const prefix = file.content.slice(0, 4 * (Math.floor(remaining / 3) + 1));
+    const contents = Buffer.from(prefix, 'base64');
+    if (contents.byteLength > remaining) throw decodedLimit();
+    if (
+      prefix.length !== file.content.length ||
+      contents.toString('base64') !== file.content ||
+      sha(contents) !== file.sha256
+    )
       throw new Fault('bundle_integrity', `Invalid content digest: ${file.path}`);
     if (secretPattern.test(contents.toString('utf8')))
       throw new Fault('secret_in_bundle', `Possible secret in ${file.path}; publication refused.`);
-    bytes += contents.byteLength;
+    remaining -= contents.byteLength;
   }
-  if (bytes > 8 * 1024 * 1024)
-    throw new Fault('bundle_too_large', 'Decoded bundle exceeds 8 MiB.', 413);
   for (const s of bundle.agent.skills)
     if (!paths.has(s.path)) throw new Fault('missing_skill', `Missing skill: ${s.path}`);
   for (const t of bundle.agent.tools)
@@ -131,6 +141,30 @@ function importedSkillHeader(bytes: Buffer): { name: string; description: string
   return { name: meta.name, description: meta.description };
 }
 
+function bundleInputs(requiredFiles: number) {
+  let extraSlots = BUNDLE_LIMITS.files - requiredFiles;
+  if (extraSlots < 0) throw fileCountLimit();
+  let remaining = BUNDLE_LIMITS.decodedBytes;
+  async function read(root: string, name: string, fileLimit = DEFAULT_LOCAL_FILE_BYTES) {
+    // A known breach of the individual limit retains the local reader's own error.
+    const bytes = await readBounded(root, name, Math.min(remaining, fileLimit), (observed) =>
+      observed > fileLimit ? undefined : decodedLimit(),
+    );
+    // Charge on capture, not on traversal or encoding: a skill's root can be listed last.
+    remaining -= bytes.byteLength;
+    return bytes;
+  }
+  return {
+    declared: read,
+    discovered(root: string, name: string) {
+      // Directory assets cannot spend a slot reserved for another requested skill entry.
+      if (!extraSlots) throw fileCountLimit();
+      extraSlots--;
+      return read(root, name);
+    },
+  };
+}
+
 export async function buildBundle(
   definitionPath: string,
   skills: string[] = [],
@@ -158,6 +192,8 @@ export async function buildBundle(
   }
   if (!Array.isArray(selected) || selected.some((x) => typeof x !== 'string'))
     throw new Fault('invalid_manifest', 'files must be an explicit list of relative paths.');
+  const inputs = bundleInputs(selected.length + skills.length);
+  const skillDirs = [...skills];
   for (const selected of bindings) {
     const absolute = path.resolve(selected);
     const contents = await readBounded(path.dirname(absolute), path.basename(absolute), 1_000_000);
@@ -165,12 +201,12 @@ export async function buildBundle(
   }
   const files: AgentBundle['files'] = [];
   for (const name of selected as string[]) {
-    const bytes = await readBounded(root, relativeName(name));
+    const bytes = await inputs.declared(root, relativeName(name));
     files.push({ path: name, content: bytes.toString('base64'), sha256: sha(bytes) });
   }
-  for (const dir of skills) {
+  for (const dir of skillDirs) {
     const skillRoot = await realpath(dir);
-    const entryBytes = await readBounded(skillRoot, SKILL_ENTRY_FILE, 200_000);
+    const entryBytes = await inputs.declared(skillRoot, SKILL_ENTRY_FILE, 200_000);
     const meta = importedSkillHeader(entryBytes);
     const prefix = `skills/${meta.name}`,
       entryPath = `${prefix}/${SKILL_ENTRY_FILE}`;
@@ -192,13 +228,13 @@ export async function buildBundle(
           throw new Fault('unsafe_bundle', `Forbidden skill file: ${name}`);
         if (entry.isDirectory()) await walk(name);
         else if (entry.isFile()) {
-          const data = name === SKILL_ENTRY_FILE ? entryBytes : await readBounded(skillRoot, name);
+          const data =
+            name === SKILL_ENTRY_FILE ? entryBytes : await inputs.discovered(skillRoot, name);
           files.push({
             path: `${prefix}/${name}`,
             content: data.toString('base64'),
             sha256: sha(data),
           });
-          if (files.length > 500) throw new Fault('bundle_too_large', 'Too many selected files.');
         } else throw new Fault('unsafe_bundle', 'Only regular files are publishable.');
       }
     }

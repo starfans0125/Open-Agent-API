@@ -1,9 +1,9 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { TOOL_RESULT_JSON_BYTES } from './limits.js';
+import { DEFAULT_LOCAL_FILE_BYTES, TOOL_RESULT_JSON_BYTES } from './limits.js';
 import { resolveWindowsCommand } from './which.js';
 import { restrictToOwner } from './win-acl.js';
 import { windowsUnsafeSegment } from './win-path.js';
-import { readLocalFileBytes } from './local-file-bytes.js';
+import { readLocalFileBytes, type FileSizeErrorFactory } from './local-file-bytes.js';
 import { constants, accessSync, statSync } from 'node:fs';
 import { mkdir, lstat, realpath, readFile, open } from 'node:fs/promises';
 import path from 'node:path';
@@ -256,7 +256,8 @@ export async function writePrivate(
 export async function readBounded(
   root: string,
   name: string,
-  max = 8 * 1024 * 1024,
+  max = DEFAULT_LOCAL_FILE_BYTES,
+  sizeError?: FileSizeErrorFactory,
 ): Promise<Buffer> {
   if (!Number.isSafeInteger(max) || max < 0)
     throw new Fault('invalid_file', 'File byte limit must be a non-negative safe integer.', 400);
@@ -266,7 +267,7 @@ export async function readBounded(
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
   );
   try {
-    const bytes = await readLocalFileBytes(handle, max);
+    const bytes = await readLocalFileBytes(handle, max, sizeError);
     if (bytes === undefined) throw invalidFile();
     return bytes;
   } finally {
