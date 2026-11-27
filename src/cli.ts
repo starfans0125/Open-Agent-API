@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs, type ParseArgsConfig } from 'node:util';
-import { access, readFile, mkdir, open } from 'node:fs/promises';
+import { access, readFile, mkdir } from 'node:fs/promises';
 import { constants, openSync, closeSync, realpathSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -17,6 +17,7 @@ import {
   oaaSourceHasComments,
 } from './lang/lang.js';
 import { GatewayClient } from './client/client.js';
+import { saveDownloadedFile } from './client/download-output.js';
 import { connectWorker } from './fabric/network.js';
 import { serveMcp } from './client/mcp.js';
 import { runMcpRelay } from './client/mcp-relay.js';
@@ -42,7 +43,7 @@ import {
   withToolConfigs,
   preparationSchema,
 } from './fabric/tool-import.js';
-import { Fault, faultOf, sleep, writePrivate, readBounded } from './core/util.js';
+import { Fault, faultOf, sleep, writePrivate, readBounded, safePath } from './core/util.js';
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (argv[0] === 'wrap') return (await import('./client/acp-wrap.js')).runAcpWrap(argv.slice(1));
@@ -477,12 +478,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       String((await client.request('GET', `/v1/catalog/agent?${query}`)).agent_version);
     const bytes = await client.agentMetadata(agent, version, {}, 16 * 1024 * 1024);
     const target = path.resolve(values.out);
-    const file = await open(target, 'wx', 0o600);
-    try {
-      await file.writeFile(bytes);
-    } finally {
-      await file.close();
-    }
+    await saveDownloadedFile(target, bytes);
     print({ path: target, bytes: bytes.length, agent, agent_version: version });
     return;
   }
@@ -570,7 +566,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       );
     const data = await client.download(positionals[1]);
     const target = path.resolve(values.out);
-    await writePrivate(path.dirname(target), path.basename(target), data, true);
+    await saveDownloadedFile(await safePath(path.dirname(target), path.basename(target)), data);
     print({ file: target, bytes: data.length });
     return;
   }
