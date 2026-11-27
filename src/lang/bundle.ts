@@ -16,6 +16,7 @@ import {
   type BundleOrder,
 } from '../core/bundle-digest.js';
 import { JsonSchemas } from '../core/schemas.js';
+import { readOaaSourceFile } from './source.js';
 import { BUNDLE_LIMITS, DEFAULT_LOCAL_FILE_BYTES } from '../core/limits.js';
 import { chargeJson, JsonByteBudget } from '../core/bounded-json.js';
 import { SKILL_ENTRY_FILE } from '../core/skill-files.js';
@@ -190,15 +191,14 @@ export async function buildBundle(
 ): Promise<AgentBundle> {
   const order = bundleBuildOrder(legacyLocale);
   const root = path.dirname(path.resolve(definitionPath));
-  const sourceText = await readFile(definitionPath, 'utf8');
   let agent: AgentDefinition;
   let selected: unknown;
   if (definitionPath.endsWith('.oaa')) {
-    const compiled = compileOaaLang(sourceText);
+    const compiled = compileOaaLang(await readOaaSourceFile(definitionPath));
     agent = compiled.agent;
     selected = compiled.files;
   } else {
-    const raw = JSON.parse(sourceText) as Record<string, unknown>;
+    const raw = JSON.parse(await readFile(definitionPath, 'utf8')) as Record<string, unknown>;
     selected = raw.files ?? [];
     delete raw.files;
     if (Array.isArray(raw.tools))

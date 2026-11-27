@@ -4,4 +4,10 @@ export { type Token, tokenizeOaaLang, oaaSourceHasComments } from './lexer.js';
 export { suggestName } from './suggest.js';
 export { type CompiledOaaSource, compileOaaLang } from './compile.js';
 export { decompileToOaaLang, formatOaaLang } from './print.js';
-export { type OaaDiagnostic, type OaaDiagnosisReport, diagnoseOaaLang } from './diagnose.js';
+export {
+  type OaaDiagnostic,
+  type OaaDiagnosisReport,
+  diagnoseOaaLang,
+  diagnoseOaaFile,
+} from './diagnose.js';
+export { fitsOaaSource, OAA_SOURCE_LIMIT_MESSAGE, readOaaSourceFile } from './source.js';

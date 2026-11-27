@@ -18,7 +18,13 @@ import type { NodeHub } from '../fabric/network.js';
 import { publishWarning, publishedNative } from '../fabric/runnability.js';
 import type { Kernel } from '../kernel/kernel.js';
 import { validateBundle, makeBundle } from '../lang/bundle.js';
-import { compileOaaLang, decompileToOaaLang, diagnoseOaaLang } from '../lang/lang.js';
+import {
+  compileOaaLang,
+  decompileToOaaLang,
+  diagnoseOaaLang,
+  fitsOaaSource,
+  OAA_SOURCE_LIMIT_MESSAGE,
+} from '../lang/lang.js';
 import type { Store } from '../store/store.js';
 import { catalogEntries, type VisibleAgent } from './agent-views.js';
 import type { Auth } from './auth.js';
@@ -39,6 +45,8 @@ import { registerSkillRoutes } from './skill-routes.js';
 
 // 智能体目录与发布：/v1/models、/v1/agents、/v1/catalog/agent(s)、预览、三种发布入口、
 // OAA 语言编译与定义导出。从 gateway/server.ts 拆出，注册顺序与拆分前一致。
+
+const oaaSource = z.string().min(1).refine(fitsOaaSource, OAA_SOURCE_LIMIT_MESSAGE);
 
 export type AgentRouteDeps = {
   auth: Auth;
@@ -347,7 +355,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     auth.require(req.principal, 'read');
     const b = z
       .object({
-        source: z.string().min(1).max(512_000),
+        source: oaaSource,
       })
       .strict()
       .parse(req.body);
@@ -364,7 +372,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     auth.require(req.principal, 'admin');
     const b = z
       .object({
-        source: z.string().min(1).max(512_000),
+        source: oaaSource,
         files: z
           .array(
             z

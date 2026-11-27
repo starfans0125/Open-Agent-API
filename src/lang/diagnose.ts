@@ -3,6 +3,7 @@ import { faultOf } from '../core/util.js';
 import { type CompiledGraphPlan } from './graph.js';
 import { compileOaaLang } from './compile.js';
 import { formatOaaLang } from './print.js';
+import { OaaSourceLimit, readOaaSourceFile } from './source.js';
 
 export interface OaaDiagnostic {
   severity: 'error' | 'warning' | 'info';
@@ -19,6 +20,18 @@ export interface OaaDiagnosisReport {
   files?: string[];
   workflowPlans?: Record<string, CompiledGraphPlan>;
   formatted?: string;
+}
+
+export async function diagnoseOaaFile(filename: string): Promise<OaaDiagnosisReport> {
+  try {
+    return diagnoseOaaLang(await readOaaSourceFile(filename));
+  } catch (error) {
+    if (!(error instanceof OaaSourceLimit)) throw error;
+    return {
+      valid: false,
+      diagnostics: [{ severity: 'error', code: error.code, message: error.message }],
+    };
+  }
 }
 
 export function diagnoseOaaLang(source: string): OaaDiagnosisReport {

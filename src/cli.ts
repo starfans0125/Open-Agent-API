@@ -12,9 +12,10 @@ import { createGateway } from './gateway/server.js';
 import { buildBundle, builtin, makeBundle } from './lang/bundle.js';
 import {
   decompileToOaaLang,
-  diagnoseOaaLang,
+  diagnoseOaaFile,
   formatOaaLang,
   oaaSourceHasComments,
+  readOaaSourceFile,
 } from './lang/lang.js';
 import { GatewayClient } from './client/client.js';
 import { saveDownloadedFile, saveGeneratedFile } from './client/file-output.js';
@@ -330,8 +331,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   }
   if (command === 'check') {
     if (!positionals[1]) throw new Fault('arguments', 'An .oaa source file path is required.');
-    const source = await readFile(path.resolve(positionals[1]), 'utf8');
-    const report = diagnoseOaaLang(source);
+    const report = await diagnoseOaaFile(path.resolve(positionals[1]));
     print({
       valid: report.valid,
       agent: report.agent?.id ?? null,
@@ -343,7 +343,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   }
   if (command === 'fmt') {
     if (!positionals[1]) throw new Fault('arguments', 'An .oaa source file path is required.');
-    const source = await readFile(path.resolve(positionals[1]), 'utf8');
+    const source = await readOaaSourceFile(path.resolve(positionals[1]));
     const formatted = formatOaaLang(source);
     if (oaaSourceHasComments(source)) process.stderr.write(`${pick(CLI_TEXT.fmtDropsComments)}\n`);
     if (values.out) {

@@ -63,7 +63,7 @@ Integers, decimals, negative numbers, and scientific notation (`1e3`, `2.5E-4`) 
 - `true`, `false`, and `null` are literals.
 - `$( ... )` is a safe expression, handed as is to the execution graph's expression evaluator (parentheses must balance, and it may contain strings).
 - Single-character symbols: `{ } [ ] ( ) = : , ? | @ / ->`.
-- The source size limit is 512 KiB.
+- Sources up to 512 KiB (524,288 UTF-8 bytes) are accepted. For compatibility, sources that fit the previous limit of 512,000 UTF-16 code units are also accepted, even when their UTF-8 representation is larger. The CLI and gateway use the same rule.
 
 ### Constants and interpolation
 

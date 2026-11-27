@@ -4,6 +4,7 @@ import { Fault } from '../core/util.js';
 import { JsonSchemas } from '../core/schemas.js';
 import { parseFlow } from './flow.js';
 import { tokenizeOaaLang } from './lexer.js';
+import { OAA_SOURCE_BYTES, OaaSourceLimit } from './source.js';
 import { ParseContext, parseValue } from './parser.js';
 import {
   parseDelegate,
@@ -38,6 +39,8 @@ const compiledOaaCache = new Map<string, CompiledOaaSource>();
 const workflowSchemas = new JsonSchemas();
 
 export function compileOaaLang(source: string): CompiledOaaSource {
+  // Do not hash an impossible source for the cache; the lexer checks the exact UTF-8 boundary.
+  if (source.length > OAA_SOURCE_BYTES) throw new OaaSourceLimit();
   const cached = compiledOaaCache.get(source);
   if (cached) {
     compiledOaaCache.delete(source);

@@ -1,4 +1,5 @@
 import { Fault } from '../core/util.js';
+import { fitsOaaSource, OaaSourceLimit } from './source.js';
 
 export type TokenType =
   | 'STRING'
@@ -47,9 +48,7 @@ export function dedentTripleString(raw: string): string {
 
 /** `onComment` 每遇到一条注释调用一次（格式化会丢掉注释，调用方据此提醒）。 */
 export function tokenizeOaaLang(source: string, onComment?: () => void): Token[] {
-  if (source.length > 512_000) {
-    throw new Fault('oaa_syntax_error', 'OAA source file exceeds the 512 KiB compiler limit.');
-  }
+  if (!fitsOaaSource(source)) throw new OaaSourceLimit();
   const tokens: Token[] = [];
   let i = 0;
   let line = 1;
