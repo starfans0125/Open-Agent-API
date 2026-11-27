@@ -16,6 +16,7 @@ import type { ProviderConfig } from '../config/config.js';
 import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
 import { readSseStream } from './http-stream.js';
+import { GeminiTurn } from './gemini-turn.js';
 import { providerApiKey, providerKeyHint } from './provider-key.js';
 export { providerApiKey } from './provider-key.js';
 import { upstreamFault } from './upstream-errors.js';
@@ -1086,10 +1087,11 @@ export class GeminiModel implements ModelDriver {
       let text = '';
       let finishReason: string | null = null;
       let usage: ModelResult['usage'] = null;
-      const functionCalls: GeminiCall[] = [];
-      const nativeParts: Record<string, unknown>[] = [];
+      let turn: GeminiTurn | undefined = new GeminiTurn();
 
-      for await (const frame of readSseStream(response, combinedSignal)) {
+      for await (const frame of readSseStream(response, combinedSignal, {
+        includeDataBytes: true,
+      })) {
         if (!frame.data || frame.data === '[DONE]') continue;
         const chunk = modelFrame<GeminiChunk>(frame.data);
         if (chunk.error) {
@@ -1110,6 +1112,12 @@ export class GeminiModel implements ModelDriver {
           throw new Fault('invalid_model_result', 'Gemini candidates must be an array.', 502);
         const candidates = ((chunk.candidates ?? []) as unknown[]).map((c) => modelObject(c));
         const cand = candidates.find((candidate) => (candidate.index ?? 0) === 0);
+        if (
+          typeof cand?.finishReason === 'string' &&
+          cand.finishReason &&
+          cand.finishReason !== 'STOP'
+        )
+          turn = undefined;
         const parts = cand?.content === undefined ? [] : modelObject(cand.content).parts;
         if (parts !== undefined && !Array.isArray(parts))
           throw new Fault('invalid_model_result', 'Gemini content parts must be an array.', 502);
@@ -1133,7 +1141,6 @@ export class GeminiModel implements ModelDriver {
             );
           for (const value of parts) {
             const part = modelObject(value);
-            nativeParts.push(structuredClone(part));
             if (part.text !== undefined && typeof part.text !== 'string')
               throw new Fault('invalid_model_result', 'Gemini text part must contain text.', 502);
             if (typeof part.text === 'string' && part.text.length > 0 && part.thought !== true) {
@@ -1142,8 +1149,11 @@ export class GeminiModel implements ModelDriver {
               text += part.text;
               delta(part.text);
             }
-            if (part.functionCall !== undefined)
-              functionCalls.push(modelObject<GeminiCall>(part.functionCall));
+            const fn =
+              part.functionCall === undefined
+                ? undefined
+                : modelObject<GeminiCall>(part.functionCall);
+            turn?.append(part, fn, parts.length === 1 ? frame.dataBytes : undefined);
           }
         }
         if (cand?.finishReason) {
@@ -1173,51 +1183,14 @@ export class GeminiModel implements ModelDriver {
           `Gemini finish reason: ${finishReason.slice(0, 80)}`,
           502,
         );
-      const calls: ToolCall[] =
-        finishReason === 'MAX_TOKENS'
-          ? []
-          : functionCalls.map((fn, index) => {
-              if (
-                typeof fn.name !== 'string' ||
-                !fn.name ||
-                (fn.id !== undefined && (typeof fn.id !== 'string' || !fn.id)) ||
-                (fn.args !== undefined &&
-                  (!fn.args || typeof fn.args !== 'object' || Array.isArray(fn.args)))
-              )
-                throw new Fault(
-                  'invalid_model_result',
-                  'Gemini returned an invalid function call.',
-                  502,
-                );
-              return {
-                id: fn.id ?? `call_${index + 1}_${fn.name}`,
-                name: fn.name,
-                arguments: fn.args ?? {},
-              };
-            });
-      if (new Set(calls.map((call) => call.id)).size !== calls.length)
-        throw new Fault(
-          'invalid_model_result',
-          'Gemini returned duplicate function call IDs.',
-          502,
-        );
-
-      const finish: ModelResult['finish'] =
-        finishReason === 'MAX_TOKENS' ? 'length' : calls.length > 0 ? 'tool_calls' : 'stop';
-
+      if (finishReason === 'MAX_TOKENS') return { text, calls: [], usage, finish: 'length' };
+      const { items, calls } = turn!.finish();
       return {
         text,
         calls,
-        ...(finish !== 'length'
-          ? {
-              providerState: captureProviderState(this.config, agent, prefix(), nativeParts, {
-                text,
-                calls,
-              }),
-            }
-          : {}),
+        providerState: captureProviderState(this.config, agent, prefix(), items, { text, calls }),
         usage,
-        finish,
+        finish: calls.length ? 'tool_calls' : 'stop',
       };
     } catch (error) {
       if (signal.aborted) throw new Fault('cancelled', 'Model request cancelled.', 409);

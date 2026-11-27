@@ -6,11 +6,11 @@ import {
   type ToolCall,
 } from '../core/contracts.js';
 import type { ProviderConfig } from '../config/config.js';
-import { snapshotJsonBounded } from '../core/bounded-json.js';
+import { chargeJson, JsonByteBudget, snapshotJsonBounded } from '../core/bounded-json.js';
+import { PROVIDER_STATE_LIMITS } from '../core/limits.js';
 import { Fault, sha } from '../core/util.js';
 
 type Projection = { text: string; calls: ToolCall[] };
-const MAX_STATE_BYTES = 2_000_000;
 const sizeExceeded = new Error('Provider state byte budget exceeded.');
 const digest = (value: unknown) => sha(JSON.stringify(value));
 const target = (config: ProviderConfig, agent: AgentDefinition) =>
@@ -30,31 +30,122 @@ function hasStrictEnvelope(value: unknown): boolean {
   return true;
 }
 
+function encodingFault(error: unknown): Fault {
+  return error === sizeExceeded
+    ? new Fault(
+        'provider_state_too_large',
+        'Provider turn state exceeds 2,000,000 UTF-8 JSON bytes.',
+        413,
+      )
+    : new Fault('invalid_provider_state', 'Provider turn state is not JSON.', 502);
+}
+
+const invalidState = () =>
+  new Fault(
+    'invalid_provider_state',
+    'Provider turn state does not match its normalized result.',
+    502,
+  );
+
+function envelope(
+  protocol: ProviderConfig['kind'],
+  target: string,
+  prefix: string,
+  projection: string,
+  items: unknown[],
+) {
+  return { format: 'oaa.provider-turn.v1', protocol, target, prefix, projection, items };
+}
+
+const MIN_RESERVATION_UNITS = 16_384;
+
+// For flat string/boolean/null JSON read from UTF-8, native quoting cannot take more bytes
+// than the containing frame. Numbers can expand after parsing (1e20); use exact accounting for them.
+function longStringUnits(part: Record<string, unknown>): number {
+  let units = 0;
+  if ('toJSON' in part) return 0;
+  for (const key in part) {
+    if (!Object.hasOwn(part, key)) continue;
+    const value = part[key];
+    if (typeof value === 'string') units += value.length;
+    else if (value !== null && typeof value !== 'boolean') return 0;
+  }
+  return units >= MIN_RESERVATION_UNITS ? units : 0;
+}
+
+/** Keep only replayable items owned by the JSON stream parser. The provider's finish reason decides whether they are needed. */
+export class StreamedProviderItems {
+  private readonly bytes = new JsonByteBudget(PROVIDER_STATE_LIMITS.bytes, () => sizeExceeded);
+  private kept: Record<string, unknown>[] | undefined = [];
+  private count = 0;
+  private failure?: Fault;
+  private deferred?: { parts: Record<string, unknown>[]; min: number; max: number };
+
+  constructor(protocol: ProviderTurnState['protocol']) {
+    // All three hashes have a fixed wire width, even though the projection is not known yet.
+    const hash = '0'.repeat(64);
+    this.bytes.charge(Buffer.byteLength(JSON.stringify(envelope(protocol, hash, hash, hash, []))));
+  }
+
+  /** frameBytes, if supplied, is the decoder's checked UTF-8 length for the frame that contained this part. */
+  appendOwned(part: Record<string, unknown>, frameBytes = 0): boolean {
+    if (this.failure) return false;
+    try {
+      if (this.count++ > 0) this.bytes.charge(1);
+      const min =
+        frameBytes >= MIN_RESERVATION_UNITS && this.count <= PROVIDER_STATE_LIMITS.items
+          ? longStringUnits(part)
+          : 0;
+      if (min) {
+        const d = (this.deferred ??= { parts: [], min: 0, max: 0 });
+        d.min += min;
+        d.max += frameBytes;
+        d.parts.push(part);
+      } else chargeJson(part, this.bytes);
+      const pending = this.deferred;
+      if (pending) {
+        this.bytes.check(pending.min);
+        // A large or padded frame is not proof of overflow. Resolve only the outstanding
+        // reservations if their upper bound no longer fits, or before releasing them on count overflow.
+        if (pending.max > this.bytes.remainingBytes || this.count > PROVIDER_STATE_LIMITS.items) {
+          for (const saved of pending.parts) chargeJson(saved, this.bytes);
+          this.deferred = undefined;
+        }
+      }
+    } catch (error) {
+      this.kept = undefined;
+      this.deferred = undefined;
+      this.failure = encodingFault(error);
+      return false;
+    }
+    // Size is checked before shape at final validation. Keep counting after an item-count refusal, but keep no objects.
+    if (this.count > PROVIDER_STATE_LIMITS.items) this.kept = undefined;
+    this.kept?.push(part);
+    return this.kept !== undefined;
+  }
+
+  finish(): Record<string, unknown>[] {
+    if (this.failure) throw this.failure;
+    if (!this.kept) throw invalidState();
+    return this.kept;
+  }
+}
+
 /** Local consistency checks, not an attestation of a worker or a provider signature. */
 export function validateProviderState(value: unknown, projection: Projection): ProviderTurnState {
   let snapshot: unknown;
   let strict: boolean;
   try {
-    snapshot = snapshotJsonBounded(value, MAX_STATE_BYTES, () => sizeExceeded);
+    snapshot = snapshotJsonBounded(value, PROVIDER_STATE_LIMITS.bytes, () => sizeExceeded);
     strict = hasStrictEnvelope(value);
   } catch (error) {
-    if (error === sizeExceeded)
-      throw new Fault(
-        'provider_state_too_large',
-        'Provider turn state exceeds 2,000,000 UTF-8 JSON bytes.',
-        413,
-      );
-    throw new Fault('invalid_provider_state', 'Provider turn state is not JSON.', 502);
+    throw encodingFault(error);
   }
   if (snapshot === undefined)
     throw new Fault('invalid_provider_state', 'Provider turn state is missing.', 502);
   const parsed = providerStateSchema.safeParse(snapshot);
   if (!parsed.success || !strict || parsed.data.projection !== digest(projection))
-    throw new Fault(
-      'invalid_provider_state',
-      'Provider turn state does not match its normalized result.',
-      502,
-    );
+    throw invalidState();
   return parsed.data;
 }
 
@@ -66,14 +157,7 @@ export function captureProviderState(
   projection: Projection,
 ): ProviderTurnState {
   return validateProviderState(
-    {
-      format: 'oaa.provider-turn.v1',
-      protocol: config.kind,
-      target: target(config, agent),
-      prefix: digest(prefix),
-      projection: digest(projection),
-      items,
-    },
+    envelope(config.kind, target(config, agent), digest(prefix), digest(projection), items),
     projection,
   );
 }

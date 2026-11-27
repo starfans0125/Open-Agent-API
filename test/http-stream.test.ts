@@ -62,6 +62,16 @@ for (const newline of ['\n', '\r\n', '\r'])
     assert.equal(source.body.locked, false);
   });
 
+test('the optional SSE byte count comes from decoded data, not a field on the wire', async () => {
+  const wire = 'dataBytes: 1\r\ndata: \u6c34\r\ndata: \u{1f680}\r\n\r\n';
+  const [plain] = await collect(readSseStream(response(wire).response, signal()));
+  const [measured] = await collect(
+    readSseStream(response(wire).response, signal(), { includeDataBytes: true }),
+  );
+  assert.equal(Object.hasOwn(plain!, 'dataBytes'), false);
+  assert.deepEqual(measured, { ...plain, dataBytes: Buffer.byteLength('\u6c34\n\u{1f680}') });
+});
+
 test('EOF never dispatches an unfinished terminal frame, even with a final newline', async () => {
   for (const tail of ['data: {"completed":true}', 'data: {"completed":true}\n']) {
     assert.deepEqual(await collect(readSseStream(response(tail, 100).response, signal())), []);

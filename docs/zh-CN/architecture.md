@@ -220,6 +220,8 @@ Open Agent API 对外提供的是**智能体的能力**，而不仅仅是模型�
 
 Anthropic 的完成要求内容块已关闭且收到 `message_stop`，而不只是之前见过 `stop_reason`。不支持的 pause / refusal / 未知原因是显式的 `upstream_incomplete` 失败；token / 上下文上限仍是被截断的结果，不带可派发的工具调用。这依据的是文档中的 [message lifecycle](https://platform.claude.com/docs/en/build-with-claude/streaming) 与 [stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)，不是一次真实提供方的验收声明。Gemini 要求显式的 `finishReason`：只有 `STOP` 是正常完成，`MAX_TOKENS` 是截断；被拦截的提示与其它所有原因都不算成功，也不触发级联重试。提供方的思考文本不放进公开回答。见 [GenerateContent 契约](https://ai.google.dev/api/generate-content?hl=en#FinishReason)。
 
+Gemini 只在单轮原生状态不超过 2,000,000 个 UTF-8 JSON 字节（含外层字段）且不超过 4,096 个条目时，才为重放保留分片。超过任一上限就释放已暂存的分片和工具参数，不中断连接；驱动仍会检查后续帧、调用 ID 和用量。此时即使收到正常的 `STOP`，也不会保存残缺状态或派发工具。`MAX_TOKENS` 仍返回已有文本和已上报用量，不带工具调用或重放状态。
+
 A2A 在消费下一个事件或返回成功之前等待本地事件接收端完成，因此持久化失败不会被吞掉。非流式响应体与 agent card 检查在读取过程中就受限，而不是在无界缓冲之后再检查。
 
 JSON-RPC 回包先核对本次请求 ID，再允许交付文本或接受终态；同一请求的流不能换任务或上下文，后续查询和取消使用的是校验过的原始标识，不截断标识。消息开始发送后，只有 HTTP 或 JSON-RPC 错误、没有确认的任务结果时，运行保留不确定。若匹配的任务明确报告失败终态，仍按任务失败处理。

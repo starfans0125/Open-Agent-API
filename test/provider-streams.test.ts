@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { AnthropicModel, GeminiModel } from '../src/providers/models.js';
 import { providerSchema } from '../src/config/config.js';
 import { Fault } from '../src/core/util.js';
-import { agent, FixtureModel, setup } from './helpers.js';
+import { agent, FixtureModel, setup, waitFor } from './helpers.js';
 import { builtin, makeBundle } from '../src/lang/bundle.js';
 
 const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
@@ -195,6 +195,155 @@ test('Gemini token truncation discards partial tool arguments instead of produci
   ]).result;
   assert.equal(result.finish, 'length');
   assert.deepEqual(result.calls, []);
+});
+
+const nativeLimit = 2_000_000;
+const finalUsage = {
+  usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
+};
+const gemini = (t: TestContext, events: unknown[]) =>
+  call(t, 'gemini-generate', events, true, { timeoutMs: 30_000 });
+
+test('Gemini no longer copies replay-only parts once the native turn cannot fit', async (t) => {
+  const large = 'x'.repeat(750_000);
+  const chunks = Array.from({ length: 4 }, (_, i) =>
+    candidate([
+      {
+        thought: true,
+        text: 'private fixture',
+        thoughtSignature: large,
+        partMetadata: { i },
+      },
+    ]),
+  );
+  const copy = structuredClone;
+  let lateClones = 0;
+  t.mock.method(globalThis, 'structuredClone', (...args: Parameters<typeof copy>) => {
+    const value = args[0] as { partMetadata?: { i?: number } } | null;
+    if (value?.partMetadata?.i === 3) lateClones++;
+    return copy(...args);
+  });
+  for (const finish of ['STOP', 'MAX_TOKENS']) {
+    const run = gemini(t, [...chunks, candidate([{ text: 'shown' }], finish), finalUsage]);
+    if (finish === 'STOP')
+      await assert.rejects(run.result, { code: 'provider_state_too_large', status: 413 });
+    else {
+      const result = await run.result;
+      assert.equal(result.finish, 'length');
+      assert.equal(result.text, 'shown');
+      assert.deepEqual(result.calls, []);
+      assert.equal(result.providerState, undefined);
+      assert.deepEqual(result.usage, { input_tokens: 7, output_tokens: 3, total_tokens: 10 });
+    }
+    assert.deepEqual(run.deltas, ['shown']);
+  }
+  const truncated = await gemini(t, [
+    candidate([{ thoughtSignature: large, partMetadata: { i: 3 } }], 'MAX_TOKENS'),
+    finalUsage,
+  ]).result;
+  assert.equal(truncated.finish, 'length');
+  assert.equal(truncated.providerState, undefined);
+  assert.equal(lateClones, 0);
+});
+
+test('trailing Gemini signatures count at the exact native UTF-8 boundary after STOP', async (t) => {
+  const args = { key: { n: 1 } };
+  const done = [
+    candidate([{ functionCall: { id: 'c', name: 'inspect', args } }]),
+    candidate([{ functionCall: { name: 'followup' } }], 'STOP'),
+  ];
+  const signature = '\u6c34\u{1f680}\ud800\n"';
+  const trailing = (padding: number) =>
+    candidate([{ thoughtSignature: signature + 'x'.repeat(padding) }]);
+  const small = await gemini(t, [...done, trailing(0)]).result;
+  const room = nativeLimit - Buffer.byteLength(JSON.stringify(small.providerState));
+  const exact = await gemini(t, [...done, trailing(room), finalUsage]).result;
+  assert.equal(exact.finish, 'tool_calls');
+  assert.equal(Buffer.byteLength(JSON.stringify(exact.providerState)), nativeLimit);
+  assert.equal(exact.providerState?.items[2]?.thoughtSignature, signature + 'x'.repeat(room));
+  assert.deepEqual(
+    exact.calls.map((c) => c.id),
+    ['c', 'call_2_followup'],
+  );
+  exact.calls[0]!.arguments.key = 0;
+  assert.deepEqual(exact.providerState?.items[0]?.functionCall, { id: 'c', name: 'inspect', args });
+  assert.equal(exact.usage?.total_tokens, 10);
+  await assert.rejects(gemini(t, [...done, trailing(room + 1)]).result, {
+    code: 'provider_state_too_large',
+    status: 413,
+  });
+});
+
+test('Gemini item-count overflow preserves the byte limit and finish reason precedence', async (t) => {
+  const full = candidate(Array.from({ length: 4096 }, () => ({})));
+  const exact = await gemini(t, [full, candidate([], 'STOP')]).result;
+  assert.equal(exact.providerState?.items.length, 4096);
+  await assert.rejects(gemini(t, [full, candidate([{}], 'STOP')]).result, {
+    code: 'invalid_provider_state',
+    status: 502,
+  });
+  const excess = candidate([{ thoughtSignature: 'x'.repeat(nativeLimit) }]);
+  await assert.rejects(gemini(t, [full, candidate([{}]), excess, candidate([], 'STOP')]).result, {
+    code: 'provider_state_too_large',
+    status: 413,
+  });
+  const cut = await gemini(t, [full, candidate([{}]), excess, candidate([], 'MAX_TOKENS')]).result;
+  assert.equal(cut.finish, 'length');
+  assert.equal(cut.providerState, undefined);
+});
+
+test('a dropped Gemini replay buffer does not hide stream or function-call errors', async (t) => {
+  const first = candidate([{ functionCall: { name: 'inspect', args: {} } }]);
+  const large = candidate([{ thoughtSignature: 'x'.repeat(nativeLimit) }]);
+  const duplicate = candidate([
+    { functionCall: { name: 'inspect', id: 'call_1_inspect', args: {} } },
+  ]);
+  const bad = candidate([{ functionCall: { name: 'inspect', args: [] } }]);
+  for (const [tail, code] of [
+    [[], 'upstream_truncated'],
+    [[candidate([], 'SAFETY')], 'upstream_incomplete'],
+    [[{ error: { message: 'fixture' } }], 'upstream_failed'],
+    [[candidate([], 'STOP'), { usageMetadata: { promptTokenCount: -1 } }], 'invalid_model_result'],
+    [[candidate([], 'STOP'), candidate([{ text: 'too late' }])], 'invalid_model_result'],
+    [[candidate([], 'STOP'), candidate([], 'MAX_TOKENS')], 'invalid_model_result'],
+    [[candidate([{ functionCall: [] }], 'MAX_TOKENS')], 'invalid_model_result'],
+  ] as const)
+    await assert.rejects(gemini(t, [first, large, ...tail]).result, { code });
+  await assert.rejects(gemini(t, [first, large, duplicate, candidate([], 'STOP')]).result, {
+    code: 'invalid_model_result',
+    message: 'Gemini returned duplicate function call IDs.',
+  });
+  await assert.rejects(gemini(t, [first, large, duplicate, bad, candidate([], 'STOP')]).result, {
+    code: 'invalid_model_result',
+    message: 'Gemini returned an invalid function call.',
+  });
+  const cut = await gemini(t, [
+    first,
+    large,
+    duplicate,
+    bad,
+    candidate([], 'MAX_TOKENS'),
+    finalUsage,
+  ]).result;
+  assert.equal(cut.finish, 'length');
+  assert.deepEqual(cut.calls, []);
+  assert.equal(cut.usage?.total_tokens, 10);
+});
+
+test('a Gemini stream with discarded state still observes cancellation and closes the body', async (t) => {
+  const controller = new AbortController();
+  const run = call(
+    t,
+    'gemini-generate',
+    [candidate([{ thoughtSignature: 'x'.repeat(nativeLimit) }]), candidate([{ text: 'seen' }])],
+    false,
+    { signal: controller.signal, timeoutMs: 30_000 },
+  );
+  const rejected = assert.rejects(run.result, { code: 'cancelled', status: 409 });
+  await waitFor(() => run.deltas.includes('seen'), 10_000);
+  controller.abort();
+  await rejected;
+  assert.equal(run.cancelled(), true);
 });
 
 test('Anthropic context truncation retains usage without parsing incomplete tool arguments', async (t) => {

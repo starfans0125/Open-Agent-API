@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { GRAPH_LIMITS } from './limits.js';
+import { GRAPH_LIMITS, PROVIDER_STATE_LIMITS } from './limits.js';
 import { modelPolicySchema, modelRouteSchema, isRoutingModeId } from './model-catalog.js';
 import { MAX_AGENT_MODELS } from './model-catalog.js';
 import { agentAccessSchema, type ConnectionDefaults, type ToolBoundary } from './agent-access.js';
@@ -237,7 +237,7 @@ export const providerStateSchema = z
     target: z.string().regex(/^[a-f0-9]{64}$/),
     prefix: z.string().regex(/^[a-f0-9]{64}$/),
     projection: z.string().regex(/^[a-f0-9]{64}$/),
-    items: z.array(z.record(z.string(), z.unknown())).max(4096),
+    items: z.array(z.record(z.string(), z.unknown())).max(PROVIDER_STATE_LIMITS.items),
   })
   .strict();
 export type ProviderTurnState = z.infer<typeof providerStateSchema>;

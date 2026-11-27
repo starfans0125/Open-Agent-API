@@ -10,6 +10,7 @@ import { GeminiModel } from '../src/providers/models.js';
 import {
   captureProviderState,
   replayProviderState,
+  StreamedProviderItems,
   validateProviderState,
 } from '../src/providers/provider-state.js';
 import { agent, FixtureModel, setup, token, waitFor } from './helpers.js';
@@ -26,6 +27,60 @@ const state = (items: ProviderTurnState['items']): ProviderTurnState => ({
 });
 const tooLarge = { code: 'provider_state_too_large', status: 413 };
 const invalid = { code: 'invalid_provider_state', status: 502 };
+
+test('streamed replay admission defers a refusal and stops reading opaque fields after byte overflow', () => {
+  const items = new StreamedProviderItems('gemini-generate');
+  assert.equal(items.appendOwned({ text: 'first' }), true);
+  assert.equal(items.appendOwned({ signature: 'x'.repeat(limit) }), false);
+  let reads = 0;
+  assert.equal(
+    items.appendOwned({
+      get later() {
+        reads++;
+        return 'not needed';
+      },
+    }),
+    false,
+  );
+  assert.equal(reads, 0);
+  assert.throws(() => items.finish(), tooLarge);
+});
+
+test('large source frames reserve space without charging unrelated bytes to native state', () => {
+  const part = { signature: 'x'.repeat(20_000) };
+  const wire = Buffer.byteLength(JSON.stringify({ ignored: 'z'.repeat(1_200_000), parts: [part] }));
+  const items = new StreamedProviderItems('openai-responses');
+  assert.equal(items.appendOwned(part, wire), true);
+  assert.equal(items.appendOwned({ ...part }, wire), true);
+  const fill = { text: '' };
+  fill.text = 'y'.repeat(limit - Buffer.byteLength(JSON.stringify(state([part, part, fill]))));
+  assert.equal(items.appendOwned(fill), true);
+  assert.equal(Buffer.byteLength(JSON.stringify(state(items.finish()))), limit);
+  assert.equal(items.appendOwned({}), false);
+  assert.throws(() => items.finish(), tooLarge);
+
+  const counted = new StreamedProviderItems('openai-responses');
+  assert.equal(counted.appendOwned(part, wire), true);
+  for (let i = 1; i < 4096; i++) assert.equal(counted.appendOwned({}), true);
+  assert.equal(counted.appendOwned({}), false);
+  assert.equal(counted.appendOwned({ text: 'x'.repeat(1_000_000) }), false);
+  assert.throws(() => counted.finish(), invalid);
+  assert.equal(counted.appendOwned({ text: 'x'.repeat(1_000_000) }), false);
+  assert.throws(() => counted.finish(), tooLarge);
+});
+
+test('compact numbers in the source frame do not hide an oversized normalized native state', () => {
+  const part = {
+    ...Object.fromEntries(Array.from({ length: 64 }, (_, i) => ['n' + i, 1e20])),
+    signature: '',
+  };
+  part.signature = 'x'.repeat(limit + 1 - Buffer.byteLength(JSON.stringify(state([part]))));
+  const wire = JSON.stringify({ parts: [part] }).replaceAll('100000000000000000000', '1e20');
+  assert.ok(Buffer.byteLength(wire) < limit - 400);
+  const items = new StreamedProviderItems('openai-responses');
+  assert.equal(items.appendOwned(JSON.parse(wire).parts[0], Buffer.byteLength(wire)), false);
+  assert.throws(() => items.finish(), tooLarge);
+});
 
 test('provider state accepts the exact UTF-8 boundary and stops reading at the first proven overflow', () => {
   const item = { text: '"\\\n\u6c34\u{1f680}\ud800' };

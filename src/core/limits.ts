@@ -7,6 +7,8 @@
 export const ACTION_PREVIEW_BYTES = 8000;
 /** Encoded UTF-8 bytes for one kernel tool result written back to the model. */
 export const TOOL_RESULT_JSON_BYTES = 1_048_576;
+/** Native replay state for one provider turn, including its JSON envelope. */
+export const PROVIDER_STATE_LIMITS = { bytes: 2_000_000, items: 4096 } as const;
 
 export const LIMITS = {
   /** 每个 owner 同时未完成的请求数（kernel：超出报 concurrency_limit）。 */

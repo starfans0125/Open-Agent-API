@@ -33,8 +33,8 @@ async function* responseChunks(
   }
 }
 
-/** 一条 SSE 事件。`event` 缺省为 `message`；`id` 只在该事件带了 `id:` 行时出现。 */
-export type SseMessage = { id?: string; event: string; data: string };
+/** 一条 SSE 事件。`event` 缺省为 `message`；`id` 只在该事件带了 `id:` 行时出现。`dataBytes` 为按需附上的本地实测值。 */
+export type SseMessage = { id?: string; event: string; data: string; dataBytes?: number };
 
 /**
  * 增量 SSE 解析器，按 WHATWG「event stream interpretation」规则自行实现：
@@ -108,7 +108,7 @@ class SseParser {
 export async function* readSseStream(
   response: Response,
   signal: AbortSignal,
-  limits: ReadLimits & { maxEventBytes?: number } = {},
+  limits: ReadLimits & { maxEventBytes?: number; includeDataBytes?: boolean } = {},
 ): AsyncGenerator<SseMessage> {
   const maxEventBytes = limits.maxEventBytes ?? 2 * 1024 * 1024;
   const overflow = () =>
@@ -120,7 +120,9 @@ export async function* readSseStream(
   const pending: SseMessage[] = [];
   const parser = new SseParser(maxEventBytes, overflow);
   const collect = (event: SseMessage) => {
-    if (Buffer.byteLength(event.data) > maxEventBytes) throw overflow();
+    const dataBytes = Buffer.byteLength(event.data);
+    if (dataBytes > maxEventBytes) throw overflow();
+    if (limits.includeDataBytes) event.dataBytes = dataBytes;
     pending.push(event);
   };
   const decoder = new TextDecoder();
