@@ -78,6 +78,7 @@ export const ERROR_EN: Readonly<Record<string, readonly [string, string?]>> = {
   backend_not_enabled: ['The adapter is not enabled on any online node, so it cannot be published.'],
   // publish
   bundle_integrity: ['The bundle content digest does not match.'],
+  invalid_bundle_locale: ['The legacy bundle collation locale is invalid or unsupported.', 'Use a supported BCP 47 locale tag from the original producer.'],
   bundle_owner_conflict: ['This bundle digest belongs to another owner.'],
   bundle_too_large: ['The bundle exceeds the size limit.'],
   invalid_manifest: ['The bundle manifest is invalid.'],

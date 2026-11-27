@@ -34,6 +34,7 @@ const GROUPS: Group[] = [
     title: ['编写与发布智能体', 'Build and publish agents'],
     lines: [
       'oaa build definition.oaa|definition.json [--skill /selected/skill] --out bundle.json',
+      'oaa build definition.json --legacy-bundle-locale LOCALE --out for-older-reader.json',
       'oaa build definition.oaa|definition.json --tool-binding prepared/binding.json --out bundle.json',
       'oaa check definition.oaa',
       'oaa fmt definition.oaa [--out formatted.oaa]',

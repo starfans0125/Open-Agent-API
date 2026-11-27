@@ -1,7 +1,8 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { bundleSchema, type AgentBundle } from '../core/contracts.js';
 import { MAX_SKILL_EXPORT_FILE_BYTES, skillExportPaths } from '../core/skill-files.js';
-import { Fault, canonical, noAgent, sha } from '../core/util.js';
+import { Fault, noAgent, sha } from '../core/util.js';
+import { matchesBundleDigest } from '../core/bundle-digest.js';
 
 type Statements = { prepare(sql: string): StatementSync };
 
@@ -48,7 +49,7 @@ export function installSkillExports(db: DatabaseSync): void {
     const bundle = source && bundleSchema.parse(JSON.parse(String(source.payload)));
     if (bundle) {
       const { digest: storedDigest, ...data } = bundle;
-      if (storedDigest !== digest || data.agent.id !== id || sha(canonical(data)) !== digest)
+      if (storedDigest !== digest || data.agent.id !== id || !matchesBundleDigest(data, digest))
         throw new Fault(
           'bundle_integrity',
           'Skill export backfill did not match the published bundle.',

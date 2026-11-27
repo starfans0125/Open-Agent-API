@@ -92,6 +92,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       id: { type: 'string' },
       models: { type: 'string' },
       'if-absent': { type: 'boolean' },
+      'legacy-bundle-locale': { type: 'string' },
       approvals: { type: 'string' },
       'public-url': { type: 'string' },
       detach: { type: 'boolean' },
@@ -132,6 +133,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     process.stdout.write(cliHelp());
     return;
   }
+  if (values['legacy-bundle-locale'] !== undefined && command !== 'build' && command !== 'publish')
+    throw new Fault(
+      'arguments',
+      '--legacy-bundle-locale is only for building a new bundle, not changing a reviewed version.',
+    );
   if (command === 'mcp-relay') {
     // Started by an ACP agent from its session's mcpServers (docs/harness.md); not for people.
     process.exit(
@@ -370,6 +376,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       positionals[1],
       values.skill ?? [],
       values['tool-binding'] ?? [],
+      values['legacy-bundle-locale'],
     );
     if (command === 'build') {
       if (!values.out) throw new Fault('arguments', 'build requires --out.');

@@ -137,6 +137,7 @@ const ROWS: Row[] = [
   ['invalid_engine', 400, 'publish', _, '引擎名无效（原生名或 adapter/<名称>）'],
   ['backend_not_enabled', 409, 'publish', _, '适配器未在任何在线节点上启用，不能发布'],
   ['bundle_integrity', 400, 'publish', _, '能力包内容摘要不匹配'],
+  ['invalid_bundle_locale', 400, 'publish', _, '旧版能力包的排序区域无效或当前运行时不支持', '指定生成旧包时使用的受支持 BCP 47 区域标签'],
   ['bundle_owner_conflict', 409, 'publish', _, '该能力包摘要属于其他 owner'],
   ['bundle_too_large', [400, 413], 'publish', _, '能力包超过大小上限'],
   ['invalid_manifest', 400, 'publish', _, '能力包清单无效'],

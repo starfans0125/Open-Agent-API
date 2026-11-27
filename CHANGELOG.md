@@ -4,6 +4,15 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.75 (2026-11-28)
+
+- Streamed SSE data is metered by decoded content rather than transport frames. HTTP error diagnostics read only a bounded prefix and release unused response bodies without waiting for cleanup.
+- Gateway clients preserve the bytes actually received. Interrupted downloads and incomplete JSON are not reported as success; size refusals remain distinct from timeouts.
+- File downloads, metadata downloads and local CLI exports publish complete files without overwriting an existing name. An interrupted write does not block a retry with a partial destination.
+- Uploads, workspace reads and bundle inputs enforce their limits on bytes actually read. Imported skill descriptions and packaged instructions come from the same read.
+- Local bundles stop at the existing 500-file and 8 MiB asset limits before opening later inputs. Reviewed bundles round-trip at the 12 MiB compact JSON limit; older indented builds remain readable.
+- New bundle versions are independent of the system locale. Legacy v1 versions are verified without rewriting them; an explicit build option supports older locale-dependent readers. The desktop and console UI are unchanged.
+
 ## 0.0.74 (2026-11-27)
 
 - The kernel verifies the conversation it is about to send, and refuses tool plans that cannot fit even their minimum replies. Already issued tools can still return results.

@@ -8,7 +8,13 @@ import {
   type AgentDefinition,
   bindingSchema,
 } from '../core/contracts.js';
-import { canonical, Fault, readBounded, relativeName, sha, writePrivate } from '../core/util.js';
+import { Fault, readBounded, relativeName, sha, writePrivate } from '../core/util.js';
+import {
+  bundleBuildOrder,
+  bundleDigest,
+  matchesBundleDigest,
+  type BundleOrder,
+} from '../core/bundle-digest.js';
 import { JsonSchemas } from '../core/schemas.js';
 import { BUNDLE_LIMITS, DEFAULT_LOCAL_FILE_BYTES } from '../core/limits.js';
 import { chargeJson, JsonByteBudget } from '../core/bounded-json.js';
@@ -68,7 +74,7 @@ export function assertPublishableMetadata(value: unknown): void {
   };
   visit(value);
 }
-export function validateBundle(raw: unknown): AgentBundle {
+function checkBundle(raw: unknown, creationOrder?: BundleOrder): AgentBundle {
   const bundle = bundleSchema.parse(raw);
   assertPublishableMetadata(bundle.agent);
   chargeJson(bundle, new JsonByteBudget(BUNDLE_LIMITS.serializedBytes, serializedLimit));
@@ -100,7 +106,7 @@ export function validateBundle(raw: unknown): AgentBundle {
     if (t.handler.kind === 'script' && !paths.has(t.handler.path))
       throw new Fault('missing_script', `Missing script: ${t.handler.path}`);
   const { digest, ...content } = bundle;
-  if (sha(canonical(content)) !== digest)
+  if (!creationOrder && !matchesBundleDigest(content, digest))
     throw new Fault('bundle_integrity', 'Bundle manifest digest does not match.');
   validateSkillExports(bundle, assertPublishableMetadata);
   for (const tool of bundle.agent.tools) schemas.compile(tool.capability.inputSchema);
@@ -108,15 +114,26 @@ export function validateBundle(raw: unknown): AgentBundle {
     validateWorkflows(bundle.agent, { schemas });
   }
   if (bundle.agent.outputSchema) schemas.compile(bundle.agent.outputSchema);
+  if (creationOrder) bundle.digest = bundleDigest(content, creationOrder);
   return bundle;
 }
+export function validateBundle(raw: unknown): AgentBundle {
+  return checkBundle(raw);
+}
+function assembleBundle(agent: AgentDefinition, files: AgentBundle['files'], order: BundleOrder) {
+  return checkBundle(
+    {
+      format: 'oaa.bundle.v1',
+      agent: agentSchema.parse(agent),
+      files: [...files].sort((a, b) => order(a.path, b.path)),
+      // Account for the final digest's wire size while validating the new content.
+      digest: '0'.repeat(64),
+    },
+    order,
+  );
+}
 export function makeBundle(agent: AgentDefinition, files: AgentBundle['files'] = []): AgentBundle {
-  const content = {
-    format: 'oaa.bundle.v1' as const,
-    agent: agentSchema.parse(agent),
-    files: [...files].sort((a, b) => a.path.localeCompare(b.path)),
-  };
-  return validateBundle({ ...content, digest: sha(canonical(content)) });
+  return assembleBundle(agent, files, bundleBuildOrder());
 }
 
 function importedSkillHeader(bytes: Buffer): { name: string; description: string } {
@@ -169,7 +186,9 @@ export async function buildBundle(
   definitionPath: string,
   skills: string[] = [],
   bindings: string[] = [],
+  legacyLocale?: string,
 ): Promise<AgentBundle> {
+  const order = bundleBuildOrder(legacyLocale);
   const root = path.dirname(path.resolve(definitionPath));
   const sourceText = await readFile(definitionPath, 'utf8');
   let agent: AgentDefinition;
@@ -245,7 +264,7 @@ export async function buildBundle(
     !agent.tools.some((t) => t.handler.kind === 'builtin' && t.handler.name === 'read_skill')
   )
     agent.tools.push(builtin('read_skill'));
-  return makeBundle(agent, files);
+  return assembleBundle(agent, files, order);
 }
 export async function installBundle(root: string, raw: unknown): Promise<AgentBundle> {
   const bundle = validateBundle(raw);
