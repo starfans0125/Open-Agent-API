@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { readdir, readFile, realpath } from 'node:fs/promises';
 import { parse as parseYaml } from 'yaml';
 import {
   agentSchema,
@@ -10,6 +10,7 @@ import {
 } from '../core/contracts.js';
 import { canonical, Fault, readBounded, relativeName, sha, writePrivate } from '../core/util.js';
 import { JsonSchemas } from '../core/schemas.js';
+import { SKILL_ENTRY_FILE } from '../core/skill-files.js';
 import { compileOaaLang } from './lang.js';
 import { validateWorkflows } from './graph.js';
 import { validateSkillExports } from './skill-exports.js';
@@ -107,6 +108,29 @@ export function makeBundle(agent: AgentDefinition, files: AgentBundle['files'] =
   };
   return validateBundle({ ...content, digest: sha(canonical(content)) });
 }
+
+function importedSkillHeader(bytes: Buffer): { name: string; description: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(bytes.toString('utf8'));
+  if (!match) throw new Fault('invalid_skill', 'SKILL.md needs YAML frontmatter.');
+  let meta: unknown;
+  try {
+    meta = parseYaml(match[1]!, { maxAliasCount: 20 });
+  } catch {
+    throw new Fault('invalid_skill', 'Invalid YAML frontmatter in SKILL.md.');
+  }
+  if (
+    !meta ||
+    typeof meta !== 'object' ||
+    !('name' in meta) ||
+    typeof meta.name !== 'string' ||
+    !/^[a-z0-9][a-z0-9-]{0,63}$/.test(meta.name) ||
+    !('description' in meta) ||
+    typeof meta.description !== 'string'
+  )
+    throw new Fault('invalid_skill', 'Skill name and description are required.');
+  return { name: meta.name, description: meta.description };
+}
+
 export async function buildBundle(
   definitionPath: string,
   skills: string[] = [],
@@ -146,25 +170,21 @@ export async function buildBundle(
   }
   for (const dir of skills) {
     const skillRoot = await realpath(dir);
-    const bytes = await readBounded(skillRoot, 'SKILL.md', 200_000);
-    const source = bytes.toString('utf8');
-    const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source);
-    if (!match) throw new Fault('invalid_skill', 'SKILL.md needs YAML frontmatter.');
-    const meta = parseYaml(match[1]!, { maxAliasCount: 20 }) as Record<string, unknown>;
-    if (
-      typeof meta.name !== 'string' ||
-      !/^[a-z0-9][a-z0-9-]{0,63}$/.test(meta.name) ||
-      typeof meta.description !== 'string'
-    )
-      throw new Fault('invalid_skill', 'Skill name and description are required.');
-    const prefix = `skills/${meta.name}`;
-    agent.skills.push({
-      name: meta.name,
-      description: meta.description,
-      path: `${prefix}/SKILL.md`,
-    });
+    const entryBytes = await readBounded(skillRoot, SKILL_ENTRY_FILE, 200_000);
+    const meta = importedSkillHeader(entryBytes);
+    const prefix = `skills/${meta.name}`,
+      entryPath = `${prefix}/${SKILL_ENTRY_FILE}`;
+    agent.skills.push({ ...meta, path: entryPath });
     async function walk(rel: string): Promise<void> {
-      for (const entry of await readdir(path.join(skillRoot, rel), { withFileTypes: true })) {
+      const entries = await readdir(path.join(skillRoot, rel), { withFileTypes: true });
+      if (rel === '') {
+        // An entry supplied by a different bundle input cannot stand in for this import.
+        const listedEntry = entries.find((entry) => entry.name === SKILL_ENTRY_FILE);
+        if (!listedEntry) throw new Fault('missing_skill', `Missing skill: ${entryPath}`);
+        if (!listedEntry.isFile())
+          throw new Fault('unsafe_bundle', 'Selected SKILL.md is no longer a regular file.');
+      }
+      for (const entry of entries) {
         const name = path.posix.join(rel, entry.name);
         if (entry.isSymbolicLink())
           throw new Fault('unsafe_bundle', `Skill symlinks are not distributed: ${name}`);
@@ -172,7 +192,7 @@ export async function buildBundle(
           throw new Fault('unsafe_bundle', `Forbidden skill file: ${name}`);
         if (entry.isDirectory()) await walk(name);
         else if (entry.isFile()) {
-          const data = await readBounded(skillRoot, name);
+          const data = name === SKILL_ENTRY_FILE ? entryBytes : await readBounded(skillRoot, name);
           files.push({
             path: `${prefix}/${name}`,
             content: data.toString('base64'),

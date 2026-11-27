@@ -137,6 +137,8 @@
 | `oaa publish definition.oaa\|definition.json [--skill DIR]... [--tool-binding FILE]... --url URL --token-file FILE` | 一步完成构建与发布。 | `oaa publish examples/research.oaa --token-file .oaa/admin.token` |
 | `oaa publish-bundle BUNDLE.json --url URL --token-file FILE` | 发布你审阅过的包，不添加任何内容。 | `oaa publish-bundle bundle.json --token-file .oaa/admin.token` |
 
+`--skill DIR` 只读取一次根目录的 `SKILL.md`（上限 200,000 字节），技能名称、描述、包内入口文件及其 SHA-256 都来自这次读取。列出目录时，如果入口已消失或不再是普通文件，构建会失败。其他文件单独读取：涉及多个文件的修改请先保存，再构建；要发布已审阅的内容，请用 `publish-bundle`。
+
 ## 调用智能体并读取结果
 
 | 命令 | 作用 | 示例 |

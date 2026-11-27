@@ -183,6 +183,8 @@ evidence in [evidence.md](evidence.md)), which keeps its own command line.
 | `oaa publish definition.oaa\|definition.json [--skill DIR]... [--tool-binding FILE]... --url URL --token-file FILE` | Builds and publishes in one step. | `oaa publish examples/research.oaa --token-file .oaa/admin.token` |
 | `oaa publish-bundle BUNDLE.json --url URL --token-file FILE` | Publishes a bundle you reviewed, with nothing added. | `oaa publish-bundle bundle.json --token-file .oaa/admin.token` |
 
+With `--skill DIR`, the name, description, packaged entry and its SHA-256 come from one read of the root `SKILL.md` (up to 200,000 bytes). If the entry is missing or no longer a regular file when the directory is listed, the build fails. Other files are read separately: finish multi-file edits before building, then use `publish-bundle` to publish the bytes you reviewed.
+
 ## Call agents and read results
 
 | Command | What it does | Example |
