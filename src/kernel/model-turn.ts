@@ -277,6 +277,9 @@ export async function runModelTurn(
       const request: Extract<Work, { kind: 'model' }> = {
         kind: 'model',
         ...bound,
+        ...(bridgePolicy?.geminiInitialOffer
+          ? { geminiInitialOffer: bridgePolicy.geminiInitialOffer }
+          : {}),
         ...(bridgePolicy?.replay
           ? {
               bridgeReplay: bridgePolicy.replay,

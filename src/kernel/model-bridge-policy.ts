@@ -49,14 +49,29 @@ export function modelBridgePolicy(
   const changed = prior.some(
     (m) => m.bridgeToolOffer?.grant !== stamp.grant || m.bridgeToolOffer.mode !== stamp.mode,
   );
+  // With no published functions to restore, caller -> all is the same Gemini request catalog.
+  // The ordinary native prefix check still applies, including on a v1-only peer.
+  const unchangedGeminiReturn =
+    protocol === 'gemini-generate' &&
+    returned &&
+    !published.length &&
+    stamp.mode === 'all' &&
+    prior.every(
+      (m) =>
+        !m.bridgeToolOffer ||
+        (m.bridgeToolOffer.grant === stamp.grant && m.bridgeToolOffer.mode !== 'published'),
+    );
   const replay: BridgeReplayWork | undefined =
     isBridgeReplayProtocol(protocol) &&
     prior.every((m) => m.providerState?.protocol === protocol) &&
-    changed &&
-    (known || (returned && (toolChoice?.mode === 'none' || toolChoice?.mode === 'required')))
+    !unchangedGeminiReturn &&
+    (changed || (protocol === 'gemini-generate' && stamp.mode === 'caller')) &&
+    (known ||
+      (protocol === 'gemini-generate' && prior.some((m) => m.bridgeToolOffer)) ||
+      (returned && (toolChoice?.mode === 'none' || toolChoice?.mode === 'required')))
       ? {
           ...stamp,
-          ...(protocol === 'openai-responses' ? { protocol } : {}),
+          ...(protocol !== 'anthropic-messages' ? { protocol } : {}),
           publishedNames: published,
           // A pre-stamp gateway could only have accepted a single unchanged catalog throughout its history.
           legacy: known
@@ -82,6 +97,12 @@ export function modelBridgePolicy(
   return {
     stamp,
     replay,
+    // Gemini signatures bind declarations. A fresh hybrid offer can declare eligible functions
+    // up front while the caller-only ANY allowlist still governs the first plan.
+    geminiInitialOffer:
+      stamp.mode === 'caller' && !clientOnly && !messages.some((m) => m.role === 'assistant')
+        ? { grant: stamp.grant, publishedNames: published }
+        : undefined,
     reject(
       message: ToolPlanMessage,
       confirmed: Run,

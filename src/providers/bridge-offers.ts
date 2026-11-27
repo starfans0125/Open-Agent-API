@@ -41,6 +41,9 @@ export class VerifiedBridgeOffers<T extends { name: string }> {
   get current(): T[] {
     return this.catalogs[this.replay.mode];
   }
+  get all(): T[] {
+    return this.catalogs.all;
+  }
   historical(
     offer: BridgeToolOffer | undefined,
     checkedDigest: string,

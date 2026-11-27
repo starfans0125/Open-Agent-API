@@ -355,9 +355,10 @@ async function workerConnection(
               if (
                 msg.type === 'execute' &&
                 work.kind === 'model' &&
-                work.bridgeReplay &&
-                (!negotiated.bridgeReplay ||
-                  (work.bridgeReplay.protocol !== undefined && !negotiated.qualifiedReplay))
+                ((work.bridgeReplay &&
+                  (!negotiated.bridgeReplay ||
+                    (work.bridgeReplay.protocol !== undefined && !negotiated.qualifiedReplay))) ||
+                  (work.geminiInitialOffer && !negotiated.qualifiedReplay))
               )
                 throw new Fault(
                   'provider_state_unsupported',

@@ -446,6 +446,8 @@ worker 最多保留 128 份已解析的热清单，按精简后的 JSON 大小�
 
 协商 `bridge-tool-replay-v1` 后，`execution.bridgeReplayProviders` 仅表示 Anthropic Messages 能力。同时协商 `bridge-tool-replay-v2` 的节点可在 `execution.bridgeReplayProtocols` 中上报各提供方别名对应的协议，例如 `{"local":"openai-responses"}`。Responses 的历史工具变更需要协议和别名均匹配，同名的 v1 声明不够。旧节点仍可处理普通轮次；若没有合格节点，原运行以 `provider_state_unsupported` 中断。升级后恢复原运行即可，不要重新提交已确认的工具结果。
 
+同一协议映射中的 `gemini-generate` 也允许网关在新的强制混合首轮发送可选的 `geminiInitialOffer`，只含授权摘要与符合条件的已发布函数名。节点从核验后的发布清单重建声明；实际调用仍受 `toolNames` 和仅含调用方名称的 `ANY` 限制。网关不会向其他节点发送这个首轮提示。已有 Gemini 原生状态的历史变更则必须精确匹配协议，不能降级执行。
+
 原生执行要求节点凭据除了智能体别名之外，还授予 `native/<engine>`（或 `*`）。`oaa expose` 只授予它所选的原生执行器。通用适配器使用 `native/adapter/<name>`。已启用的原生可执行文件只检查本机是否可用，不会启动它们；声明的模型映射仍不能证明账号/模型的兼容性。
 
 限流冷却与耗时估计按执行目标记录，而不是按整个 worker。那个 worker 上不相关的模型可以继续。模型线路的统计不含内核的工具执行、人工审批等待、取消与不相关的工具错误。原生适配器仍是不透明的，所以它们成功的线路样本包含内部的智能体工作，扣除桥接的审批等待。晚到的成功调用不会抹掉更新的限流退避。候选调度的估计包含策略先验与传输/冷启动惩罚；它们不是实测的端到端延迟保证。
@@ -780,7 +782,7 @@ HTTP 错误响应默认使用形状 `{"error":{"code":"…","message":"…","typ
 | `client_tool_conflict` | 400 | 桥接的调用方工具与已发布的工具、工作流、委托、`execute_graph` 或另一个调用方工具重名（比较的是内部别名） |
 | `client_tools_too_many` | 400 | 已发布工具加调用方工具超过 100 个 |
 | `invalid_client_tool` | 400 | 调用方工具的名字不符合 `^[a-zA-Z0-9_-]{1,64}$`、格式不对，或参数 schema 无法编译 |
-| `tool_choice_unmet` | 422 | Anthropic Messages 或 OpenAI Responses 原生桥接首轮的工具计划不符合调用方的强制选择，或桥接外部智能体在纠正轮后仍未满足该选择 |
+| `tool_choice_unmet` | 422 | Anthropic Messages、OpenAI Responses 或 Gemini GenerateContent 原生桥接首轮的工具计划不符合调用方的强制选择，或桥接外部智能体在纠正轮后仍未满足该选择 |
 | `output_schema_unsupported` | 400 | 请求的输出 schema（`response_format`、`text.format`、`responseSchema`、`output_config.format`）里有网关无法如实校验的内容：`$async`、文档外的 `$ref`、没人实现的 `format`、很长或会指数回溯的正则、超过 40 层的嵌套；请改写 schema |
 | `invalid_json` | 400 | 请求体不是合法 JSON，或声明了 JSON 却为空 |
 | `payload_too_large` | 413 | 请求体或数据超过大小上限 |

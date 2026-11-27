@@ -116,6 +116,14 @@ export type ModelToolDefinition = {
   description: string;
   parameters: Record<string, unknown>;
 };
+/** Preserve request serialization: a changed schema cannot prove an older native prefix. */
+export function sameModelTool(a: ModelToolDefinition, b: ModelToolDefinition): boolean {
+  return (
+    a.name === b.name &&
+    a.description === b.description &&
+    (a.parameters === b.parameters || JSON.stringify(a.parameters) === JSON.stringify(b.parameters))
+  );
+}
 export const modelToolDefinition = (t: ToolBinding): ModelToolDefinition => ({
   name: t.name,
   description: t.capability.description,

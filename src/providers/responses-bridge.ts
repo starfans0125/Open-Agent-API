@@ -4,7 +4,12 @@ import { chargeJson, JsonByteBudget } from '../core/bounded-json.js';
 import { LIMITS } from '../core/limits.js';
 import { Fault } from '../core/util.js';
 import { VerifiedBridgeOffers, offerMismatch, type BridgeReplay } from './bridge-offers.js';
-import { buildToolDefs, parseToolArguments, type ModelToolDefinition } from './model-tools.js';
+import {
+  buildToolDefs,
+  parseToolArguments,
+  sameModelTool,
+  type ModelToolDefinition,
+} from './model-tools.js';
 
 type Item = Record<string, unknown>;
 export type ResponsesTool = ModelToolDefinition & { type: 'function'; strict: false };
@@ -14,10 +19,6 @@ export const responsesTool = (t: ModelToolDefinition): ResponsesTool => ({
   strict: false,
 });
 const record = (v: unknown): v is Item => !!v && typeof v === 'object' && !Array.isArray(v);
-const same = (a: ResponsesTool, b: ResponsesTool) =>
-  a.name === b.name &&
-  a.description === b.description &&
-  (a.parameters === b.parameters || JSON.stringify(a.parameters) === JSON.stringify(b.parameters));
 const invalid = () =>
   new Fault(
     'invalid_provider_state',
@@ -129,7 +130,7 @@ export class ResponsesBridgeHistory {
       r,
       live,
       (defs) => buildToolDefs(agent, defs).map(responsesTool),
-      same,
+      sameModelTool,
     );
   }
   get tools() {
@@ -184,7 +185,7 @@ export class ResponsesBridgeHistory {
     for (const t of next) {
       const prev = this.declared.get(t.name);
       if (prev) {
-        if (!same(prev, t)) throw offerMismatch();
+        if (!sameModelTool(prev, t)) throw offerMismatch();
         continue;
       }
       if (this.callers.has(t.name)) throw offerMismatch();

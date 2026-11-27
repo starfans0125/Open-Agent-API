@@ -33,6 +33,7 @@ import {
 } from './placement.js';
 export { permits } from './placement.js';
 export { advertisedExecution } from './advertised-execution.js';
+import { outboundWork } from './advertised-execution.js';
 import {
   Fault,
   boundedJson,
@@ -437,22 +438,9 @@ export class RemoteExecutor implements Executor {
     emit: Emit,
     allowedNodes?: string[],
   ): Promise<WorkResult> {
-    let outbound = work;
-    if (work.context && this.advert.execution?.traceContextVersion !== 1) {
-      const { trace: _trace, subject: _subject, ...legacyContext } = work.context;
-      outbound = { ...work, context: legacyContext };
-    }
-    if (
-      outbound.kind === 'native' &&
-      outbound.a2aReceipts &&
-      this.advert.execution?.a2aTaskRecoveryVersion !== 1
-    ) {
-      const { a2aReceipts: _a2aReceipts, ...legacy } = outbound;
-      outbound = legacy;
-    }
     return (await this.call(
       'execute',
-      outbound,
+      outboundWork(work, this.advert.execution),
       signal,
       emit,
       work.kind === 'tool' ? work.binding.capability.timeoutMs : work.agent.limits.timeoutMs,

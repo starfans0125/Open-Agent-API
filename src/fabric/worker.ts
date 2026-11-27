@@ -472,7 +472,12 @@ export class WorkerRuntime implements Executor {
               error instanceof Error ? error : new Fault('event_failed', String(error), 500);
             turn.abort(refused);
           });
-        const controls = modelWorkControls(work, agent, bundle.agent.tools.length);
+        const controls = modelWorkControls(
+          work,
+          agent,
+          bundle.agent.tools.length,
+          driverReplayProtocol(driver),
+        );
         const extra = controls ? ([controls] as const) : [];
         const result = await driver.call(effectiveAgent, messages, turn.signal, onDelta, ...extra);
         if (refused) throw refused;

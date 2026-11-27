@@ -4,6 +4,7 @@ import { Fault, RunErrorFault } from '../core/util.js';
 import { validateProviderState } from '../providers/provider-state.js';
 import { checkAnthropicToolProjection } from '../providers/anthropic-bridge.js';
 import { checkResponsesToolProjection } from '../providers/responses-bridge.js';
+import { checkGeminiToolProjection } from '../providers/gemini-bridge.js';
 import type { ModelContextWitness } from '../store/model-turns.js';
 import { prepareToolPlan, type ToolPlanMessage } from './model-context.js';
 
@@ -100,6 +101,12 @@ export function captureModelAnswer(
       finish !== 'length'
     )
       checkResponsesToolProjection(view.providerState.items, view.tool_calls);
+    if (
+      view.bridgeToolOffer &&
+      view.providerState.protocol === 'gemini-generate' &&
+      finish !== 'length'
+    )
+      checkGeminiToolProjection(view.providerState.items, view.tool_calls, true);
   }
   return { ...facts, decision };
 }

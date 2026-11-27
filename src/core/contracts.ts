@@ -551,6 +551,7 @@ export type Work =
       controls?: { outputContract?: OutputContract; toolChoice?: ToolChoicePolicy };
       /** Historical declarations for a confirmed bridge continuation. toolNames still controls the live offer. */
       bridgeReplay?: BridgeReplayWork;
+      geminiInitialOffer?: Pick<BridgeReplayWork, 'grant' | 'publishedNames'>;
     }
   | {
       kind: 'tool';

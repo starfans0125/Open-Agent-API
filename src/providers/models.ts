@@ -19,6 +19,7 @@ import { validateEndpoint } from '../config/config.js';
 import { Fault, checkAbort } from '../core/util.js';
 import { readSseStream } from './http-stream.js';
 import { GeminiTurn } from './gemini-turn.js';
+import { GeminiBridgeHistory, checkGeminiToolProjection, geminiTools } from './gemini-bridge.js';
 import {
   ResponsesBridgeHistory,
   responsesTool,
@@ -39,7 +40,6 @@ import {
   captureProviderState,
   checkProviderStateProtocol,
   replayBoundState,
-  replayProviderState,
 } from './provider-state.js';
 import * as structuredWire from './structured-wire.js';
 import type { NativeTurnControls } from './structured-wire.js';
@@ -828,6 +828,8 @@ export class AnthropicModel implements ModelDriver {
 
 export class GeminiModel implements ModelDriver {
   readonly providerStateVersion = 1 as const;
+  readonly bridgeReplayVersion = 1 as const;
+  readonly bridgeReplayProtocol = 'gemini-generate' as const;
   private readonly apiKey: string;
   constructor(
     readonly config: ProviderConfig,
@@ -857,18 +859,16 @@ export class GeminiModel implements ModelDriver {
       .map((m) => m.content);
     const contents: { role: 'user' | 'model'; parts: Record<string, unknown>[] }[] = [];
     const callNames = new Map<string, { name: string; id?: string }>();
-    const tools = toolDefs.length
-      ? [
-          {
-            functionDeclarations: toolDefs.map((t) => ({
-              name: t.name,
-              description: t.description,
-              parameters: t.parameters,
-            })),
-          },
-        ]
-      : [];
-    const prefix = () => ({ system: systemParts.join('\n\n'), tools, contents });
+    const tools = geminiTools(toolDefs),
+      live = controls?.toolChoice?.mode === 'none' ? [] : toolDefs;
+    const history =
+      controls?.bridgeReplay && new GeminiBridgeHistory(agent, controls.bridgeReplay, live);
+    const system = systemParts.join('\n\n');
+    const prefix = (declarations = history?.tools ?? tools) => ({
+      system,
+      tools: declarations,
+      contents,
+    });
 
     const pushContent = (role: 'user' | 'model', parts: Record<string, unknown>[]) => {
       if (!parts.length) return;
@@ -884,37 +884,22 @@ export class GeminiModel implements ModelDriver {
       if (m.role === 'system') {
         continue;
       } else if (m.role === 'assistant') {
-        const preserved = replayProviderState(this.config, agent, prefix(), m);
+        const preserved = replayBoundState(this.config, agent, m, (checked) => {
+          history?.before(m.bridgeToolOffer, checked, prefix);
+          return prefix();
+        });
         if (preserved) {
-          const calls = preserved
-            .filter((part) => part.functionCall)
-            .map((part) => modelObject(part.functionCall));
-          if (calls.length !== (m.tool_calls?.length ?? 0))
-            throw new Fault(
-              'invalid_provider_state',
-              'Stored Gemini calls do not match the normalized turn.',
-              502,
-            );
-          for (const [index, call] of (m.tool_calls ?? []).entries()) {
-            const native = calls[index]!;
-            if (
-              native.name !== call.name ||
-              (native.id !== undefined && native.id !== call.id) ||
-              JSON.stringify(native.args ?? {}) !== JSON.stringify(call.arguments)
-            )
-              throw new Fault(
-                'invalid_provider_state',
-                'Stored Gemini call association has changed.',
-                502,
-              );
-            callNames.set(call.id, {
-              name: call.name,
-              ...(native.id ? { id: native.id as string } : {}),
-            });
-          }
+          checkGeminiToolProjection(
+            preserved,
+            m.tool_calls ?? [],
+            !!(history || m.bridgeToolOffer),
+            callNames,
+          );
+          history?.observed(preserved);
           pushContent('model', preserved);
           continue;
         }
+        history?.unbound();
         const parts: Record<string, unknown>[] = [];
         if (m.content) parts.push({ text: m.content });
         for (const c of m.tool_calls ?? []) {
@@ -963,6 +948,8 @@ export class GeminiModel implements ModelDriver {
     const combinedSignal = AbortSignal.any([signal, deadline]);
 
     const wire = structuredWire.geminiControls(controls, tools.length > 0);
+    history?.current(wire, controls?.toolChoice);
+    const declarations = history?.tools ?? tools;
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -973,11 +960,9 @@ export class GeminiModel implements ModelDriver {
           ...(this.apiKey ? { 'x-goog-api-key': this.apiKey } : {}),
         },
         body: JSON.stringify({
-          ...(systemParts.length
-            ? { systemInstruction: { parts: [{ text: systemParts.join('\n\n') }] } }
-            : {}),
+          ...(systemParts.length ? { systemInstruction: { parts: [{ text: system }] } } : {}),
           contents,
-          ...(tools.length ? { tools } : {}),
+          ...(declarations.length ? { tools: declarations } : {}),
           ...(wire.toolConfig ? { toolConfig: wire.toolConfig } : {}),
           generationConfig: {
             maxOutputTokens: agent.limits.maxOutputTokens,

@@ -12,9 +12,9 @@ export type ToolChoicePolicy =
 const bridgeOfferMode = z.enum(['all', 'caller', 'published']);
 export const BRIDGE_TOOL_REPLAY = 'bridge-tool-replay-v1';
 export const QUALIFIED_BRIDGE_REPLAY = 'bridge-tool-replay-v2';
-export type BridgeReplayProtocol = 'anthropic-messages' | 'openai-responses';
+export type BridgeReplayProtocol = 'anthropic-messages' | 'openai-responses' | 'gemini-generate';
 export const isBridgeReplayProtocol = (p: unknown): p is BridgeReplayProtocol =>
-  p === 'anthropic-messages' || p === 'openai-responses';
+  p === 'anthropic-messages' || p === 'openai-responses' || p === 'gemini-generate';
 
 /** The v1 driver flag without a protocol was introduced for Anthropic Messages only. */
 export function driverReplayProtocol(
@@ -37,7 +37,7 @@ export const bridgeReplayWorkSchema = z
     grant: z.string().regex(/^[a-f0-9]{64}$/),
     mode: bridgeOfferMode,
     /** Omitted on the original Anthropic v1 wire, including when talking to a v1-only worker. */
-    protocol: z.literal('openai-responses').optional(),
+    protocol: z.enum(['openai-responses', 'gemini-generate']).optional(),
     publishedNames: z.array(z.string().min(1).max(128)).max(100),
     legacy: z.array(bridgeOfferMode).max(3),
   })

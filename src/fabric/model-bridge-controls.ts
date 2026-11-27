@@ -1,14 +1,20 @@
 import type { AgentDefinition, Work } from '../core/contracts.js';
-import { bridgeReplayWorkSchema, replayWorkProtocol } from '../core/tool-choice.js';
+import {
+  bridgeReplayWorkSchema,
+  replayWorkProtocol,
+  type BridgeReplayProtocol,
+} from '../core/tool-choice.js';
 import { Fault } from '../core/util.js';
 import type { NativeTurnControls } from '../providers/structured-wire.js';
 import { modelToolDefinition } from '../providers/model-tools.js';
+const initialOfferSchema = bridgeReplayWorkSchema.pick({ grant: true, publishedNames: true });
 
 /** Rebuild historical description candidates from the validated manifest, never from model output. */
 export function modelWorkControls(
   work: Extract<Work, { kind: 'model' }>,
   agent: AgentDefinition,
   publishedCount: number,
+  driverProtocol?: BridgeReplayProtocol,
 ): NativeTurnControls | undefined {
   const base = work.controls
     ? {
@@ -16,14 +22,31 @@ export function modelWorkControls(
         ...(work.controls.toolChoice ? { toolChoice: work.controls.toolChoice } : {}),
       }
     : undefined;
-  if (!work.bridgeReplay) return base;
+  const initial = driverProtocol === 'gemini-generate' ? work.geminiInitialOffer : undefined;
+  if (!work.bridgeReplay && !initial) return base;
   const invalid = () =>
     new Fault(
       'manifest_mismatch',
       'The bridge replay selection does not match this model request.',
       403,
     );
-  const checked = bridgeReplayWorkSchema.safeParse(work.bridgeReplay);
+  let hint = work.bridgeReplay;
+  if (initial) {
+    const checked = initialOfferSchema.safeParse(initial);
+    if (
+      !checked.success ||
+      hint ||
+      work.toolBoundary === 'client' ||
+      work.controls?.toolChoice?.mode !== 'required' ||
+      work.messages.some(
+        (m) =>
+          m.role === 'assistant' || m.role === 'tool' || m.providerState || m.providerItems?.length,
+      )
+    )
+      throw invalid();
+    hint = { ...checked.data, protocol: 'gemini-generate', mode: 'caller', legacy: [] };
+  }
+  const checked = bridgeReplayWorkSchema.safeParse(hint);
   if (!checked.success) throw invalid();
   const { grant, mode, legacy, publishedNames } = checked.data;
   const protocol = replayWorkProtocol(checked.data);
@@ -48,7 +71,10 @@ export function modelWorkControls(
     offered.size !== work.toolNames.length ||
     offered.size !== active.length ||
     !active.every((t) => offered.has(t.name)) ||
-    !work.messages.some((m) => m.role === 'assistant' && m.providerState?.protocol === protocol) ||
+    (!initial &&
+      !work.messages.some(
+        (m) => m.role === 'assistant' && m.providerState?.protocol === protocol,
+      )) ||
     work.messages.some((m) => m.providerState && m.providerState.protocol !== protocol)
   )
     throw invalid();
