@@ -158,6 +158,8 @@ The gateway client copies each response chunk when it reads it. Files, skill res
 
 CLI callers can complete the same workflow without the console: `oaa upload SELECTED_FILE`, `oaa invoke ... --idempotency-key KEY`, `oaa wait RESPONSE_ID`, `oaa output RESPONSE_ID`, `oaa artifacts RESPONSE_ID`, and `oaa download FILE_ID --out NEW_FILE`. Use `--url` and `--token-file` or `OAA_GATEWAY_URL` / `OAA_TOKEN_FILE`. Downloads never overwrite an existing file.
 
+Uploads, worker file reads and selected bundle assets read a regular file from one open handle. Both its reported size and the bytes observed through EOF must fit the applicable limit. A file growing past the limit fails with `invalid_file` rather than returning a truncated payload. This is not a snapshot of concurrent in-place edits; finish saving the input first when a specific version matters.
+
 `download --out` and `agent --out` write and flush a sibling staging file before publishing the requested name. A disk error or a killed process cannot make a partial download occupy that name. Concurrent downloads have one winner. On volumes without hard links, the CLI tries a system-provided exclusive move (on Linux this fallback uses `/usr/bin/python3` and libc). If neither primitive is available, `download_publish_unavailable` reports the complete staged file to recover; it does not report a successful download to the destination. A hard stop can leave a hidden `.oaa-download-*` directory. Other downloads do not reuse or delete it.
 
 Publishing a native agent requires an enabled worker adapter as well as the MCP entry. Merely reading an MCP server does not export the caller's process, private plugins, or desktop login state.

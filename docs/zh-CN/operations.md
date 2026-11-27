@@ -165,6 +165,8 @@ MCP 的任务工作流是 `oaa_upload_text`（可选）、`oaa_preview_route`、
 
 CLI 调用方不用控制台也能完成同样的工作流：`oaa upload SELECTED_FILE`、`oaa invoke ... --idempotency-key KEY`、`oaa wait RESPONSE_ID`、`oaa output RESPONSE_ID`、`oaa artifacts RESPONSE_ID`、`oaa download FILE_ID --out NEW_FILE`。使用 `--url` 与 `--token-file`，或 `OAA_GATEWAY_URL` / `OAA_TOKEN_FILE`。下载从不覆盖已有文件。
 
+上传、工作节点读取文件和打包选中的资源时，都从同一个已打开的普通文件读取。文件报告的大小和读到末尾的实际字节数都必须在各自的上限内；中途追加到超限会返回 `invalid_file`，不会把截断内容当作成功结果。它不提供并发原地改写的快照，需要特定版本时请先完成保存。
+
 `download --out` 和 `agent --out` 先在目标旁边写完暂存文件并刷盘，再让完整文件出现在指定名称下。写盘失败或进程被强制结束不会让半份下载占住目标；两个下载同时写同名文件时只有一个能成功。不支持硬链接的卷会尝试系统提供的不覆盖移动操作（Linux 的这条备用路径使用 `/usr/bin/python3` 和 libc）。如果两种操作都不可用，`download_publish_unavailable` 会指出完整文件的暂存位置，不会把目标报成下载成功。强制结束可能留下隐藏的 `.oaa-download-*` 目录，后续下载不会复用或删除它。
 
 发布一个原生智能体，除了 MCP 入口，还需要一个已启用的 worker 适配器。仅仅读取一个 MCP 服务器，并不会导出调用方的进程、私有插件或桌面登录状态。

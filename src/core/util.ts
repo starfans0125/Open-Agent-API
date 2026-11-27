@@ -3,6 +3,7 @@ import { TOOL_RESULT_JSON_BYTES } from './limits.js';
 import { resolveWindowsCommand } from './which.js';
 import { restrictToOwner } from './win-acl.js';
 import { windowsUnsafeSegment } from './win-path.js';
+import { readLocalFileBytes } from './local-file-bytes.js';
 import { constants, accessSync, statSync } from 'node:fs';
 import { mkdir, lstat, realpath, readFile, open } from 'node:fs/promises';
 import path from 'node:path';
@@ -198,7 +199,16 @@ export function relativeName(name: string): string {
   }
   return name;
 }
-export async function safePath(root: string, name: string, createParents = false): Promise<string> {
+const invalidFile = () =>
+  new Fault('invalid_file', 'Not a regular file, or file exceeds size limit.', 413);
+export function safePath(root: string, name: string, createParents = false): Promise<string> {
+  return checkedPath(root, name, createParents ? 'create-parents' : 'resolve');
+}
+async function checkedPath(
+  root: string,
+  name: string,
+  mode: 'resolve' | 'create-parents' | 'read-file',
+): Promise<string> {
   relativeName(name);
   await mkdir(root, { recursive: true, mode: 0o700 });
   const base = await realpath(root);
@@ -210,9 +220,10 @@ export async function safePath(root: string, name: string, createParents = false
       const stat = await lstat(current);
       if (stat.isSymbolicLink() || (i < pieces.length - 1 && !stat.isDirectory()))
         throw new Fault('invalid_path', 'Symlinks and non-directory parents are not allowed.');
+      if (mode === 'read-file' && i === pieces.length - 1 && !stat.isFile()) throw invalidFile();
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      if (i < pieces.length - 1 && createParents) await mkdir(current, { mode: 0o700 });
+      if (i < pieces.length - 1 && mode === 'create-parents') await mkdir(current, { mode: 0o700 });
     }
   }
   return current;
@@ -247,13 +258,17 @@ export async function readBounded(
   name: string,
   max = 8 * 1024 * 1024,
 ): Promise<Buffer> {
-  const target = await safePath(root, name);
-  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+  if (!Number.isSafeInteger(max) || max < 0)
+    throw new Fault('invalid_file', 'File byte limit must be a non-negative safe integer.', 400);
+  const target = await checkedPath(root, name, 'read-file');
+  const handle = await open(
+    target,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   try {
-    const s = await handle.stat();
-    if (!s.isFile() || s.size > max)
-      throw new Fault('invalid_file', 'Not a regular file, or file exceeds size limit.', 413);
-    return await handle.readFile();
+    const bytes = await readLocalFileBytes(handle, max);
+    if (bytes === undefined) throw invalidFile();
+    return bytes;
   } finally {
     await handle.close();
   }
