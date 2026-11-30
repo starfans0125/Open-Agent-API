@@ -1,3 +1,4 @@
+import { workflowOutputPreview } from '../core/workflow-output.js';
 import type { Principal, Run } from '../core/contracts.js';
 import { isOwnerWide, principalSubject } from '../core/contracts.js';
 import { Fault, faultOf } from '../core/util.js';
@@ -316,10 +317,7 @@ export class WorkflowRunner {
               409,
             );
           return {
-            output: result.output
-              .map((m) => m.text)
-              .join('\n')
-              .slice(0, 12000),
+            output: workflowOutputPreview(result.output),
             run_id: result.id,
             artifacts: result.artifactIds.map((id) => ({ id })),
           };

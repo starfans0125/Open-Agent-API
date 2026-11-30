@@ -1,4 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { workflowOutputPreview } from '../core/workflow-output.js';
 import type { Run } from '../core/contracts.js';
 
 type Database = { db: DatabaseSync; prepare(sql: string): StatementSync };
@@ -67,12 +68,7 @@ export function stageWorkflowCompletion(store: Database, run: Run): WorkflowEven
     .prepare(`SELECT id,revision FROM task_workflows AS w WHERE ${uncaptured} ORDER BY id LIMIT ?`)
     .all(...args, room + 1);
   if (!matches.length) return queued;
-  let output = '';
-  for (const [i, m] of run.output.entries()) {
-    if (i) output += '\n';
-    output += m.text.slice(0, 12000 - output.length);
-    if (output.length >= 12000) break;
-  }
+  const output = workflowOutputPreview(run.output);
   const input = JSON.stringify({ run_id: run.id, agent: run.agentId, output });
   for (const r of matches.slice(0, room)) {
     const workflow = String(r.id),

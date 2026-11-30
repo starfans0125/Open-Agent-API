@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { workflowOutputPreview } from '../src/core/workflow-output.js';
 import { WorkerRuntime } from '../src/fabric/worker.js';
 import { createGateway } from '../src/gateway/server.js';
 import { makeBundle } from '../src/lang/bundle.js';
@@ -280,4 +281,21 @@ test('a webhook status write and execution commit before any child starts', asyn
   } finally {
     await s.cleanup();
   }
+});
+
+test('workflow previews stop at the cap without splitting Unicode characters or reading later messages', () => {
+  const unread = {
+    get text(): string {
+      throw new Error('read beyond the preview');
+    },
+  };
+  const prefix = 'x'.repeat(11999);
+  assert.equal(workflowOutputPreview([{ text: prefix }, unread]), prefix + '\n');
+  assert.equal(workflowOutputPreview([{ text: prefix + '🌙' }, unread]), prefix);
+  assert.equal(
+    workflowOutputPreview([{ text: prefix.slice(1) + '🌙' }, unread]),
+    prefix.slice(1) + '🌙',
+  );
+  assert.equal(workflowOutputPreview([{ text: '' }, { text: 'one' }, { text: '' }]), '\none\n');
+  assert.equal(workflowOutputPreview([]), '');
 });
