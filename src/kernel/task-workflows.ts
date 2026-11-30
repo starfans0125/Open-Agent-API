@@ -133,9 +133,8 @@ export class WorkflowRunner {
         this.retryLater();
       }
     }
-    for (const record of this.records.list()) {
+    for (const record of this.records.schedules()) {
       const trigger = record.definition.trigger;
-      if (record.archivedAt || !record.definition.enabled) continue;
       if (trigger.kind !== 'interval' && trigger.kind !== 'cron') continue;
       let receiptKey: string;
       if (trigger.kind === 'interval') {

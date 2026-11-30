@@ -9,6 +9,9 @@ import {
   type WorkflowEventKey,
 } from './workflow-events.js';
 
+const scheduled = `json_valid(payload) AND json_extract(payload,'$.archivedAt') IS NULL
+  AND json_extract(payload,'$.definition.enabled')=1 AND json_extract(payload,'$.definition.trigger.kind') IN ('interval','cron')`;
+
 type Database = { db: DatabaseSync; prepare(sql: string): StatementSync };
 export const RECOVERABLE_WORKFLOW_STATES = "('queued','running','cancelling','blocked')";
 export type WorkflowRecord<T> = {
@@ -106,6 +109,7 @@ export class TaskWorkflows<T extends { id: string }> {
   constructor(private readonly store: Database) {
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS task_workflows(owner TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(owner,id));
+      CREATE INDEX IF NOT EXISTS workflow_schedules ON task_workflows(owner,id) WHERE ${scheduled};
       CREATE TABLE IF NOT EXISTS workflow_executions(id TEXT PRIMARY KEY,owner TEXT NOT NULL,subject TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS workflow_execution_owner ON workflow_executions(owner,subject,created_at DESC);
       CREATE TABLE IF NOT EXISTS workflow_trigger_receipts(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
@@ -119,6 +123,12 @@ export class TaskWorkflows<T extends { id: string }> {
     return this.store
       .prepare(`SELECT payload FROM task_workflows${owner ? ' WHERE owner=?' : ''}`)
       .all(...(owner ? [owner] : []))
+      .map((row) => JSON.parse(String(row.payload)) as WorkflowRecord<T>);
+  }
+  schedules(): WorkflowRecord<T>[] {
+    return this.store
+      .prepare(`SELECT payload FROM task_workflows WHERE ${scheduled} ORDER BY owner,id`)
+      .all()
       .map((row) => JSON.parse(String(row.payload)) as WorkflowRecord<T>);
   }
   get(owner: string, key: string): WorkflowRecord<T> {
