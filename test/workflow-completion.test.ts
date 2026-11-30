@@ -247,3 +247,37 @@ test('a process exit between source completion and its observer preserves exactl
     await s.cleanup();
   }
 });
+
+test('a webhook status write and execution commit before any child starts', async () => {
+  const s = await setup();
+  try {
+    s.store.publish('owner', makeBundle(agent({ id: 'agent/follow' })));
+    const saved = await s.request('POST', '/v1/workflows', {
+      revision: 'new',
+      definition: { ...flow, trigger: { kind: 'webhook' }, enabled: true },
+    });
+    assert.equal(saved.statusCode, 200, saved.body);
+    const send = () =>
+      s.app.inject({
+        method: 'POST',
+        url: '/v1/webhooks/workflows/' + flow.id,
+        headers: { 'x-oaa-webhook-token': saved.json().webhook_token },
+        payload: { output: 'once' },
+      });
+    s.store.db.exec(
+      "CREATE TEMP TRIGGER refuse_hook BEFORE UPDATE ON task_workflows BEGIN SELECT RAISE(ABORT,'status unavailable'); END",
+    );
+    assert.equal((await send()).statusCode, 500);
+    assert.deepEqual(new TaskWorkflows(s.store).executions('owner'), []);
+    assert.equal(s.driver.calls, 0);
+    s.store.db.exec('DROP TRIGGER refuse_hook');
+    const retry = await send();
+    assert.equal(retry.statusCode, 202, retry.body);
+    const records = new TaskWorkflows(s.store);
+    await waitFor(() => records.execution('owner', retry.json().id).status === 'completed');
+    assert.equal(records.executions('owner').length, 1);
+    assert.equal(s.driver.calls, 1);
+  } finally {
+    await s.cleanup();
+  }
+});

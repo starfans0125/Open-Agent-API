@@ -238,12 +238,25 @@ export class TaskWorkflows<T extends { id: string }> {
     return execution;
   }
   noteTrigger(owner: string, key: string, revision: string, error?: string) {
-    const current = this.get(owner, key);
-    if (current.revision !== revision) return;
-    current.triggerStatus = { attemptedAt: Date.now(), ...(error ? { error } : {}) };
-    this.store
-      .prepare('UPDATE task_workflows SET payload=? WHERE owner=? AND id=? AND revision=?')
-      .run(JSON.stringify(current), owner, key, revision);
+    return !!this.store
+      .prepare(
+        `UPDATE task_workflows SET payload=json_set(payload,'$.triggerStatus',json(?))
+      WHERE owner=? AND id=? AND revision=?`,
+      )
+      .run(
+        JSON.stringify({ attemptedAt: Date.now(), ...(error ? { error } : {}) }),
+        owner,
+        key,
+        revision,
+      ).changes;
+  }
+  private createTriggered(value: Parameters<TaskWorkflows<T>['create']>[0]) {
+    if (!this.noteTrigger(value.owner, value.definition.id, value.revision))
+      throw new Fault('version_conflict', 'Workflow changed before trigger admission.', 409);
+    return this.create(value);
+  }
+  admitWebhook(value: Parameters<TaskWorkflows<T>['create']>[0]) {
+    return withSavepoint(this.store.db, () => this.createTriggered(value));
   }
   save(execution: WorkflowExecution<T>) {
     this.store
@@ -345,10 +358,9 @@ export class TaskWorkflows<T extends { id: string }> {
         return;
       }
       if (scheduled && this.hasActiveWorkflow(owner, definition.id)) return;
-      const execution = this.create(value);
+      const execution = this.createTriggered(value);
       this.store.prepare('INSERT INTO workflow_trigger_receipts VALUES(?,?,?)').run(...args);
       if (!scheduled) this.dropPending(owner, definition.id, event);
-      this.noteTrigger(owner, definition.id, value.revision);
       return execution;
     });
   }

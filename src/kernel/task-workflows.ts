@@ -210,12 +210,19 @@ export class WorkflowRunner {
       key,
       trigger.kind === 'interval' || trigger.kind === 'cron',
     );
-    if (!execution) return;
-    // Child execution must not start until both its queue row and receipt have committed.
-    if (this.tasks.size < 4) this.run(execution);
+    if (execution) this.startAccepted(execution);
   }
   launch(principal: Principal, record: WorkflowRecord, input: unknown, fileIds: string[]) {
-    const execution = this.records.create(this.admission(principal, record, input, fileIds));
+    return this.startAccepted(
+      this.records.create(this.admission(principal, record, input, fileIds)),
+    );
+  }
+  launchWebhook(record: WorkflowRecord, input: unknown) {
+    return this.startAccepted(
+      this.records.admitWebhook(this.admission(record.authority, record, input, [])),
+    );
+  }
+  private startAccepted(execution: WorkflowExecution) {
     if (this.tasks.size < 4) this.run(execution);
     return execution;
   }

@@ -250,8 +250,7 @@ export function registerTaskWorkflowRoutes(
       throw new Fault('scope_denied', 'Workflow inbound webhook trigger is disabled.', 403);
 
     try {
-      const execution = runner.launch(matched.authority, matched, payload, []);
-      runner.records.noteTrigger(matched.authority.owner, matched.definition.id, matched.revision);
+      const execution = runner.launchWebhook(matched, payload);
       return reply.code(202).send({
         id: execution.id,
         workflow_id: matched.definition.id,
