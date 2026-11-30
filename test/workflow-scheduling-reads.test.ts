@@ -86,3 +86,43 @@ test('a scheduled slot remains available after overlap and keeps its receipt aft
     db.close();
   }
 });
+
+test('recovery selects only available slots, prioritizes cancellations, and skips busy IDs past the old window', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    let query = '';
+    const records = new TaskWorkflows({
+      db,
+      prepare(sql) {
+        query = sql;
+        return db.prepare(sql);
+      },
+    });
+    const insert = db.prepare('INSERT INTO workflow_executions VALUES(?,?,?,?,?,?)');
+    const busy = new Set<string>();
+    for (let i = 0; i < 201; i++) {
+      const id = 'busy' + i;
+      busy.add(id);
+      insert.run(id, 'tenant' + i, 'subject', 'running', '{}', i);
+    }
+    insert.run('queued', 'tenant', 'subject', 'queued', '{}', 300);
+    insert.run('cancel', 'tenant', 'subject', 'cancelling', '{}', 400);
+    insert.run('done', 'tenant', 'subject', 'completed', '{}', 0);
+    const select = (limit: number) =>
+      records.dispatchCandidates(limit, (id) => busy.has(id)).map((r) => r.id);
+    assert.deepEqual(select(1), ['cancel']);
+    assert.deepEqual(select(2), ['cancel', 'queued']);
+    const plan = db
+      .prepare('EXPLAIN QUERY PLAN ' + query)
+      .all()
+      .map((r) => r.detail)
+      .join(' ');
+    assert.match(plan, /workflow_dispatch_order/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+    query = '';
+    assert.deepEqual(select(0), []);
+    assert.equal(query, '');
+  } finally {
+    db.close();
+  }
+});

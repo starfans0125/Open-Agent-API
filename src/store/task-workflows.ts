@@ -115,6 +115,8 @@ export class TaskWorkflows<T extends { id: string }> {
       CREATE INDEX IF NOT EXISTS workflow_execution_owner ON workflow_executions(owner,subject,created_at DESC);
       CREATE TABLE IF NOT EXISTS workflow_trigger_receipts(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
       CREATE TABLE IF NOT EXISTS workflow_pending_events(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,revision TEXT NOT NULL,input TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
+      CREATE INDEX IF NOT EXISTS workflow_dispatch_order ON workflow_executions((status='cancelling') DESC,created_at,id,owner)
+        WHERE status IN ${activeStates};
       CREATE INDEX IF NOT EXISTS workflow_active_definition ON workflow_executions(owner,json_extract(payload,'$.definition.id'))
         WHERE status IN ${activeStates} AND json_valid(payload);
       CREATE INDEX IF NOT EXISTS workflow_active_owner ON workflow_executions(owner,status);
@@ -266,13 +268,22 @@ export class TaskWorkflows<T extends { id: string }> {
       .all(...values, filters.limit ?? 200)
       .map((row) => JSON.parse(String(row.payload)) as WorkflowExecution<T>);
   }
-  activeExecutions(owner?: string): WorkflowExecution<T>[] {
-    return this.store
+  dispatchCandidates(limit: number, unavailable: (id: string) => boolean) {
+    const candidates: Array<{ owner: string; id: string }> = [];
+    if (limit <= 0) return candidates;
+    const rows = this.store
       .prepare(
-        `SELECT payload FROM workflow_executions WHERE ${owner ? 'owner=?' : '1=1'} AND status IN ('queued','running','cancelling') ORDER BY (status='cancelling') DESC,created_at ASC,id ASC LIMIT 200`,
+        `SELECT owner,id FROM workflow_executions WHERE status IN ${activeStates}
+      ORDER BY (status='cancelling') DESC,created_at,id`,
       )
-      .all(...(owner ? [owner] : []))
-      .map((row) => JSON.parse(String(row.payload)) as WorkflowExecution<T>);
+      .iterate();
+    for (const row of rows) {
+      const id = String(row.id);
+      if (unavailable(id)) continue;
+      candidates.push({ owner: String(row.owner), id });
+      if (candidates.length === limit) break;
+    }
+    return candidates;
   }
   stages(execution: WorkflowExecution<T>): WorkflowStage[] {
     const nodes = Object.entries(execution.nodes).slice(0, 64);

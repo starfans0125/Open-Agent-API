@@ -168,10 +168,11 @@ export class WorkflowRunner {
         }
       }
     }
-    for (const execution of this.records.activeExecutions()) {
-      if (this.tasks.size >= 4) break;
-      if (!this.tasks.has(execution.id) && !this.retrying.has(execution.id)) this.run(execution);
-    }
+    const candidates = this.records.dispatchCandidates(
+      4 - this.tasks.size,
+      (id) => this.tasks.has(id) || this.retrying.has(id),
+    );
+    for (const { owner, id } of candidates) this.run(this.records.execution(owner, id));
   }
   private admission(
     principal: Principal,
