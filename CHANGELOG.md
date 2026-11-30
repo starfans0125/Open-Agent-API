@@ -4,6 +4,15 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+## 0.0.76 (2026-12-01)
+
+- Workflow history applies caller scope before its 200-record window. The API accepts optional `workflow_id`, `status` and `limit` filters.
+- The scheduler reads timing fields in pages of 64 and opens a workflow definition only when its slot is due and available. Invalid stored schedules report their own errors while other work can continue.
+- Scheduled admissions check overlap and record their slot in one transaction. Recovery loads checkpoints for available execution slots and prioritizes cancellations.
+- Inbound webhooks look up token digests by workflow ID. Trigger status and the accepted execution commit together before a child can start, so a failed status write can be retried safely.
+- Workflow stages and completion events build bounded output previews and preserve whole Unicode characters at the cutoff.
+- OAA source reads enforce the UTF-8 size limit while retaining compatibility with legacy sources. Both showcase pages also have a lighter sticky header.
+
 ## 0.0.75 (2026-11-28)
 
 - Streamed SSE data is metered by decoded content rather than transport frames. HTTP error diagnostics read only a bounded prefix and release unused response bodies without waiting for cleanup.
