@@ -214,10 +214,18 @@ export class TaskWorkflows<T extends { id: string }> {
     if (!row) throw new Fault('scope_denied', 'Workflow execution not available.', 403);
     return JSON.parse(String(row.payload)) as WorkflowExecution<T>;
   }
-  executions(owner?: string, active = false): WorkflowExecution<T>[] {
+  executions(owner: string, subject?: string): WorkflowExecution<T>[] {
     return this.store
       .prepare(
-        `SELECT payload FROM workflow_executions WHERE ${owner ? 'owner=?' : '1=1'}${active ? " AND status IN ('queued','running','cancelling') ORDER BY (status='cancelling') DESC,created_at ASC,id ASC" : ' ORDER BY created_at DESC,id DESC'} LIMIT 200`,
+        `SELECT payload FROM workflow_executions WHERE owner=?${subject !== undefined ? ' AND subject=?' : ''} ORDER BY created_at DESC,id DESC LIMIT 200`,
+      )
+      .all(owner, ...(subject !== undefined ? [subject] : []))
+      .map((row) => JSON.parse(String(row.payload)) as WorkflowExecution<T>);
+  }
+  activeExecutions(owner?: string): WorkflowExecution<T>[] {
+    return this.store
+      .prepare(
+        `SELECT payload FROM workflow_executions WHERE ${owner ? 'owner=?' : '1=1'} AND status IN ('queued','running','cancelling') ORDER BY (status='cancelling') DESC,created_at ASC,id ASC LIMIT 200`,
       )
       .all(...(owner ? [owner] : []))
       .map((row) => JSON.parse(String(row.payload)) as WorkflowExecution<T>);

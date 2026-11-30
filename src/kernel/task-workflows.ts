@@ -150,7 +150,7 @@ export class WorkflowRunner {
       try {
         if (
           this.records
-            .executions(record.authority.owner, true)
+            .activeExecutions(record.authority.owner)
             .some((e) => e.definition.id === record.definition.id)
         )
           continue;
@@ -168,7 +168,7 @@ export class WorkflowRunner {
         }
       }
     }
-    for (const execution of this.records.executions(undefined, true)) {
+    for (const execution of this.records.activeExecutions()) {
       if (this.tasks.size >= 4) break;
       if (!this.tasks.has(execution.id) && !this.retrying.has(execution.id)) this.run(execution);
     }

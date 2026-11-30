@@ -1,3 +1,4 @@
+import { isOwnerWide, principalSubject } from '../core/contracts.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -362,13 +363,18 @@ export function registerTaskWorkflowRoutes(
   app.get('/v1/workflow-runs', async (req) => {
     auth.require(req.principal, 'read');
     return {
-      data: runner.records.executions(req.principal.owner).flatMap((execution) => {
-        try {
-          return [runner.visible(req.principal, execution)];
-        } catch {
-          return [];
-        }
-      }),
+      data: runner.records
+        .executions(
+          req.principal.owner,
+          isOwnerWide(req.principal) ? undefined : principalSubject(req.principal),
+        )
+        .flatMap((execution) => {
+          try {
+            return [runner.visible(req.principal, execution)];
+          } catch {
+            return [];
+          }
+        }),
     };
   });
   app.get('/v1/workflow-runs/:id', async (req) => {
