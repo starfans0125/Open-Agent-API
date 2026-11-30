@@ -229,28 +229,17 @@ export function registerTaskWorkflowRoutes(
     }
 
     const givenDigest = Buffer.from(sha(rawToken), 'hex');
-    const candidates = runner.records
-      .list()
-      .filter(
-        (r) =>
-          r.definition.id === workflowId &&
-          r.definition.trigger.kind === 'webhook' &&
-          typeof r.definition.trigger.secretHash === 'string',
-      );
-    let matched: (typeof candidates)[number] | undefined;
-    if (!candidates.length) {
-      timingSafeEqual(givenDigest, DUMMY_DIGEST);
-    } else {
-      for (const candidate of candidates) {
-        const trigger = candidate.definition.trigger;
-        if (trigger.kind !== 'webhook' || !trigger.secretHash) continue;
-        const expected = Buffer.from(trigger.secretHash, 'hex');
-        if (expected.length === givenDigest.length && timingSafeEqual(givenDigest, expected)) {
-          matched = candidate;
-        }
-      }
+    let candidate: { owner: string; revision: string } | undefined;
+    let compared = false;
+    for (const row of runner.records.webhookCandidates(workflowId)) {
+      const expected = Buffer.from(row.digest, 'hex');
+      if (expected.length !== givenDigest.length) continue;
+      compared = true;
+      if (timingSafeEqual(givenDigest, expected)) candidate = row;
     }
-    if (!matched) {
+    if (!compared) timingSafeEqual(givenDigest, DUMMY_DIGEST);
+    const matched = candidate && runner.records.find(candidate.owner, workflowId);
+    if (!matched || matched.revision !== candidate?.revision) {
       if (!hitBucket(`fail:${ip}`, WEBHOOK_AUTH_FAIL_LIMIT))
         throw new Fault('rate_limited', 'Too many failed webhook authentication attempts.', 429);
       throw new Fault('unauthorized', 'Invalid workflow webhook token.', 401);

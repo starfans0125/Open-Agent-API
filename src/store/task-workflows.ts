@@ -10,6 +10,9 @@ import {
 } from './workflow-events.js';
 
 const activeStates = "('queued','running','cancelling')";
+const webhookHash = "json_extract(payload,'$.definition.trigger.secretHash')";
+const webhook = `json_valid(payload) AND json_extract(payload,'$.definition.trigger.kind')='webhook'
+  AND json_type(payload,'$.definition.trigger.secretHash')='text'`;
 const scheduled = `json_valid(payload) AND json_extract(payload,'$.archivedAt') IS NULL
   AND json_extract(payload,'$.definition.enabled')=1 AND json_extract(payload,'$.definition.trigger.kind') IN ('interval','cron')`;
 
@@ -110,6 +113,7 @@ export class TaskWorkflows<T extends { id: string }> {
   constructor(private readonly store: Database) {
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS task_workflows(owner TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(owner,id));
+      CREATE INDEX IF NOT EXISTS workflow_webhook_lookup ON task_workflows(id,owner,revision,${webhookHash}) WHERE ${webhook};
       CREATE INDEX IF NOT EXISTS workflow_schedules ON task_workflows(owner,id) WHERE ${scheduled};
       CREATE TABLE IF NOT EXISTS workflow_executions(id TEXT PRIMARY KEY,owner TEXT NOT NULL,subject TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS workflow_execution_owner ON workflow_executions(owner,subject,created_at DESC);
@@ -124,11 +128,24 @@ export class TaskWorkflows<T extends { id: string }> {
     installWorkflowInputClaims(store.db);
     enableWorkflowEvents(store.db);
   }
-  list(owner?: string): WorkflowRecord<T>[] {
+  list(owner: string): WorkflowRecord<T>[] {
     return this.store
-      .prepare(`SELECT payload FROM task_workflows${owner ? ' WHERE owner=?' : ''}`)
-      .all(...(owner ? [owner] : []))
+      .prepare('SELECT payload FROM task_workflows WHERE owner=?')
+      .all(owner)
       .map((row) => JSON.parse(String(row.payload)) as WorkflowRecord<T>);
+  }
+  *webhookCandidates(id: string) {
+    const rows = this.store
+      .prepare(
+        `SELECT owner,revision,${webhookHash} AS digest FROM task_workflows WHERE id=? AND ${webhook}`,
+      )
+      .iterate(id);
+    for (const row of rows)
+      yield {
+        owner: String(row.owner),
+        revision: String(row.revision),
+        digest: String(row.digest),
+      };
   }
   schedules(): WorkflowRecord<T>[] {
     return this.store

@@ -126,3 +126,45 @@ test('recovery selects only available slots, prioritizes cancellations, and skip
     db.close();
   }
 });
+
+test('webhook lookup reads only token digests for the requested workflow across owners', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    let query = '';
+    const records = new TaskWorkflows<{
+      id: string;
+      enabled: boolean;
+      trigger: { kind: string; secretHash: string };
+    }>({
+      db,
+      prepare(sql) {
+        query = sql;
+        return db.prepare(sql);
+      },
+    });
+    const put = (owner: string, id: string, kind: string) =>
+      records.put(
+        owner,
+        { id, trigger: { kind, secretHash: owner }, enabled: false },
+        { ...principal, owner },
+        'new',
+      );
+    put('alice', 'shared', 'webhook');
+    put('bob', 'shared', 'webhook');
+    put('carol', 'shared', 'manual');
+    put('alice', 'other', 'webhook');
+    const result = [...records.webhookCandidates('shared')];
+    assert.deepEqual(result.map((r) => r.owner).sort(), ['alice', 'bob']);
+    assert.ok(result.every((r) => r.digest === r.owner && !('definition' in r)));
+    assert.match(
+      db
+        .prepare('EXPLAIN QUERY PLAN ' + query)
+        .all('shared')
+        .map((r) => r.detail)
+        .join(' '),
+      /SEARCH .*workflow_webhook_lookup/,
+    );
+  } finally {
+    db.close();
+  }
+});
