@@ -75,25 +75,7 @@
     }
   }
 
-  // ── 2. Sticky header elevation & hairline scroll progress ──────────────────
-  const head = doc.querySelector('.site-head');
-  const progressBar = doc.querySelector('[data-scroll-progress]');
-  if (head || progressBar) {
-    const onScroll = () => {
-      const y = window.scrollY;
-      if (head) head.classList.toggle('is-scrolled', y > 10);
-      if (progressBar) {
-        const max = doc.documentElement.scrollHeight - window.innerHeight;
-        const ratio = max > 0 ? Math.min(1, Math.max(0, y / max)) : 0;
-        progressBar.style.transform = `scaleX(${ratio.toFixed(4)})`;
-      }
-    };
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onScroll, { passive: true });
-  }
-
-  // ── 3. Hero multi-stage: Console Overview <-> Onboarding Video <-> Workbench Video ──
+  // ── 2. Hero multi-stage: Console Overview <-> Onboarding Video <-> Workbench Video ──
   doc.querySelectorAll('[data-hero-stage]').forEach((stage) => {
     const modeBtns = [...stage.querySelectorAll('[data-stage-mode]')];
     const panes = [...stage.querySelectorAll('[data-stage-pane]')];
@@ -195,7 +177,7 @@
     });
   });
 
-  // ── 4. Clipboard helper & copy buttons ─────────────────────────────────────
+  // ── 3. Clipboard helper & copy buttons ─────────────────────────────────────
   const copyText = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -262,7 +244,7 @@
     });
   });
 
-  // ── 5. Multi-protocol code sandbox tabs ────────────────────────────────────
+  // ── 4. Multi-protocol code sandbox tabs ────────────────────────────────────
   doc.querySelectorAll('[data-code-sandbox]').forEach((sandbox) => {
     const tabs = [...sandbox.querySelectorAll('[role="tab"]')];
     const panels = [...sandbox.querySelectorAll('[data-code-panel]')];
@@ -304,7 +286,7 @@
     });
   });
 
-  // ── 6. Interactive Human-in-the-Loop approval demo ─────────────────────────
+  // ── 5. Interactive Human-in-the-Loop approval demo ─────────────────────────
   doc.querySelectorAll('[data-hitl-demo]').forEach((demo) => {
     const badge = demo.querySelector('[data-hitl-badge]');
     const badgeText = demo.querySelector('[data-hitl-badge-text]');
@@ -397,7 +379,7 @@
     resetBtn.addEventListener('click', () => setState('awaiting'));
   });
 
-  // ── 7. Interactive capability matrix filter (#agents) ──────────────────────
+  // ── 6. Interactive capability matrix filter (#agents) ──────────────────────
   doc.querySelectorAll('[data-matrix-section]').forEach((sec) => {
     const filterBtns = [...sec.querySelectorAll('[data-cap-filter]')];
     const items = [...sec.querySelectorAll('[data-caps]')];
@@ -436,7 +418,7 @@
     });
   });
 
-  // ── 8. Screenshot glassmorphic lightbox zoom ───────────────────────────────
+  // ── 7. Screenshot glassmorphic lightbox zoom ───────────────────────────────
   const lightbox = doc.querySelector('[data-lightbox]');
   if (lightbox && typeof lightbox.showModal === 'function') {
     const lbImg = lightbox.querySelector('[data-lightbox-img]');
@@ -471,7 +453,7 @@
     });
   }
 
-  // ── 9. Subtle cursor-tracking Tide spotlight on cards ──────────────────────
+  // ── 8. Subtle cursor-tracking Tide spotlight on cards ──────────────────────
   if (!reducedMotion) {
     doc.querySelectorAll('.install-card, .cap-card').forEach((card) => {
       card.addEventListener(
@@ -486,7 +468,7 @@
     });
   }
 
-  // ── 10. Subtle staggered scroll reveal ─────────────────────────────────────
+  // ── 9. Subtle staggered scroll reveal ─────────────────────────────────────
   const reveals = [...doc.querySelectorAll('[data-reveal]')];
   if (reveals.length) {
     if (reducedMotion || !('IntersectionObserver' in window)) {

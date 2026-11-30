@@ -675,6 +675,8 @@ pre {
   position: sticky;
   top: 0;
   z-index: 20;
+}
+.docs-head {
   border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
   background: color-mix(in srgb, var(--paper) 84%, transparent);
   backdrop-filter: saturate(140%) blur(14px);
@@ -684,21 +686,19 @@ pre {
     border-color var(--dur-smooth) var(--ease),
     box-shadow var(--dur-smooth) var(--ease);
 }
-.site-head.is-scrolled {
-  border-bottom-color: var(--border);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
+.showcase-head .head-inner {
+  max-width: 1264px;
 }
-.scroll-progress {
+.showcase-head::before {
+  content: '';
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  background: linear-gradient(90deg, var(--tide-deep), var(--tide));
-  transform: scaleX(0);
-  transform-origin: left center;
+  inset: 0 0 -20px;
+  z-index: -1;
   pointer-events: none;
-  opacity: 0.88;
+  background: color-mix(in srgb, var(--paper) 72%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  mask-image: linear-gradient(#000 calc(100% - 36px), transparent);
 }
 .head-inner {
   display: flex;
@@ -2675,6 +2675,10 @@ figcaption {
     flex-wrap: wrap;
     margin-left: calc(var(--s-2) * -1);
   }
+  .showcase-head .head-nav {
+    justify-content: flex-end;
+    margin-inline-start: auto;
+  }
   .head-nav a {
     white-space: nowrap;
   }
@@ -2699,5 +2703,13 @@ figcaption {
   .actions .btn,
   .actions .btn-surface {
     flex: 1 1 auto;
+  }
+}
+@media (max-width: 360px) {
+  .showcase-head .head-nav {
+    column-gap: 2px;
+  }
+  .showcase-head .head-nav a {
+    padding-inline: 6px;
   }
 }
