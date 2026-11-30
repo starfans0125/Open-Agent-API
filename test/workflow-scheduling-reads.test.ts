@@ -44,3 +44,45 @@ test('scheduled workflow lookup follows enabled definitions as they are edited a
     db.close();
   }
 });
+
+test('a scheduled slot remains available after overlap and keeps its receipt after completion', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    let query = '';
+    const records = new TaskWorkflows({
+      db,
+      prepare(sql) {
+        query = sql;
+        return db.prepare(sql);
+      },
+    });
+    const rec = records.put('owner', { id: 'report' }, principal, 'new');
+    const input = {
+      owner: 'owner',
+      subject: 'caller',
+      definition: rec.definition,
+      revision: rec.revision,
+      authority: principal,
+      input: {},
+      fileIds: [],
+    };
+    const first = records.admitTrigger(input, 'slot-one', true)!;
+    assert.ok(records.hasActiveWorkflow('owner', 'report'));
+    assert.match(
+      db
+        .prepare('EXPLAIN QUERY PLAN ' + query)
+        .all('owner', 'report')
+        .map((r) => r.detail)
+        .join(' '),
+      /workflow_active_definition/,
+    );
+    assert.equal(records.admitTrigger(input, 'slot-two', true), undefined);
+    assert.equal(records.hasReceipt('owner', 'report', 'slot-two'), false);
+    records.save({ ...first, status: 'completed' });
+    assert.equal(records.admitTrigger(input, 'slot-one', true), undefined);
+    assert.ok(records.admitTrigger(input, 'slot-two', true));
+    assert.equal(records.executions('owner').length, 2);
+  } finally {
+    db.close();
+  }
+});

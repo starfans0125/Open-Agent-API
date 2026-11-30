@@ -9,6 +9,7 @@ import {
   type WorkflowEventKey,
 } from './workflow-events.js';
 
+const activeStates = "('queued','running','cancelling')";
 const scheduled = `json_valid(payload) AND json_extract(payload,'$.archivedAt') IS NULL
   AND json_extract(payload,'$.definition.enabled')=1 AND json_extract(payload,'$.definition.trigger.kind') IN ('interval','cron')`;
 
@@ -114,6 +115,8 @@ export class TaskWorkflows<T extends { id: string }> {
       CREATE INDEX IF NOT EXISTS workflow_execution_owner ON workflow_executions(owner,subject,created_at DESC);
       CREATE TABLE IF NOT EXISTS workflow_trigger_receipts(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
       CREATE TABLE IF NOT EXISTS workflow_pending_events(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,revision TEXT NOT NULL,input TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
+      CREATE INDEX IF NOT EXISTS workflow_active_definition ON workflow_executions(owner,json_extract(payload,'$.definition.id'))
+        WHERE status IN ${activeStates} AND json_valid(payload);
       CREATE INDEX IF NOT EXISTS workflow_active_owner ON workflow_executions(owner,status);
     `);
     installWorkflowInputClaims(store.db);
@@ -292,23 +295,31 @@ export class TaskWorkflows<T extends { id: string }> {
       };
     });
   }
-  admitTrigger(value: Parameters<TaskWorkflows<T>['create']>[0], event: string) {
+  hasReceipt(owner: string, workflow: string, event: string) {
+    return !!this.store
+      .prepare('SELECT 1 FROM workflow_trigger_receipts WHERE owner=? AND workflow=? AND event=?')
+      .get(owner, workflow, event);
+  }
+  hasActiveWorkflow(owner: string, workflow: string) {
+    return !!this.store
+      .prepare(
+        `SELECT 1 FROM workflow_executions WHERE owner=? AND status IN ${activeStates}
+      AND json_valid(payload) AND json_extract(payload,'$.definition.id')=? LIMIT 1`,
+      )
+      .get(owner, workflow);
+  }
+  admitTrigger(value: Parameters<TaskWorkflows<T>['create']>[0], event: string, scheduled = false) {
     const { owner, definition } = value;
     const args = [owner, definition.id, event];
     return withSavepoint(this.store.db, () => {
-      if (
-        this.store
-          .prepare(
-            'SELECT 1 FROM workflow_trigger_receipts WHERE owner=? AND workflow=? AND event=?',
-          )
-          .get(...args)
-      ) {
-        this.dropPending(owner, definition.id, event);
+      if (this.hasReceipt(owner, definition.id, event)) {
+        if (!scheduled) this.dropPending(owner, definition.id, event);
         return;
       }
+      if (scheduled && this.hasActiveWorkflow(owner, definition.id)) return;
       const execution = this.create(value);
       this.store.prepare('INSERT INTO workflow_trigger_receipts VALUES(?,?,?)').run(...args);
-      this.dropPending(owner, definition.id, event);
+      if (!scheduled) this.dropPending(owner, definition.id, event);
       this.noteTrigger(owner, definition.id, value.revision);
       return execution;
     });

@@ -147,10 +147,11 @@ export class WorkflowRunner {
         receiptKey = `cron:${record.revision}:${slot}`;
       }
       try {
+        const owner = record.authority.owner,
+          workflow = record.definition.id;
         if (
-          this.records
-            .activeExecutions(record.authority.owner)
-            .some((e) => e.definition.id === record.definition.id)
+          this.records.hasReceipt(owner, workflow, receiptKey) ||
+          this.records.hasActiveWorkflow(owner, workflow)
         )
           continue;
         this.trigger(record, trigger.input, receiptKey);
@@ -203,7 +204,11 @@ export class WorkflowRunner {
       if (subject !== value.subject && !isOwnerWide(value.authority))
         throw new Fault('scope_denied', 'The source event is no longer visible.', 403);
     }
-    const execution = this.records.admitTrigger(value, key);
+    const execution = this.records.admitTrigger(
+      value,
+      key,
+      trigger.kind === 'interval' || trigger.kind === 'cron',
+    );
     if (!execution) return;
     // Child execution must not start until both its queue row and receipt have committed.
     if (this.tasks.size < 4) this.run(execution);
