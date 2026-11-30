@@ -291,9 +291,19 @@ test('cron parser validates 5-field expressions, evaluates IANA timezones across
     );
     assert.equal(published.statusCode, 200, published.body);
 
+    // A legacy schedule with a timezone unavailable on this host must not stop its neighbors.
+    const valid = runner.records.get('owner', 'morning-brief');
+    for (const [id, trigger] of [
+      ['a-old-zone', { kind: 'cron', expression: '* * * * *', timezone: 'Invalid/Old', input: {} }],
+      ['a-old-interval', { kind: 'interval', minutes: 0, input: {} }],
+    ] as const) {
+      runner.records.put('owner', { ...valid.definition, id, trigger }, valid.authority, 'new');
+    }
     // Non-matching minute after missed historical windows -> 0 catch-up bursts
     runner.tick(Date.parse('2026-11-18T01:31:00Z'));
     assert.equal(runner.records.executions('owner').length, 0);
+    for (const id of ['a-old-zone', 'a-old-interval'])
+      assert.equal(runner.records.get('owner', id).triggerStatus?.error, 'invalid_request');
 
     // Matching minute triggers once even when ticked multiple times within the same minute
     runner.tick(Date.parse('2026-11-18T01:30:05Z'));

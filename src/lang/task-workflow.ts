@@ -4,6 +4,8 @@ import { publishedGraphSchema } from './graph-schema.js';
 import { parseCron, validateTimeZone } from './cron.js';
 import { Fault } from '../core/util.js';
 
+export const intervalMinutes = z.number().int().min(1).max(10080);
+
 export const taskWorkflowSchema = z
   .object({
     id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/),
@@ -21,7 +23,7 @@ export const taskWorkflowSchema = z
         z
           .object({
             kind: z.literal('interval'),
-            minutes: z.number().int().min(1).max(10080),
+            minutes: intervalMinutes,
             input: z.unknown().default({}),
           })
           .strict(),

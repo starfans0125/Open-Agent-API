@@ -9,7 +9,12 @@ import {
   type WorkflowExecution as Execution,
   type WorkflowRecord as StoredWorkflow,
 } from '../store/task-workflows.js';
-import { validateTaskWorkflow, workflowAgents, type TaskWorkflow } from '../lang/task-workflow.js';
+import {
+  intervalMinutes,
+  validateTaskWorkflow,
+  workflowAgents,
+  type TaskWorkflow,
+} from '../lang/task-workflow.js';
 import { cronMatchesMinute, cronMinuteSlot } from '../lang/cron.js';
 import { executeGraph, projectGraphOutput } from '../lang/graph.js';
 import { invocationSchema } from './invocation.js';
@@ -135,19 +140,21 @@ export class WorkflowRunner {
       }
     }
     for (const record of this.records.schedules()) {
-      const trigger = record.definition.trigger;
-      if (trigger.kind !== 'interval' && trigger.kind !== 'cron') continue;
-      let receiptKey: string;
-      if (trigger.kind === 'interval') {
-        const slot = Math.floor(now / (trigger.minutes * 60000));
-        receiptKey = `time:${record.revision}:${slot}`;
-      } else {
-        const slot = cronMinuteSlot(now);
-        if (!cronMatchesMinute(trigger.expression, trigger.timezone ?? 'UTC', slot * 60000))
-          continue;
-        receiptKey = `cron:${record.revision}:${slot}`;
-      }
       try {
+        const trigger = record.definition.trigger;
+        if (trigger.kind !== 'interval' && trigger.kind !== 'cron') continue;
+        let receiptKey: string;
+        if (trigger.kind === 'interval') {
+          if (!intervalMinutes.safeParse(trigger.minutes).success)
+            throw new Fault('invalid_request', 'Invalid stored workflow interval.');
+          const slot = Math.floor(now / (trigger.minutes * 60000));
+          receiptKey = `time:${record.revision}:${slot}`;
+        } else {
+          const slot = cronMinuteSlot(now);
+          if (!cronMatchesMinute(trigger.expression, trigger.timezone ?? 'UTC', slot * 60000))
+            continue;
+          receiptKey = `cron:${record.revision}:${slot}`;
+        }
         const owner = record.authority.owner,
           workflow = record.definition.id;
         if (
