@@ -139,38 +139,37 @@ export class WorkflowRunner {
         this.retryLater();
       }
     }
-    for (const record of this.records.schedules()) {
+    for (const schedule of this.records.schedules()) {
+      const { owner, id, revision } = schedule;
       try {
-        const trigger = record.definition.trigger;
-        if (trigger.kind !== 'interval' && trigger.kind !== 'cron') continue;
         let receiptKey: string;
-        if (trigger.kind === 'interval') {
-          if (!intervalMinutes.safeParse(trigger.minutes).success)
+        if (schedule.kind === 'interval') {
+          const minutes = intervalMinutes.safeParse(schedule.minutes);
+          if (!minutes.success)
             throw new Fault('invalid_request', 'Invalid stored workflow interval.');
-          const slot = Math.floor(now / (trigger.minutes * 60000));
-          receiptKey = `time:${record.revision}:${slot}`;
+          receiptKey = `time:${revision}:${Math.floor(now / (minutes.data * 60000))}`;
         } else {
-          const slot = cronMinuteSlot(now);
-          if (!cronMatchesMinute(trigger.expression, trigger.timezone ?? 'UTC', slot * 60000))
-            continue;
-          receiptKey = `cron:${record.revision}:${slot}`;
+          if (
+            typeof schedule.expression !== 'string' ||
+            (schedule.timezone != null && typeof schedule.timezone !== 'string')
+          )
+            throw new Fault('invalid_request', 'Invalid stored workflow cron schedule.');
+          if (!cronMatchesMinute(schedule.expression, schedule.timezone ?? 'UTC', now)) continue;
+          receiptKey = `cron:${revision}:${cronMinuteSlot(now)}`;
         }
-        const owner = record.authority.owner,
-          workflow = record.definition.id;
         if (
-          this.records.hasReceipt(owner, workflow, receiptKey) ||
-          this.records.hasActiveWorkflow(owner, workflow)
+          this.records.hasReceipt(owner, id, receiptKey) ||
+          this.records.hasActiveWorkflow(owner, id)
         )
           continue;
-        this.trigger(record, trigger.input, receiptKey);
+        const record = this.records.find(owner, id);
+        if (record?.revision !== revision) continue;
+        const trigger = record.definition.trigger;
+        if (trigger.kind === 'interval' || trigger.kind === 'cron')
+          this.trigger(record, trigger.input, receiptKey);
       } catch (error) {
         try {
-          this.records.noteTrigger(
-            record.authority.owner,
-            record.definition.id,
-            record.revision,
-            faultOf(error).code,
-          );
+          this.records.noteTrigger(owner, id, revision, faultOf(error).code);
         } catch {
           /* A failed status update cannot widen the stored grant. */
         }

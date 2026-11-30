@@ -22,7 +22,7 @@ test('scheduled workflow lookup follows enabled definitions as they are edited a
     put('off', 'cron', false);
     put('other', 'event', true);
     const manual = put('manual', 'manual', true);
-    const scheduled = () => records.schedules().map((r) => r.definition.id);
+    const scheduled = () => [...records.schedules()].map((r) => r.id);
     assert.deepEqual(scheduled(), ['cron', 'interval']);
     assert.match(
       db
@@ -30,7 +30,7 @@ test('scheduled workflow lookup follows enabled definitions as they are edited a
         .all()
         .map((r) => r.detail)
         .join(' '),
-      /USING INDEX workflow_schedules/,
+      /USING (?:COVERING )?INDEX workflow_schedule_clock/,
     );
     records.archive('owner', 'interval', interval.revision, true, interval.definition);
     records.put(
@@ -40,6 +40,11 @@ test('scheduled workflow lookup follows enabled definitions as they are edited a
       manual.revision,
     );
     assert.deepEqual(scheduled(), ['cron', 'manual']);
+    for (let i = 0; i < 130; i++) put('timer-' + i, 'interval', true);
+    const ids = scheduled();
+    assert.equal(ids.length, 132);
+    assert.deepEqual(ids, [...new Set(ids)].sort());
+    assert.match(query, /\(owner,id\)>\(\?,\?\)/);
   } finally {
     db.close();
   }

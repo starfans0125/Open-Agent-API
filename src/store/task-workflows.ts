@@ -13,6 +13,10 @@ const activeStates = "('queued','running','cancelling')";
 const webhookHash = "json_extract(payload,'$.definition.trigger.secretHash')";
 const webhook = `json_valid(payload) AND json_extract(payload,'$.definition.trigger.kind')='webhook'
   AND json_type(payload,'$.definition.trigger.secretHash')='text'`;
+const scheduleFields = ['kind', 'minutes', 'expression', 'timezone'].map((name) => ({
+  name,
+  sql: `json_extract(payload,'$.definition.trigger.${name}')`,
+}));
 const scheduled = `json_valid(payload) AND json_extract(payload,'$.archivedAt') IS NULL
   AND json_extract(payload,'$.definition.enabled')=1 AND json_extract(payload,'$.definition.trigger.kind') IN ('interval','cron')`;
 
@@ -114,7 +118,8 @@ export class TaskWorkflows<T extends { id: string }> {
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS task_workflows(owner TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(owner,id));
       CREATE INDEX IF NOT EXISTS workflow_webhook_lookup ON task_workflows(id,owner,revision,${webhookHash}) WHERE ${webhook};
-      CREATE INDEX IF NOT EXISTS workflow_schedules ON task_workflows(owner,id) WHERE ${scheduled};
+      CREATE INDEX IF NOT EXISTS workflow_schedule_clock ON task_workflows(owner,id,revision,${scheduleFields.map((f) => f.sql).join(',')}) WHERE ${scheduled};
+      DROP INDEX IF EXISTS workflow_schedules;
       CREATE TABLE IF NOT EXISTS workflow_executions(id TEXT PRIMARY KEY,owner TEXT NOT NULL,subject TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS workflow_execution_owner ON workflow_executions(owner,subject,created_at DESC);
       CREATE TABLE IF NOT EXISTS workflow_trigger_receipts(owner TEXT NOT NULL,workflow TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(owner,workflow,event));
@@ -147,11 +152,33 @@ export class TaskWorkflows<T extends { id: string }> {
         digest: String(row.digest),
       };
   }
-  schedules(): WorkflowRecord<T>[] {
-    return this.store
-      .prepare(`SELECT payload FROM task_workflows WHERE ${scheduled} ORDER BY owner,id`)
-      .all()
-      .map((row) => JSON.parse(String(row.payload)) as WorkflowRecord<T>);
+  *schedules() {
+    // Finish each statement before admission can write on the same connection.
+    const fields = scheduleFields.map((f) => f.sql + ' AS ' + f.name).join(',');
+    let after: [string, string] | undefined;
+    for (;;) {
+      const rows = this.store
+        .prepare(
+          `SELECT owner,id,revision,${fields} FROM task_workflows
+        WHERE ${scheduled}${after ? ' AND (owner,id)>(?,?)' : ''} ORDER BY owner,id LIMIT 64`,
+        )
+        .all(...(after ?? []));
+      for (const row of rows) {
+        const owner = String(row.owner),
+          id = String(row.id);
+        after = [owner, id];
+        yield {
+          owner,
+          id,
+          revision: String(row.revision),
+          kind: row.kind,
+          minutes: row.minutes,
+          expression: row.expression,
+          timezone: row.timezone,
+        };
+      }
+      if (rows.length < 64) return;
+    }
   }
   get(owner: string, key: string): WorkflowRecord<T> {
     const record = this.find(owner, key);
