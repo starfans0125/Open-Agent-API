@@ -69,6 +69,8 @@ In the **Workflows** view, you can chain multiple agents into repeatable pipelin
 
 Each execution runs up to 4 parallel stages and 64 expanded agent calls, surfaces child approval gates directly inside the workflow inspector, and supports clean archiving (`/archive`) and restoration (`/restore`).
 
+Use `GET /v1/workflow-runs?workflow_id=report-review&status=blocked&limit=20` to find recent executions that need attention. Each filter is optional. The default limit is 200 and the accepted range is 1–200.
+
 History cleanup keeps the stages and file inputs of queued, running, cancelling and blocked workflows. Once the execution is terminal, the usual retention cutoff applies.
 
 ---

@@ -1,3 +1,4 @@
+import { WORKFLOW_STATUSES } from '../store/task-workflows.js';
 // 网关的 OpenAPI 描述（静态文档，由 /openapi.json 提供）。
 import { GATEWAY_VERSION } from './endpoints.js';
 import { WEBHOOK_OPERATIONS } from './webhook-core.js';
@@ -8,6 +9,11 @@ import { WORKFLOW_OPERATIONS } from './task-workflow-api.js';
 import { platformPaths } from './openapi-platform.js';
 
 const inspectionQueries: Record<string, Record<string, Record<string, unknown>>> = {
+  '/v1/workflow-runs': {
+    status: { type: 'string', enum: WORKFLOW_STATUSES },
+    workflow_id: { type: 'string', maxLength: 120 },
+    limit: { type: 'integer', minimum: 1, maximum: 200, default: 200 },
+  },
   '/v1/agents/models': {
     agent: { type: 'string' },
     offset: { type: 'integer', minimum: 0, default: 0 },

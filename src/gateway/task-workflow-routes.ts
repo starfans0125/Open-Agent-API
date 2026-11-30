@@ -1,3 +1,4 @@
+import { WORKFLOW_STATUSES } from '../store/task-workflows.js';
 import { isOwnerWide, principalSubject } from '../core/contracts.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -362,12 +363,22 @@ export function registerTaskWorkflowRoutes(
   });
   app.get('/v1/workflow-runs', async (req) => {
     auth.require(req.principal, 'read');
+    const filters = z
+      .object({
+        status: z.enum(WORKFLOW_STATUSES).optional(),
+        workflow_id: z
+          .string()
+          .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/)
+          .optional(),
+        limit: z.coerce.number().int().min(1).max(200).optional(),
+      })
+      .parse(req.query);
     return {
       data: runner.records
-        .executions(
-          req.principal.owner,
-          isOwnerWide(req.principal) ? undefined : principalSubject(req.principal),
-        )
+        .executions(req.principal.owner, {
+          ...filters,
+          subject: isOwnerWide(req.principal) ? undefined : principalSubject(req.principal),
+        })
         .flatMap((execution) => {
           try {
             return [runner.visible(req.principal, execution)];

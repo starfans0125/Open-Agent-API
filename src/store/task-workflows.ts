@@ -18,6 +18,17 @@ export type WorkflowRecord<T> = {
   archivedAt?: number;
   triggerStatus?: { attemptedAt: number; error?: string };
 };
+export const WORKFLOW_STATUSES = [
+  'queued',
+  'running',
+  'cancelling',
+  'completed',
+  'failed',
+  'blocked',
+  'cancelled',
+] as const;
+export type WorkflowExecutionStatus = (typeof WORKFLOW_STATUSES)[number];
+
 export type WorkflowExecution<T> = {
   id: string;
   owner: string;
@@ -27,7 +38,7 @@ export type WorkflowExecution<T> = {
   authority: Principal;
   input: unknown;
   fileIds: string[];
-  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'blocked' | 'cancelled';
+  status: WorkflowExecutionStatus;
   cancellation?: Principal;
   nodes: Record<string, string>;
   output?: unknown;
@@ -214,12 +225,32 @@ export class TaskWorkflows<T extends { id: string }> {
     if (!row) throw new Fault('scope_denied', 'Workflow execution not available.', 403);
     return JSON.parse(String(row.payload)) as WorkflowExecution<T>;
   }
-  executions(owner: string, subject?: string): WorkflowExecution<T>[] {
+  executions(
+    owner: string,
+    filters: {
+      subject?: string;
+      status?: WorkflowExecutionStatus;
+      workflow_id?: string;
+      limit?: number;
+    } = {},
+  ): WorkflowExecution<T>[] {
+    const where = ['owner=?'];
+    const values = [owner];
+    for (const [column, value] of [
+      ['subject', filters.subject],
+      ['status', filters.status],
+      ["json_extract(payload,'$.definition.id')", filters.workflow_id],
+    ] as const) {
+      if (value !== undefined) {
+        where.push(column + '=?');
+        values.push(value);
+      }
+    }
     return this.store
       .prepare(
-        `SELECT payload FROM workflow_executions WHERE owner=?${subject !== undefined ? ' AND subject=?' : ''} ORDER BY created_at DESC,id DESC LIMIT 200`,
+        `SELECT payload FROM workflow_executions WHERE ${where.join(' AND ')} ORDER BY created_at DESC,id DESC LIMIT ?`,
       )
-      .all(owner, ...(subject !== undefined ? [subject] : []))
+      .all(...values, filters.limit ?? 200)
       .map((row) => JSON.parse(String(row.payload)) as WorkflowExecution<T>);
   }
   activeExecutions(owner?: string): WorkflowExecution<T>[] {
