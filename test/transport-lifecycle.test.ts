@@ -194,11 +194,13 @@ test('remote cancellation retains the occupied slot until the tool has actually 
 test('an unacknowledged cancellation disconnects the node, which cannot reconnect while old work drains', async () => {
   const gate = Promise.withResolvers<void>();
   let calls = 0;
+  // Keep the normal fixture lease: a short lease can expire again between reconnect
+  // and the next submission on a busy runner, independently of cancellation.
   const s = await remoteSetup(async () => {
     calls++;
     if (calls === 1) await gate.promise;
     return { value: 'done' };
-  }, 200);
+  });
   try {
     const first = s.submit('first');
     await waitFor(() => calls === 1);
@@ -216,7 +218,8 @@ test('an unacknowledged cancellation disconnects the node, which cannot reconnec
     gate.resolve();
     await waitFor(() => s.hub.nodes.has('remote'));
     const next = s.submit('after-drain');
-    assert.equal((await s.kernel.wait(next.id)).status, 'completed');
+    const result = await s.kernel.wait(next.id);
+    assert.equal(result.status, 'completed', JSON.stringify(result.error));
     assert.equal(calls, 2);
   } finally {
     gate.resolve();
