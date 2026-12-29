@@ -614,3 +614,25 @@ test('docs-site: the generator refuses to write into a directory that holds sour
       /refusing/,
     );
 });
+
+test('live site check reports stale and missing documents, including HTML fallbacks', async () => {
+  const { checkPublished } = await load('tools/docs-site/check-live.mjs');
+  const expected = new Map([
+    ['index.html', 'home'],
+    ['docs/zh-CN/install.html', 'new'],
+    ['docs/install.html', 'guide'],
+    ['docs/assets/search-index.en.js', 'search'],
+  ]);
+  const request = async (url: URL) => {
+    if (url.pathname === '/') return new Response('home');
+    if (url.pathname === '/docs/zh-CN/install') return new Response('old');
+    if (url.pathname === '/docs/install') return new Response('home');
+    return new Response(null, { status: 404 });
+  };
+  const problems = await checkPublished(expected, request);
+  assert.deepEqual(problems.sort(), [
+    'docs/assets/search-index.en.js: HTTP 404',
+    'docs/install.html: content differs',
+    'docs/zh-CN/install.html: content differs',
+  ]);
+});

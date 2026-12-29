@@ -47,6 +47,14 @@ CI (`.github/workflows/ci.yml`) uses exactly the install flags above and then ru
 
 Tests use Node's built-in `node:test`, with sources in `test/*.test.ts`. Some of them (the files containing `.listen(`, `WebSocketServer(` or `createServer(`; 17 at the moment) briefly listen on a random port on `127.0.0.1` and use local stand-ins instead of real models, without reaching the outside network; the rest listen on no port and can be run on their own with `npm run test:offline`. While you work, run `npm run check` and `npm run test:offline` often, and run the full `npm run verify` before you commit. The external agents and model providers used in the tests are all local fixtures, so no real account or key is needed.
 
+## Publishing the website
+
+GitHub Pages and [Cloudflare Pages](https://openagentapi.pages.dev/) deploy separately.
+For a Cloudflare production upload, run `npm run docs:build` on the current main branch.
+Upload the contents of `site-dist/` at the site root, including both homepages, the generated
+manuals and the search indexes. After deployment, run `npm run docs:verify-live` from the same
+checkout to compare the public pages, search indexes, scripts, styles and text files with the build.
+
 ## Code conventions
 
 Each point below has a basis in the repository (`docs/engineering.md` or `test/architecture.test.ts`).

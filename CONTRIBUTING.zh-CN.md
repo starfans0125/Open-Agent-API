@@ -47,6 +47,12 @@ CI（`.github/workflows/ci.yml`）用的就是上面的安装参数，然后运�
 
 测试用 Node 自带的 `node:test`，源码在 `test/*.test.ts`。其中一部分测试（文件里含 `.listen(`、`WebSocketServer(` 或 `createServer(` 的，目前 17 个）会在 `127.0.0.1` 的随机端口上临时监听，用本地替身代替真实模型，不访问外网；其余测试不监听任何端口，可以用 `npm run test:offline` 单独跑。改动过程中可以频繁跑 `npm run check` 与 `npm run test:offline`，提交前再跑完整的 `npm run verify`。测试里用到的外部智能体、模型提供方都是本地夹具，不需要真实账号或密钥。
 
+## 发布官网
+
+GitHub Pages 和 [Cloudflare Pages](https://openagentapi.pages.dev/) 分别部署。
+更新 Cloudflare 生产环境时，在最新的 main 分支运行 `npm run docs:build`，把 `site-dist/` 里的所有文件和目录上传到站点根目录，包括中英文首页、生成的文档和搜索索引。
+发布后，在同一份代码中运行 `npm run docs:verify-live`，逐一比对线上页面、搜索索引、脚本、样式和文本文件与本地构建结果。
+
 ## 代码约定
 
 下面每一条都能在仓库里找到依据（`docs/zh-CN/engineering.md` 或 `test/architecture.test.ts`）。
