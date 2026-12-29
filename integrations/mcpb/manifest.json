@@ -6,14 +6,14 @@
   "description": "Connect local MCP clients to agents published on a self-hosted Open Agent API gateway.",
   "author": {
     "name": "Open Agent API contributors",
-    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API"
+    "url": "https://github.com/starfans0125/Open-Agent-API"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API.git"
+    "url": "https://github.com/starfans0125/Open-Agent-API.git"
   },
-  "documentation": "https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md",
-  "support": "https://github.com/jiangxingfan1-coder/Open-Agent-API/issues",
+  "documentation": "https://github.com/starfans0125/Open-Agent-API/blob/main/integrations/mcpb/README.md",
+  "support": "https://github.com/starfans0125/Open-Agent-API/issues",
   "license": "Apache-2.0",
   "server": {
     "type": "node",

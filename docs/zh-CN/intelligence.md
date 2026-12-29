@@ -82,7 +82,7 @@
 
 ## 导入 EverythingACP 本地适配器
 
-Open Agent API 已内置 [EverythingACP 0.4.0](https://github.com/jiangxingfan1-coder/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd)。它把原本不支持 ACP 的程序或服务包装为 ACP stdio 智能体，不替换原软件的模型，不安装原软件，也不自动开放网络端口。以下示例只需要本机 Git 和正在运行的网关：
+Open Agent API 已内置 [EverythingACP 0.4.0](https://github.com/starfans0125/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd)。它把原本不支持 ACP 的程序或服务包装为 ACP stdio 智能体，不替换原软件的模型，不安装原软件，也不自动开放网络端口。以下示例只需要本机 Git 和正在运行的网关：
 
 ```sh
 oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper

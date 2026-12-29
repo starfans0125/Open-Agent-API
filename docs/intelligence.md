@@ -82,7 +82,7 @@ Instead of guessing model capability from marketing names, the gateway includes 
 
 ## Importing EverythingACP Wrappers
 
-Open Agent API includes [EverythingACP 0.4.0](https://github.com/jiangxingfan1-coder/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd). It turns a non-ACP program or service into an ACP stdio agent; it does not replace its model, install the original software, or start a network listener. For example, with Git installed and a local gateway running:
+Open Agent API includes [EverythingACP 0.4.0](https://github.com/starfans0125/EverythingACP/tree/498e7ebba3d888d8897874aeaa5685f14ed3effd). It turns a non-ACP program or service into an ACP stdio agent; it does not replace its model, install the original software, or start a network listener. For example, with Git installed and a local gateway running:
 
 ```sh
 oaa wrap git --type command --args '["hash-object","--stdin"]' --out ./git-wrapper

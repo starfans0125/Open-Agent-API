@@ -177,7 +177,7 @@
 
 ## MCP 与集成
 
-使用[桌面 MCPB 预览包](https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md)时，在安装器中填写网关地址并选择本地的受限密钥文件。即使目录没有列出环境变量，这两项也必填。
+使用[桌面 MCPB 预览包](https://github.com/starfans0125/Open-Agent-API/blob/main/integrations/mcpb/README.md)时，在安装器中填写网关地址并选择本地的受限密钥文件。即使目录没有列出环境变量，这两项也必填。
 
 `oaa mcp` 和用当前源码构建的 MCPB 同时支持 `2026-07-28` stdio 发现流程及旧版 `initialize` 握手。两种模式的工具和资源调用均使用已配置的网关密钥；协议发现不会授予访问权。这是基础协议支持，不包含 MCP Skills 扩展；worker 的 MCP 连接和 ACP 调用方工具中继不变。
 

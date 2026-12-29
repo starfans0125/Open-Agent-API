@@ -154,7 +154,7 @@ CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上跑完整的 `npm run 
 
 ## 第一次在 GitHub 上跑 Release 时盯什么
 
-只有 Mac 也可以发布，无需在本机安装 Windows 或 Linux。[v0.0.73 发布记录](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45842577793)显示五个桌面包都在目标系统和架构上构建，并启动了包内桌面、CLI 和网关；两种 Linux 架构都实际运行了 `install.sh`，npm 压缩包也做了试装。[正式版下载页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.73)含校验和。这是运行器上的自动化验收，不是消费版 Windows 的人工桌面验收。新版本须看该版本自己的作业：
+只有 Mac 也可以发布，无需在本机安装 Windows 或 Linux。v0.0.73 [发布工作流](https://github.com/starfans0125/Open-Agent-API/actions/workflows/release.yml)的记录显示五个桌面包都在目标系统和架构上构建，并启动了包内桌面、CLI 和网关；两种 Linux 架构都实际运行了 `install.sh`，npm 压缩包也做了试装。[最新正式版下载页](https://github.com/starfans0125/Open-Agent-API/releases/latest)含校验和。这是运行器上的自动化验收，不是消费版 Windows 的人工桌面验收。新版本须看该版本自己的作业：
 
 | 步骤 | 失败时日志的样子 | 原因与处理 |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上跑完整的 `npm run 
 
 ### Docker 首跑观察清单
 
-在 push 和 pull request 上，`docker.yml` 构建 amd64 镜像并做容器烟雾测试，不推送。[v0.0.73 发布镜像作业](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45848870225)还构建了 linux/amd64 和 linux/arm64 镜像并推送到 GHCR；容器运行烟雾测试覆盖的是 amd64，不是 arm64。Docker 作业失败时，按下面的顺序看日志：
+在 push 和 pull request 上，`docker.yml` 构建 amd64 镜像并做容器烟雾测试，不推送。v0.0.73 [Docker 工作流](https://github.com/starfans0125/Open-Agent-API/actions/workflows/docker.yml)的发布镜像作业还构建了 linux/amd64 和 linux/arm64 镜像并推送到 GHCR；容器运行烟雾测试覆盖的是 amd64，不是 arm64。Docker 作业失败时，按下面的顺序看日志：
 
 | 步骤 | 失败时日志的样子 | 原因与处理 |
 | --- | --- | --- |

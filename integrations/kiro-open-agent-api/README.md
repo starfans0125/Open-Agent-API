@@ -43,5 +43,5 @@ and activation have not been tested, and this is not an official Kiro
 Registry listing.
 
 - [Kiro custom Power documentation](https://kiro.dev/docs/powers/installation/)
-- [Open Agent API support and feedback](https://github.com/jiangxingfan1-coder/Open-Agent-API/issues)
+- [Open Agent API support and feedback](https://github.com/starfans0125/Open-Agent-API/issues)
 - [Apache-2.0 license](../../LICENSE)

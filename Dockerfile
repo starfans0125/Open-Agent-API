@@ -44,7 +44,7 @@ RUN npm ci --omit=dev --omit=optional --ignore-scripts \
 FROM node:24-slim AS runtime
 LABEL org.opencontainers.image.title="Open Agent API" \
       org.opencontainers.image.description="Publish agents as OpenAI / Claude / Gemini compatible APIs" \
-      org.opencontainers.image.source="https://github.com/jiangxingfan1-coder/Open-Agent-API" \
+      org.opencontainers.image.source="https://github.com/starfans0125/Open-Agent-API" \
       org.opencontainers.image.licenses="Apache-2.0"
 ENV NODE_ENV=production \
     OAA_DATA_DIR=/data/.oaa \

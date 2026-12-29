@@ -19,7 +19,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0e6b63?style=flat-square" /></a>
   <a href="package.json"><img alt="Node.js 24.18 or newer on the 24 or 26 line" src="https://img.shields.io/badge/node-%E2%89%A524.18%20%3C27-0e6b63?style=flat-square" /></a>
-  <a href="https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/starfans0125/Open-Agent-API/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/starfans0125/Open-Agent-API/actions/workflows/ci.yml/badge.svg" /></a>
 </p>
 
 <p align="center">
@@ -88,7 +88,7 @@ The source route below requires Node.js 24.18 or newer on the 24 or 26 line (`en
 ### Start from source
 
 ```sh
-git clone https://github.com/jiangxingfan1-coder/Open-Agent-API.git
+git clone https://github.com/starfans0125/Open-Agent-API.git
 cd Open-Agent-API
 npm ci --omit=optional --ignore-scripts
 npm run build
@@ -103,9 +103,9 @@ The default port is 8787; if it is taken, `quickstart` reports `port_in_use` and
 
 ### Other ways to install
 
-Choose an asset from the [latest product release](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/latest) and follow [the installation guide](docs/install.md). Older releases have different assets: v0.0.64, for example, had macOS and Windows installers but no Linux archive or npm tarball.
+Choose an asset from the [latest product release](https://github.com/starfans0125/Open-Agent-API/releases/latest) and follow [the installation guide](docs/install.md). Older releases have different assets: v0.0.64, for example, had macOS and Windows installers but no Linux archive or npm tarball.
 
-- **macOS and Windows**: download the macOS `arm64`/`x64` DMG or Windows `x64` ZIP from [Releases](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases). The bundles include Node.js and are not Apple-notarized or commercially signed.
+- **macOS and Windows**: download the macOS `arm64`/`x64` DMG or Windows `x64` ZIP from [Releases](https://github.com/starfans0125/Open-Agent-API/releases). The bundles include Node.js and are not Apple-notarized or commercially signed.
 - **Linux**: [start from source](#start-from-source) or [build with Docker Compose](docs/install.md#docker). Use the [Linux package instructions](docs/install.md#linux) only for a release that actually lists Linux assets.
 - **Docker** (`docker compose up --build -d` from a checkout): binds only to host `127.0.0.1:8787`. Because the container does not ship your host agent CLIs, use it for built-in agents with model keys, remote ACP / A2A agents, or external workers connecting in. CI builds and smoke-tests the `amd64` image on every push; multi-arch `ghcr.io` images push on published releases.
 - **npm tarball** (requires Node.js 24.18+ on line 24 or 26): [use a release that lists the tarball, or build it locally](docs/install.md#npm). The package is not on npmjs.org.
@@ -300,7 +300,7 @@ What has actually been tested and what has not—not a roadmap. Exact dates and 
 - **Qoder CLI `1.1.52` (`adapter/qoder`)**: Passed all `11` `oaa verify` scenarios (14 live invocations, 0 failures—including approvals, cancel, caller-tool bridge, and 3-way concurrency) and the end-to-end `S10` developer-platform `host_execution` billing loop. Qoder currently reports `null`/0 token usage over ACP, so per-run pricing applies.
 - **Antigravity `1.5.10`**: Passed `S1`–`S5`, `S7`, `S8` (native caller-tool bridging), `S9`, `S11`–`S12`, and `agy acp`; only native headless `S6` mid-run approvals stay `unsupported` (`approvals_not_bridged`) by design.
 - **Codex `0.167.0`**: Passed `S2` streaming (with token usage), protocol-level `turn/interrupt` cancellation (`S7`), and tool-free orchestration (`recommend`); live `S8` caller-tool bridge re-testing was blocked by upstream account quota exhaustion until Nov 21 (elicitation parsing/auto-allow is covered in offline unit/integration suites).
-- **Other local CLIs & gaps**: `Claude Code 2.1.318` and `Grok 1.0.77` returned `adapter_auth_required` when unauthenticated; `OpenCode 1.18.29` relayed its expired API key error verbatim; `DeepSeek Harness` timed out on a host `~/.dsh` lock. Real-agent image uploads to Codex/Claude and broad live model-provider benchmarks beyond Ollama/llama.cpp smoke runs remain untested; community `oaa verify` reports are welcome via the [agent verification issue template](https://github.com/jiangxingfan1-coder/Open-Agent-API/issues/new/choose).
+- **Other local CLIs & gaps**: `Claude Code 2.1.318` and `Grok 1.0.77` returned `adapter_auth_required` when unauthenticated; `OpenCode 1.18.29` relayed its expired API key error verbatim; `DeepSeek Harness` timed out on a host `~/.dsh` lock. Real-agent image uploads to Codex/Claude and broad live model-provider benchmarks beyond Ollama/llama.cpp smoke runs remain untested; community `oaa verify` reports are welcome via the [agent verification issue template](https://github.com/starfans0125/Open-Agent-API/issues/new/choose).
 
 **Installers and platforms**
 

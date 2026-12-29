@@ -1,6 +1,6 @@
 # Open Agent API MCP Bundle
 
-The [MCPB preview](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/mcp-open-agent-api-v0.0.64) connects an MCPB-capable client to an existing Open Agent API gateway over stdio. It does not install a gateway or issue a key. The bundle version is independent of the gateway and desktop version.
+The [MCPB preview](#maintainer-check) connects an MCPB-capable client to an existing Open Agent API gateway over stdio. It does not install a gateway or issue a key. The bundle version is independent of the gateway and desktop version.
 
 | Installer input | What to supply |
 | --- | --- |
@@ -13,7 +13,7 @@ To try **0.0.64**, download the `.mcpb` and `SHA256SUMS` from the same preview r
 
 ## 中文接入说明
 
-[MCPB 预览包](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/mcp-open-agent-api-v0.0.64)供支持 MCPB 的客户端经 stdio 连接已有网关，不会安装网关或创建密钥。它的版本与网关、桌面端分别维护。
+[MCPB 预览包](#maintainer-check)供支持 MCPB 的客户端经 stdio 连接已有网关，不会安装网关或创建密钥。它的版本与网关、桌面端分别维护。
 
 - `gateway_url`：填写网关地址，不带 `/v1`、查询参数或凭据。远程网关使用 HTTPS，本机回环可使用 `http://127.0.0.1:8787`。
 - `token_file`：选择存放受限网关密钥的本地私有文件，使用绝对路径。仅发现智能体时用 `read` 权限，需要发起运行时才授予 `invoke`。不要把密钥文本粘贴到启动参数里，也不要用管理员密钥做日常调用。

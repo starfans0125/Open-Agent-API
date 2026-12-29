@@ -6,7 +6,7 @@
 （`agent/sample`：不调用模型、不联网、不花钱），生成调用方密钥文件，真调一次，最后打印 Base URL、model 名和一条可以直接粘贴运行的
 `curl`。重复运行不会重复创建任何东西。`oaa stop` 停止网关。
 
-发布文件在项目的 GitHub 发布页（`https://github.com/jiangxingfan1-coder/Open-Agent-API/releases`）。示例里的 `<version>` 指你下载的那个版本。
+发布文件在项目的 GitHub 发布页（`https://github.com/starfans0125/Open-Agent-API/releases`）。示例里的 `<version>` 指你下载的那个版本。
 0.0.64 提供 macOS 与 Windows 安装包，没有 Linux 包、`install.sh` 或 npm tarball。发布页没有所需文件时，请[从源码启动](#源码)或[用 Docker 构建](#docker)。
 用发布页的 `SHA256SUMS` 校验下载：Linux 用 `sha256sum -c SHA256SUMS --ignore-missing`，macOS 用 `shasum -a 256 -c SHA256SUMS --ignore-missing`，
 Windows 用 `Get-FileHash`。
@@ -82,7 +82,7 @@ OAA_DESKTOP_HOME="$(mktemp -d)" OAA_DESKTOP_PORT=18787 "/Applications/Open Agent
 
 ## Linux
 
-[v0.0.64](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.64) 不含 Linux 安装包，请[从源码启动](#源码)或[用 Docker 构建镜像](#docker)。
+[v0.0.64](https://github.com/starfans0125/Open-Agent-API/tree/v0.0.64) 不含 Linux 安装包，请[从源码启动](#源码)或[用 Docker 构建镜像](#docker)。
 
 发布页有 Linux 文件时，按 CPU 选择 x64 或 arm64 压缩包（`Open-Agent-API-<version>-linux-x64.tar.gz`、`…-linux-arm64.tar.gz`）。包里自带官方 Node.js 运行时，没有桌面外壳。
 需要 glibc 2.28 及以上（Debian 10+、Ubuntu 20.04+、RHEL 8+）；Alpine（musl）不支持，请改用 Docker。
@@ -125,12 +125,12 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 ```
 
 第一次启动会初始化 `/data/.oaa`，发布离线示例智能体，写出调用方密钥文件 `/data/.oaa/keys/quickstart.key`（管理员密钥：`/data/.oaa/admin.token`，
-用于 `http://127.0.0.1:8787` 的控制台）。之后的启动都复用它们。若已有镜像发布到 GHCR，标签是 `ghcr.io/jiangxingfan1-coder/open-agent-api:<version>`（以及 `:latest`），
+用于 `http://127.0.0.1:8787` 的控制台）。之后的启动都复用它们。若已有镜像发布到 GHCR，标签是 `ghcr.io/starfans0125/open-agent-api:<version>`（以及 `:latest`），
 有 `linux/amd64` 与 `linux/arm64`；没有检出目录时用 `docker run`：
 
 ```bash
 docker run -d --init --name oaa -p 127.0.0.1:8787:8787 -v oaa-data:/data \
-  ghcr.io/jiangxingfan1-coder/open-agent-api:latest
+  ghcr.io/starfans0125/open-agent-api:latest
 ```
 
 其他命令用 `docker compose exec oaa oaa <命令>` 在容器里运行（工作目录是 `/data`，所以 `.oaa` 就是网关的数据目录）：`oaa doctor`、
@@ -154,7 +154,7 @@ docker run -d --init --name oaa -p 127.0.0.1:8787:8787 -v oaa-data:/data \
 只有发布页列出 `open-agent-api-<version>.tgz` 时，才用发布包安装；也可以运行 `npm pack` 自己打包。包在 `package.json` 里标了 `private`，没有发布到 npm 官方源。
 
 ```bash
-npm install -g https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/download/v<version>/open-agent-api-<version>.tgz
+npm install -g https://github.com/starfans0125/Open-Agent-API/releases/download/v<version>/open-agent-api-<version>.tgz
 oaa quickstart
 ```
 
@@ -167,7 +167,7 @@ oaa quickstart
 ## 源码
 
 ```bash
-git clone https://github.com/jiangxingfan1-coder/Open-Agent-API.git
+git clone https://github.com/starfans0125/Open-Agent-API.git
 cd Open-Agent-API
 npm ci --omit=optional --ignore-scripts
 npm run build

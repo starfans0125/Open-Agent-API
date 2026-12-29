@@ -223,7 +223,7 @@ For `build`, `fmt`, `decompile` and `integration`, `--out` creates a new file on
 
 ## MCP and integrations
 
-Using the [desktop MCP Bundle preview](https://github.com/jiangxingfan1-coder/Open-Agent-API/blob/main/integrations/mcpb/README.md)? Supply a gateway origin and select a local scoped token file in the installer. Both are required even when a catalog lists no environment variables.
+Using the [desktop MCP Bundle preview](https://github.com/starfans0125/Open-Agent-API/blob/main/integrations/mcpb/README.md)? Supply a gateway origin and select a local scoped token file in the installer. Both are required even when a catalog lists no environment variables.
 
 `oaa mcp` and MCP bundles built from the current source support the `2026-07-28` stdio discovery flow and the legacy `initialize` handshake. Both use the configured gateway key for tool and resource calls; protocol discovery does not grant access. This is base protocol support, not the MCP Skills extension. Worker MCP connections and the ACP caller-tool relay are unchanged.
 

@@ -8,7 +8,7 @@ creates a caller key file, makes one real call, and prints the Base URL, the mod
 Running it again changes nothing. `oaa stop` stops the gateway.
 
 Release files live on the project's GitHub Releases page
-(`https://github.com/jiangxingfan1-coder/Open-Agent-API/releases`). In the examples `<version>` stands for the version you downloaded. Version 0.0.64 includes macOS and Windows installers but no Linux package, `install.sh`, or npm tarball. If a release lacks the asset you need, see [Source](#source) or [Docker](#docker). Use the release's `SHA256SUMS` file to check a download with `sha256sum -c SHA256SUMS --ignore-missing`
+(`https://github.com/starfans0125/Open-Agent-API/releases`). In the examples `<version>` stands for the version you downloaded. Version 0.0.64 includes macOS and Windows installers but no Linux package, `install.sh`, or npm tarball. If a release lacks the asset you need, see [Source](#source) or [Docker](#docker). Use the release's `SHA256SUMS` file to check a download with `sha256sum -c SHA256SUMS --ignore-missing`
 (Linux), `shasum -a 256 -c SHA256SUMS --ignore-missing` (macOS) or `Get-FileHash` (Windows).
 
 | Route | Requirements | Best for | Not suited for |
@@ -95,7 +95,7 @@ system settings → Environment Variables). Delete `%LOCALAPPDATA%\OpenAgentAPI`
 
 ## Linux
 
-For [v0.0.64](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.64), [start from source](#source) or [build the container](#docker); it has no Linux installer.
+For [v0.0.64](https://github.com/starfans0125/Open-Agent-API/tree/v0.0.64), [start from source](#source) or [build the container](#docker); it has no Linux installer.
 
 When a release lists Linux packages, choose x64 or arm64 (`Open-Agent-API-<version>-linux-x64.tar.gz`, `…-linux-arm64.tar.gz`). They bundle the
 official Node.js runtime and have no desktop shell. They need glibc 2.28 or newer (Debian 10+, Ubuntu 20.04+, RHEL 8+);
@@ -142,12 +142,12 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 The first start initializes `/data/.oaa`, publishes the offline sample agent and writes the caller key file
 `/data/.oaa/keys/quickstart.key` (admin key: `/data/.oaa/admin.token`, used for the console at
 `http://127.0.0.1:8787`). Later starts reuse everything. If a prebuilt image has been published to GHCR, its tag is
-`ghcr.io/jiangxingfan1-coder/open-agent-api:<version>` (and `:latest`) for `linux/amd64` and `linux/arm64`; without a
+`ghcr.io/starfans0125/open-agent-api:<version>` (and `:latest`) for `linux/amd64` and `linux/arm64`; without a
 checkout use `docker run`:
 
 ```bash
 docker run -d --init --name oaa -p 127.0.0.1:8787:8787 -v oaa-data:/data \
-  ghcr.io/jiangxingfan1-coder/open-agent-api:latest
+  ghcr.io/starfans0125/open-agent-api:latest
 ```
 
 Other commands run inside the container with `docker compose exec oaa oaa <command>` (the working directory is
@@ -175,7 +175,7 @@ Use this route only for a release that lists `open-agent-api-<version>.tgz`, or 
 published to the npm registry by accident; it installs fine from the file or from the release URL.
 
 ```bash
-npm install -g https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/download/v<version>/open-agent-api-<version>.tgz
+npm install -g https://github.com/starfans0125/Open-Agent-API/releases/download/v<version>/open-agent-api-<version>.tgz
 oaa quickstart
 ```
 
@@ -189,7 +189,7 @@ yourself, run `npm pack` in a checkout (it rebuilds `dist/` first).
 ## Source
 
 ```bash
-git clone https://github.com/jiangxingfan1-coder/Open-Agent-API.git
+git clone https://github.com/starfans0125/Open-Agent-API.git
 cd Open-Agent-API
 npm ci --omit=optional --ignore-scripts
 npm run build

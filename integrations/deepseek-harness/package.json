@@ -8,7 +8,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API.git",
+    "url": "https://github.com/starfans0125/Open-Agent-API.git",
     "directory": "integrations/deepseek-harness"
   },
   "keywords": ["dsh-plugin", "deepseek-harness", "open-agent-api"],

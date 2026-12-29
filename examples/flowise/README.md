@@ -11,7 +11,7 @@ gateway. It uses Flowise's standard Prompt Template and LLM Chain nodes. The
 `agent/sample` backend is deterministic and needs no online model or provider
 key.
 
-1. Install [Open Agent API](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.64)
+1. Install [Open Agent API](https://github.com/starfans0125/Open-Agent-API/releases/latest)
    and run `oaa quickstart`. Use the gateway base URL ending in `/v1` and
    the caller key from the path printed by quickstart. Do not use the gateway
    admin key.

@@ -136,7 +136,7 @@
 ### 安装
 
 - **Linux**：`Open-Agent-API-<版本>-linux-x64.tar.gz` 与 `…-linux-arm64.tar.gz` 自带官方 Node.js 运行时和 `oaa` 启动脚本（没有桌面外壳；需要 glibc 2.28 及以上）。`install.sh`（`curl -fsSL …/releases/latest/download/install.sh | sh`）不需要 root：它用发布页的 `SHA256SUMS` 校验下载，安装到 `~/.local/share/open-agent-api`，并把 `~/.local/bin/oaa` 链接过去，支持 `--version`、`--prefix` 与 `--uninstall`。下载中途被截断时什么都不会运行。
-- **Docker**：多阶段的 `Dockerfile`（`node:24-slim`、非 root 用户、状态放在 `/data` 卷、对 `/healthz` 的健康检查）与 `docker-compose.yml`，后者只把端口发布在宿主机的 `127.0.0.1:8787`。首次启动会初始化数据目录并发布离线示例智能体。发布 Release 时会把 `ghcr.io/jiangxingfan1-coder/open-agent-api` 推送为 `linux/amd64` 与 `linux/arm64`。容器里没有你宿主机上的那些智能体命令行，所以它适合内置智能体、ACP 与 A2A 远程智能体，以及主动连进来的执行节点。
+- **Docker**：多阶段的 `Dockerfile`（`node:24-slim`、非 root 用户、状态放在 `/data` 卷、对 `/healthz` 的健康检查）与 `docker-compose.yml`，后者只把端口发布在宿主机的 `127.0.0.1:8787`。首次启动会初始化数据目录并发布离线示例智能体。发布 Release 时会把 `ghcr.io/starfans0125/open-agent-api` 推送为 `linux/amd64` 与 `linux/arm64`。容器里没有你宿主机上的那些智能体命令行，所以它适合内置智能体、ACP 与 A2A 远程智能体，以及主动连进来的执行节点。
 - **npm tarball**：每个发布版本都带 `open-agent-api-<版本>.tgz`，用 `npm install -g <文件的 URL>` 安装。这个包仍是 `private`：不在 npm 官方仓库里。
 - **更小的包**：去掉了第三方的 source map、测试与文档目录、图标库里用不到的构建，以及其他平台的沙箱程序（macOS 的 `.dmg` 从 123 MB 降到 86 MB，实测）。
 - **Node.js 24 与 26**：`engines` 现在是 `>=24.18.0 <27`，CI 在两条线上都跑完整测试。安装包里自带的运行时仍是 24.18.0。

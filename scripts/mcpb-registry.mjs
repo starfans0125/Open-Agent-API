@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const project = 'https://github.com/jiangxingfan1-coder/Open-Agent-API';
+const project = 'https://github.com/starfans0125/Open-Agent-API';
 const bundleName = 'open-agent-api-mcp';
 const publisher = 'io.modelcontextprotocol.registry/publisher-provided';
 const maxBundleBytes = 32 * 1024 * 1024;
@@ -57,7 +57,7 @@ export function registryRecord(manifest, sha256) {
 
   return {
     $schema: 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json',
-    name: `io.github.jiangxingfan1-coder/${bundleName}`,
+    name: `io.github.starfans0125/${bundleName}`,
     description:
       'Connect MCP clients to Open Agent API. Requires a self-hosted gateway URL and scoped token file.',
     title: 'Open Agent API',

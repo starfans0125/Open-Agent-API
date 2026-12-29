@@ -19,7 +19,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0e6b63?style=flat-square" /></a>
   <a href="package.json"><img alt="Node.js 24.18 及以上的 24 或 26 版本线" src="https://img.shields.io/badge/node-%E2%89%A524.18%20%3C27-0e6b63?style=flat-square" /></a>
-  <a href="https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/starfans0125/Open-Agent-API/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/starfans0125/Open-Agent-API/actions/workflows/ci.yml/badge.svg" /></a>
 </p>
 
 <p align="center">
@@ -88,7 +88,7 @@ Node.js 同理：
 ### 从源码启动
 
 ```sh
-git clone https://github.com/jiangxingfan1-coder/Open-Agent-API.git
+git clone https://github.com/starfans0125/Open-Agent-API.git
 cd Open-Agent-API
 npm ci --omit=optional --ignore-scripts
 npm run build
@@ -103,9 +103,9 @@ npm run oaa -- quickstart
 
 ### 其他安装方式
 
-从[最新产品发布页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/latest)选择对应平台的文件，按[安装指南](docs/zh-CN/install.md)安装。旧版本提供的文件不同，例如 v0.0.64 有 macOS 和 Windows 安装包，没有 Linux 压缩包或 npm tarball。
+从[最新产品发布页](https://github.com/starfans0125/Open-Agent-API/releases/latest)选择对应平台的文件，按[安装指南](docs/zh-CN/install.md)安装。旧版本提供的文件不同，例如 v0.0.64 有 macOS 和 Windows 安装包，没有 Linux 压缩包或 npm tarball。
 
-- **macOS 和 Windows**：从[发布页](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases)下载 macOS `arm64`/`x64` DMG 或 Windows `x64` ZIP，安装包自带 Node.js，目前未做苹果公证或商业代码签名。
+- **macOS 和 Windows**：从[发布页](https://github.com/starfans0125/Open-Agent-API/releases)下载 macOS `arm64`/`x64` DMG 或 Windows `x64` ZIP，安装包自带 Node.js，目前未做苹果公证或商业代码签名。
 - **Linux**：先[从源码启动](docs/zh-CN/install.md#源码)或[用 Docker Compose 构建](docs/zh-CN/install.md#docker)。只有发布页确实列出 Linux 文件时，才使用 [Linux 安装包](docs/zh-CN/install.md#linux)。
 - **Docker**（仓库根目录执行 `docker compose up --build -d`）：只映射宿主机 `127.0.0.1:8787`。镜像内没有宿主机命令行智能体，主要配给「内置智能体 + 自带模型密钥」、「ACP / A2A 远程智能体」或外部工作节点回连使用。每次 push 都会跑 amd64 构建与容器烟雾测试；`ghcr.io` 多架构镜像在正式发布 Release 时推送。
 - **npm tarball**（需本机 Node.js 24.18 及以上的 24/26 版本线）：[从包含 tarball 的发布版本安装，或在本地打包](docs/zh-CN/install.md#npm)。包没有发布到 npmjs.org。
@@ -300,7 +300,7 @@ npm run oaa -- serve --detach       # 后台启动，打印 {"url": …, "pid": 
 - **Qoder CLI `1.1.52`（ACP）**：2026-11-18 完整通过 `oaa verify` 全 11 场景（14 次调用、0 失败，含流式、续接、批准/拒绝写文件、取消、调用方工具桥接与并发），并走通真实外部智能体 `S10` 开发者平台计费全路径（当前 ACP 响应未带非零 token 用量，按次计费）。
 - **Antigravity `1.5.10`**：通过原生引擎 `S1`–`S5`、`S7`、`S8`（调用方工具桥接）、`S9`、`S11`–`S12` 以及 `agy acp` 联调；仅原生 headless `S6` 运行中权限审批按设计不支持。
 - **Codex `0.167.0`**：通过 `S2` 流式（上报真实用量）、`S7` 协议级 `turn/interrupt` 优雅取消与无工具推理编排；`S8` 调用方工具桥接在真机复验时遇到账户额度耗尽至 2026-11-21（对应的 elicitation 解析与自动放行逻辑已在单元测试和集成测试中全过）。
-- **其余本机实测与待补项**：`Claude Code 2.1.318` 与 `Grok 1.0.77` 未登录态精确返回 `adapter_auth_required`；`OpenCode 1.18.29` 透传密钥过期报错；`DeepSeek Harness` 在本机受 `~/.dsh` 写锁超时阻断。Codex/Claude 真实环境的图片传入及 `oaa connect <预设>` 对全列表真实云厂商 API 的长期调用，目前仍按文档实现并经假服务端检查。欢迎装有对应环境的开发者运行 `oaa verify` 并通过[智能体验证报告](https://github.com/jiangxingfan1-coder/Open-Agent-API/issues/new/choose)反馈实测记录。
+- **其余本机实测与待补项**：`Claude Code 2.1.318` 与 `Grok 1.0.77` 未登录态精确返回 `adapter_auth_required`；`OpenCode 1.18.29` 透传密钥过期报错；`DeepSeek Harness` 在本机受 `~/.dsh` 写锁超时阻断。Codex/Claude 真实环境的图片传入及 `oaa connect <预设>` 对全列表真实云厂商 API 的长期调用，目前仍按文档实现并经假服务端检查。欢迎装有对应环境的开发者运行 `oaa verify` 并通过[智能体验证报告](https://github.com/starfans0125/Open-Agent-API/issues/new/choose)反馈实测记录。
 
 **安装与跨平台边界**
 

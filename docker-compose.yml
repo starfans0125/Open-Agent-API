@@ -13,7 +13,7 @@ name: open-agent-api
 
 services:
   oaa:
-    image: ${OAA_IMAGE:-ghcr.io/jiangxingfan1-coder/open-agent-api:latest}
+    image: ${OAA_IMAGE:-ghcr.io/starfans0125/open-agent-api:latest}
     build: .
     init: true
     restart: unless-stopped

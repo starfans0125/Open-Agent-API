@@ -1,6 +1,6 @@
 {
   "_notes": "English cut. Same shape as copy.json, except each line is { en, sub? }: one main line, plus an optional smaller line. Everything that appears on screen is here; run render.mjs with --lang en after editing. {agent} is replaced with the agent name from the recording.",
-  "repo_url": "github.com/jiangxingfan1-coder/Open-Agent-API",
+  "repo_url": "github.com/starfans0125/Open-Agent-API",
   "brand": "Open Agent API",
   "open": { "en": "Turn agents into an API.", "sub": "You call an agent, not a model." },
   "edit": { "en": "The same code. Two values change." },

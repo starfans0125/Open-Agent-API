@@ -5,7 +5,7 @@
   "author": {
     "name": "Open Agent API"
   },
-  "repository": "https://github.com/jiangxingfan1-coder/Open-Agent-API",
+  "repository": "https://github.com/starfans0125/Open-Agent-API",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Open Agent API",

@@ -4,7 +4,7 @@ A community DSH bundle that registers tools to discover published agents, delega
 
 ## Install
 
-Use DeepSeek Harness `0.2.2-rc.5` or `0.2.3-alpha.2`. The bundle allows only these two verified DSH versions. The `0.2.3-alpha.2` host requires Node.js `24.22.3` or later in the 24.x series, or `26.13.1` or later. Use the [prebuilt bundle and checksum](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/dsh-open-agent-api-v0.1.1#install-the-prebuilt-bundle), or pack the plugin from the Open Agent API source checkout:
+Use DeepSeek Harness `0.2.2-rc.5` or `0.2.3-alpha.2`. The bundle allows only these two verified DSH versions. The `0.2.3-alpha.2` host requires Node.js `24.22.3` or later in the 24.x series, or `26.13.1` or later. Pack the plugin from the Open Agent API source checkout:
 
 ```sh
 npm pack ./integrations/deepseek-harness

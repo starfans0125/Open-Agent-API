@@ -1,6 +1,6 @@
 {
   "_说明": "演示视频里出现的全部文案与仓库地址都在这里，改完重新运行 render.mjs 即可（只会重画受影响的镜头）。{agent} 会被替换成录制时的智能体名称。",
-  "repo_url": "github.com/jiangxingfan1-coder/Open-Agent-API",
+  "repo_url": "github.com/starfans0125/Open-Agent-API",
   "brand": "Open Agent API",
   "open": { "zh": "把智能体变成 API", "en": "Turn agents into APIs" },
   "edit": { "zh": "同一段代码，只改两处", "en": "The same code. Only two things change." },

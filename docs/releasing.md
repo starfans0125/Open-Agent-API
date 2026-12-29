@@ -156,7 +156,7 @@ CI (`.github/workflows/ci.yml`) runs the full `npm run verify` on Ubuntu and mac
 
 ## What to watch the first time Release runs on GitHub
 
-You can release from a Mac without installing Windows or Linux locally. The [v0.0.73 Release run](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45842577793) built all five desktop packages on their target OS and architecture. It started the packaged desktop, CLI and gateway, exercised `install.sh` on both Linux architectures, and installed the npm tarball. The [published assets](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/v0.0.73) include the checksums. These are automated runner results, not manual testing on a consumer Windows desktop. For a new version, inspect its own jobs:
+You can release from a Mac without installing Windows or Linux locally. The v0.0.73 [Release workflow](https://github.com/starfans0125/Open-Agent-API/actions/workflows/release.yml) run built all five desktop packages on their target OS and architecture. It started the packaged desktop, CLI and gateway, exercised `install.sh` on both Linux architectures, and installed the npm tarball. The [latest published assets](https://github.com/starfans0125/Open-Agent-API/releases/latest) include the checksums. These are automated runner results, not manual testing on a consumer Windows desktop. For a new version, inspect its own jobs:
 
 | Step | What the log looks like on failure | Cause and fix |
 | --- | --- | --- |
@@ -180,7 +180,7 @@ You can release from a Mac without installing Windows or Linux locally. The [v0.
 
 ### Docker first-run checklist
 
-On pushes and pull requests, `docker.yml` builds and smoke-tests the amd64 image without publishing. The [v0.0.73 release image job](https://github.com/jiangxingfan1-coder/Open-Agent-API/actions/runs/45848870225) also built and pushed linux/amd64 and linux/arm64 to GHCR. Its runtime smoke test covered amd64, not arm64. For a failed Docker job, read the log in this order:
+On pushes and pull requests, `docker.yml` builds and smoke-tests the amd64 image without publishing. The v0.0.73 [Docker workflow](https://github.com/starfans0125/Open-Agent-API/actions/workflows/docker.yml) job also built and pushed linux/amd64 and linux/arm64 to GHCR. Its runtime smoke test covered amd64, not arm64. For a failed Docker job, read the log in this order:
 
 | Step | What the log looks like on failure | Cause and fix |
 | --- | --- | --- |
