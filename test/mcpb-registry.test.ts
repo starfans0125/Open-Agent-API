@@ -26,7 +26,7 @@ const manifest = {
     token_file: { type: 'file', required: true },
   },
 };
-const digest = '0d0e0eb44304dc14ae21d7624e90ea0b7585fd9158254b05b230a2770b2436d1';
+const digest = 'd1be25b2cc41628ff33c0fabf3ac1be8edcf2a23cebe4dee7a87202b5e8be3a2';
 
 test('the MCPB Registry record describes installer inputs without duplicating launch settings', () => {
   const record = JSON.parse(readFileSync('integrations/mcpb/server.json', 'utf8'));

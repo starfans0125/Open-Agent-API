@@ -13,7 +13,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/starfans0125/Open-Agent-API/releases/download/mcp-open-agent-api-v0.0.64/open-agent-api-mcp-0.0.64.mcpb",
-      "fileSha256": "0d0e0eb44304dc14ae21d7624e90ea0b7585fd9158254b05b230a2770b2436d1",
+      "fileSha256": "d1be25b2cc41628ff33c0fabf3ac1be8edcf2a23cebe4dee7a87202b5e8be3a2",
       "transport": {
         "type": "stdio"
       }
