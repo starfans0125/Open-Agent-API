@@ -7,12 +7,12 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jiangxingfan1-coder/Open-Agent-API.git"
+    "url": "git+https://github.com/starfans0125/Open-Agent-API.git"
   },
   "bugs": {
-    "url": "https://github.com/jiangxingfan1-coder/Open-Agent-API/issues"
+    "url": "https://github.com/starfans0125/Open-Agent-API/issues"
   },
-  "homepage": "https://github.com/jiangxingfan1-coder/Open-Agent-API#readme",
+  "homepage": "https://github.com/starfans0125/Open-Agent-API#readme",
   "engines": {
     "node": ">=24.18.0 <27"
   },

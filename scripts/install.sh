@@ -1,7 +1,7 @@
 #!/bin/sh
 # Open Agent API installer for Linux (x64 and arm64).
 #
-#   curl -fsSL https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/starfans0125/Open-Agent-API/releases/latest/download/install.sh | sh
 #   sh install.sh [--version X.Y.Z] [--prefix DIR] [--uninstall] [--help]
 #
 # Downloads the .tar.gz for this CPU from the GitHub release, checks it against the release's
@@ -16,7 +16,7 @@
 # Environment (mostly for testing): OAA_VERSION (same as --version), OAA_DOWNLOAD_BASE (a URL or
 # file:// directory holding the .tar.gz and SHA256SUMS instead of the GitHub release).
 
-OAA_REPO="jiangxingfan1-coder/Open-Agent-API"
+OAA_REPO="starfans0125/Open-Agent-API"
 OAA_STAMPED_VERSION="@OAA_VERSION@"
 
 oaa_say() { printf '%s\n' "$*"; }
