@@ -6,14 +6,14 @@ The public website is documentation, not a hosted inference endpoint. Start a lo
 
 ## Get started
 
-- [Quickstart](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/quickstart.md): Start a gateway and call the offline sample.
-- [Installation](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/install.md): Source, native release, and container options.
-- [Published releases](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases): Download released builds and check the assets for your platform.
-- [Chinese quickstart](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/zh-CN/quickstart.md): Chinese-language setup and first call.
+- [Quickstart](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/docs/quickstart.md): Start a gateway and call the offline sample.
+- [Installation](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/docs/install.md): Source, native release, and container options.
+- [Published releases](https://github.com/starfans0125/Open-Agent-API/releases): Download released builds and check the assets for your platform.
+- [Chinese quickstart](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/docs/zh-CN/quickstart.md): Chinese-language setup and first call.
 
 ## API and integration
 
-- [Protocol](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/protocol.md): Compatible endpoints, run status, approvals, and artifacts.
-- [Security model](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/docs/security-model.md): Credential scopes, caller isolation, and operator responsibilities.
-- [Stdio MCP bundle v0.0.64](https://github.com/jiangxingfan1-coder/Open-Agent-API/releases/tag/mcp-open-agent-api-v0.0.64): Installable local bridge for MCP clients.
-- [Runnable cookbook](https://raw.githubusercontent.com/jiangxingfan1-coder/Open-Agent-API/main/examples/cookbook/README.md): Integration examples for operating a local gateway.
+- [Protocol](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/docs/protocol.md): Compatible endpoints, run status, approvals, and artifacts.
+- [Security model](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/docs/security-model.md): Credential scopes, caller isolation, and operator responsibilities.
+- [Stdio MCP bundle setup](https://github.com/starfans0125/Open-Agent-API/blob/main/integrations/mcpb/README.md): Installable local bridge for MCP clients.
+- [Runnable cookbook](https://raw.githubusercontent.com/starfans0125/Open-Agent-API/main/examples/cookbook/README.md): Integration examples for operating a local gateway.
